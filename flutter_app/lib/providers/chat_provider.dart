@@ -411,10 +411,72 @@ class ChatProvider extends ChangeNotifier {
 
   // ── Sessions ────────────────────────────────────────────────────
 
-  Future<ChatSession> createNewSession({String? workspaceId}) async {
+  bool _isReusableEmptySession(
+    ChatSession session,
+    String targetWorkspaceId, {
+    required bool allowDraft,
+  }) {
+    if (session.messages.isNotEmpty) return false;
+    if (session.workspaceId != targetWorkspaceId) return false;
+    if (session.title != '新对话') return false;
+    if (session.id == _activeRunSessionId) return false;
+    if (session.codexThreadId != null || session.inFlightAgentRun != null) {
+      return false;
+    }
+    if (session.modelOverride != null ||
+        session.baseUrlOverride != null ||
+        session.apiFormatOverride != null ||
+        session.systemPrompt != null) {
+      return false;
+    }
+    if (!allowDraft && (_drafts[session.id] ?? '').trim().isNotEmpty) {
+      return false;
+    }
+    return true;
+  }
+
+  Future<ChatSession> createNewSession({
+    String? workspaceId,
+    bool reuseEmpty = true,
+  }) async {
+    final targetWorkspaceId = workspaceId ?? _prefs.activeWorkspace.id;
+
+    if (reuseEmpty) {
+      final current = currentSession;
+      if (current != null &&
+          _isReusableEmptySession(
+            current,
+            targetWorkspaceId,
+            allowDraft: true,
+          )) {
+        _errorMessage = null;
+        _safeNotify();
+        return current;
+      }
+
+      final existingIdx = _sessions.indexWhere(
+        (s) => _isReusableEmptySession(
+          s,
+          targetWorkspaceId,
+          allowDraft: false,
+        ),
+      );
+      if (existingIdx >= 0) {
+        final existing = _sessions.removeAt(existingIdx);
+        existing.updatedAt = DateTime.now();
+        _sessions.insert(0, existing);
+        _currentSessionId = existing.id;
+        _sessionApprovedTools.clear();
+        _errorMessage = null;
+        await _storage.saveSession(existing);
+        _safeNotify();
+        return existing;
+      }
+    }
+
     final session = ChatSession(
       id: _uuid.v4(),
-      workspaceId: workspaceId ?? _prefs.activeWorkspace.id,
+      workspaceId: targetWorkspaceId,
     );
     _sessions.insert(0, session);
     _currentSessionId = session.id;

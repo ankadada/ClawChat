@@ -86,7 +86,7 @@ void main() {
     );
   }
 
-  test('initializes with a default session, supports create/rename/delete', () async {
+  test('reuses unused empty session and creates a new session once current has content', () async {
     final provider = createProvider();
     await provider.init();
 
@@ -94,12 +94,28 @@ void main() {
     expect(provider.sessions, hasLength(1));
     final firstId = provider.currentSessionId!;
 
+    // Tapping "new chat" repeatedly on an already-empty session must not spawn duplicates.
+    final reusedCurrent = await provider.createNewSession();
+    expect(reusedCurrent.id, firstId);
+    expect(provider.sessions, hasLength(1));
+
+    // Once the session is renamed or has messages, creating a new session adds a fresh one.
+    await provider.renameSession(firstId, '研究笔记');
+    expect(provider.currentSession?.title, '研究笔记');
+
     final second = await provider.createNewSession();
+    expect(second.id, isNot(firstId));
     expect(provider.sessions, hasLength(2));
     expect(provider.currentSessionId, second.id);
 
-    await provider.renameSession(second.id, '研究笔记');
-    expect(provider.currentSession?.title, '研究笔记');
+    // Switching back to the non-empty/named session and tapping "new chat"
+    // reuses the existing unused empty session instead of spawning a third one.
+    provider.selectSession(firstId);
+    expect(provider.currentSessionId, firstId);
+    final reusedExisting = await provider.createNewSession();
+    expect(reusedExisting.id, second.id);
+    expect(provider.sessions, hasLength(2));
+    expect(provider.currentSessionId, second.id);
 
     await provider.deleteSession(second.id);
     expect(provider.sessions, hasLength(1));

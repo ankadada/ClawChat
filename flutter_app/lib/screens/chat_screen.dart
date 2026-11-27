@@ -837,10 +837,23 @@ class _MessageBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
     final isUser = message.role == 'user';
 
     if (isUser) {
+      final bubbleBg =
+          isDark ? AppColors.darkUserBubble : AppColors.lightUserBubble;
+      final bubbleBorder = isDark
+          ? AppColors.darkUserBubbleBorder
+          : AppColors.lightUserBubbleBorder;
+      final bubbleText =
+          isDark ? AppColors.darkUserBubbleText : AppColors.lightUserBubbleText;
+      final selectionColor =
+          isDark ? AppColors.darkSelection : AppColors.lightSelection;
+      final handleColor =
+          isDark ? const Color(0xFF38BDF8) : AppColors.accent;
+
       return LayoutBuilder(
         builder: (context, constraints) {
           final maxBubble = constraints.maxWidth.isFinite
@@ -849,11 +862,13 @@ class _MessageBubble extends StatelessWidget {
           return Align(
             alignment: Alignment.centerRight,
             child: Container(
+              key: const ValueKey('user-message-bubble'),
               constraints: BoxConstraints(maxWidth: maxBubble),
               margin: const EdgeInsets.symmetric(vertical: 6),
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               decoration: BoxDecoration(
-                color: cs.primary,
+                color: bubbleBg,
+                border: Border.all(color: bubbleBorder),
                 borderRadius: const BorderRadius.only(
                   topLeft: Radius.circular(18),
                   topRight: Radius.circular(18),
@@ -861,9 +876,18 @@ class _MessageBubble extends StatelessWidget {
                   bottomRight: Radius.circular(4),
                 ),
               ),
-              child: SelectableText(
-                message.textContent,
-                style: const TextStyle(color: Colors.white, height: 1.45),
+              child: Theme(
+                data: theme.copyWith(
+                  textSelectionTheme: TextSelectionThemeData(
+                    cursorColor: handleColor,
+                    selectionColor: selectionColor,
+                    selectionHandleColor: handleColor,
+                  ),
+                ),
+                child: SelectableText(
+                  message.textContent,
+                  style: TextStyle(color: bubbleText, height: 1.45),
+                ),
               ),
             ),
           );
@@ -915,16 +939,18 @@ class _MessageBubble extends StatelessWidget {
               ),
             ),
           if (bodyText.isNotEmpty)
-            StreamingText(
-              text: bodyText,
-              onOpenFullResponse: () {
-                Navigator.push(
-                  context,
-                  MaterialPageRoute(
-                    builder: (_) => FullResponseScreen(text: bodyText),
-                  ),
-                );
-              },
+            SelectionArea(
+              child: StreamingText(
+                text: bodyText,
+                onOpenFullResponse: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => FullResponseScreen(text: bodyText),
+                    ),
+                  );
+                },
+              ),
             ),
           if (bodyText.isNotEmpty)
             Padding(

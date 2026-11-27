@@ -42,10 +42,18 @@ class AppColors {
   static const Color darkSurfaceAlt = Color(0xFF1E2534);
   static const Color darkBorder = Color(0xFF273144);
   static const Color darkMutedText = Color(0xFF94A3B8);
+  static const Color darkUserBubble = Color(0xFF1E2B3D);
+  static const Color darkUserBubbleBorder = Color(0xFF2F415B);
+  static const Color darkUserBubbleText = Color(0xFFF1F5F9);
+  static const Color darkSelection = Color(0x7338BDF8);
   static const Color lightBg = Color(0xFFF6F8FB);
   static const Color lightSurface = Color(0xFFFFFFFF);
   static const Color lightSurfaceAlt = Color(0xFFEFF3F8);
   static const Color lightBorder = Color(0xFFE2E8F0);
+  static const Color lightUserBubble = Color(0xFFE6F0FF);
+  static const Color lightUserBubbleBorder = Color(0xFFCADCFE);
+  static const Color lightUserBubbleText = Color(0xFF0F172A);
+  static const Color lightSelection = Color(0x592563EB);
   static const Color statusGreen = Color(0xFF16A34A);
   static const Color statusAmber = Color(0xFFD97706);
   static const Color statusRed = Color(0xFFDC2626);
@@ -141,6 +149,11 @@ class _ClawChatAppState extends State<ClawChatApp> {
         thickness: 1,
         space: 1,
       ),
+      textSelectionTheme: const TextSelectionThemeData(
+        cursorColor: AppColors.accent,
+        selectionColor: AppColors.lightSelection,
+        selectionHandleColor: AppColors.accent,
+      ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
         fillColor: AppColors.lightSurface,
@@ -200,6 +213,11 @@ class _ClawChatAppState extends State<ClawChatApp> {
         color: AppColors.darkBorder,
         thickness: 1,
         space: 1,
+      ),
+      textSelectionTheme: const TextSelectionThemeData(
+        cursorColor: Color(0xFF38BDF8),
+        selectionColor: AppColors.darkSelection,
+        selectionHandleColor: Color(0xFF38BDF8),
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,

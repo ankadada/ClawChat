@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:clawchat/app.dart';
+import 'package:clawchat/models/chat_models.dart';
 import 'package:clawchat/models/provider_profile.dart';
 import 'package:clawchat/providers/chat_provider.dart';
 import 'package:clawchat/screens/browser_screen.dart';
@@ -494,6 +495,58 @@ void main() {
     expect(
       provider.prefs.imageGenModels,
       ['gemini-3-pro-image', 'gpt-image-2'],
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('dark-mode user bubble uses calm slate fill and visible selection highlight', (tester) async {
+    final provider = (await tester.runAsync(() async {
+      final p = await buildReadyProvider();
+      p.currentSession!.messages.add(
+        ChatMessage(
+          role: 'user',
+          content: [TextContent('测试深色模式气泡与选字复制')],
+        ),
+      );
+      return p;
+    }))!;
+    addTearDown(provider.dispose);
+
+    await tester.pumpWidget(
+      MultiProvider(
+        providers: [
+          ChangeNotifierProvider<ChatProvider>.value(value: provider),
+          ChangeNotifierProvider<BrowserService>.value(
+            value: provider.browserService,
+          ),
+        ],
+        child: MaterialApp(
+          theme: ThemeData.dark(useMaterial3: true),
+          home: const ChatScreen(),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final bubbleFinder = find.byKey(const ValueKey('user-message-bubble'));
+    expect(bubbleFinder, findsOneWidget);
+    final container = tester.widget<Container>(bubbleFinder);
+    final decoration = container.decoration! as BoxDecoration;
+    expect(decoration.color, AppColors.darkUserBubble);
+
+    final selectableFinder = find.descendant(
+      of: bubbleFinder,
+      matching: find.byType(SelectableText),
+    );
+    expect(selectableFinder, findsOneWidget);
+    final selCtx = tester.element(selectableFinder);
+    expect(
+      Theme.of(selCtx).textSelectionTheme.selectionColor,
+      AppColors.darkSelection,
+    );
+    expect(
+      Theme.of(selCtx).textSelectionTheme.selectionColor,
+      isNot(decoration.color),
     );
     expect(tester.takeException(), isNull);
   });
