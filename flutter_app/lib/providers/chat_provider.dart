@@ -770,7 +770,7 @@ class ChatProvider extends ChangeNotifier {
               ? _prefs.systemPrompt!
               : AppConstants.defaultSystemPrompt);
 
-      final apiMessages = session.toApiMessages();
+      final apiMessages = buildCrossEngineApiMessages(session.messages);
       eventStream = agent.run(
         messages: apiMessages,
         systemPrompt: systemPrompt,
@@ -951,6 +951,83 @@ class ChatProvider extends ChangeNotifier {
       } catch (_) {}
       await tools?.dispose();
     }
+  }
+
+  /// Builds API messages safe for switching mid-session between Codex CLI and
+  /// direct HTTP providers (DeepSeek / OpenAI / Anthropic).
+  ///
+  /// Codex-only synthetic tool calls (`codex_*`) are not declared in standard
+  /// provider tool schemas and can trigger HTTP 400 errors on strict gateways;
+  /// here they are folded into compact assistant text notes while preserving
+  /// the original UI tool cards intact in [ChatSession.messages].
+  @visibleForTesting
+  static List<Map<String, dynamic>> buildCrossEngineApiMessages(
+    List<ChatMessage> messages,
+  ) {
+    final codexToolIds = <String>{};
+    final toolOutputs = <String, String>{};
+    for (final m in messages) {
+      if (m.isSystemNotice || m.hasAssistantError) continue;
+      for (final block in m.content) {
+        if (block is ToolUseContent && block.name.startsWith('codex_')) {
+          codexToolIds.add(block.id);
+        } else if (block is ToolResultContent) {
+          toolOutputs[block.toolUseId] = block.output;
+        }
+      }
+    }
+
+    if (codexToolIds.isEmpty) {
+      return messages
+          .where((m) => !m.isSystemNotice && !m.hasAssistantError)
+          .map((m) => m.toApiJson())
+          .where((m) =>
+              m['content'] != null &&
+              !(m['content'] is List && (m['content'] as List).isEmpty))
+          .toList();
+    }
+
+    final raw = <Map<String, dynamic>>[];
+    for (final m in messages) {
+      if (m.isSystemNotice || m.hasAssistantError) continue;
+      final convertedBlocks = <Map<String, dynamic>>[];
+      for (final block in m.content) {
+        if (block is ToolUseContent && codexToolIds.contains(block.id)) {
+          final out = (toolOutputs[block.id] ?? '').trim();
+          final clippedOut =
+              out.length > 600 ? '${out.substring(0, 600)}...' : out;
+          final summary = clippedOut.isEmpty
+              ? '[Codex ${block.name}: ${block.input}]'
+              : '[Codex ${block.name}: ${block.input} -> $clippedOut]';
+          convertedBlocks.add({'type': 'text', 'text': summary});
+        } else if (block is ToolResultContent &&
+            codexToolIds.contains(block.toolUseId)) {
+          // Already folded into the preceding assistant note.
+          continue;
+        } else {
+          convertedBlocks.add(block.toApiJson());
+        }
+      }
+      if (convertedBlocks.isEmpty) continue;
+      raw.add({'role': m.role, 'content': convertedBlocks});
+    }
+
+    // Merge consecutive messages of the same role so strict providers
+    // (Anthropic / DeepSeek) always receive valid alternating turns.
+    final merged = <Map<String, dynamic>>[];
+    for (final msg in raw) {
+      final role = msg['role'] as String;
+      final blocks = List<Map<String, dynamic>>.from(msg['content'] as List);
+      if (merged.isNotEmpty && merged.last['role'] == role) {
+        final prevBlocks =
+            List<Map<String, dynamic>>.from(merged.last['content'] as List);
+        prevBlocks.addAll(blocks);
+        merged[merged.length - 1] = {'role': role, 'content': prevBlocks};
+      } else {
+        merged.add({'role': role, 'content': blocks});
+      }
+    }
+    return merged;
   }
 
   String _buildCodexPrompt(ChatSession session) {

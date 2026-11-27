@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:clawchat/models/chat_models.dart';
 import 'package:clawchat/models/provider_profile.dart';
+import 'package:clawchat/providers/chat_provider.dart';
 import 'package:clawchat/services/agent_service.dart';
 import 'package:clawchat/services/codex_cli_service.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -224,7 +225,9 @@ void main() {
       final m1 = parser.parseLine(
         '{"type":"item.updated","item":{"id":"m1","type":"agent_message","text":"Hello"}}',
       );
-      expect((m1.single as AgentTextDelta).text, 'Hello');
+      expect(m1.length, 2);
+      expect(m1[0], isA<AgentIterationDone>());
+      expect((m1[1] as AgentTextDelta).text, 'Hello');
 
       final m2 = parser.parseLine(
         '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Hello world!"}}',
@@ -239,6 +242,55 @@ void main() {
       expect(parser.usage?.outputTokens, 34);
       expect(parser.usage?.cacheReadInputTokens, 50);
       expect(parser.hadToolCalls, isTrue);
+    });
+
+    test('buildCrossEngineApiMessages folds codex_* tool calls cleanly for DeepSeek/Anthropic switching', () {
+      final messages = <ChatMessage>[
+        ChatMessage(role: 'user', content: [TextContent('检查一下目录')]),
+        ChatMessage(
+          role: 'assistant',
+          content: [
+            ToolUseContent(
+              id: 'item_1',
+              name: 'codex_bash',
+              input: const {'command': 'ls'},
+            ),
+          ],
+        ),
+        ChatMessage(
+          role: 'user',
+          content: [
+            ToolResultContent(toolUseId: 'item_1', output: 'README.md\nlib/'),
+          ],
+        ),
+        ChatMessage(
+          role: 'assistant',
+          content: [TextContent('目录里有 README.md 和 lib/')],
+        ),
+        ChatMessage(
+          role: 'user',
+          content: [TextContent('现在用 DeepSeek 帮我总结')],
+        ),
+      ];
+
+      final apiMessages = ChatProvider.buildCrossEngineApiMessages(messages);
+      // Must strictly alternate user -> assistant -> user with zero codex_bash tool_use blocks.
+      expect(apiMessages.map((m) => m['role']).toList(), [
+        'user',
+        'assistant',
+        'user',
+      ]);
+      final assistantBlocks = apiMessages[1]['content'] as List;
+      expect(
+        assistantBlocks.every((b) => (b as Map)['type'] == 'text'),
+        isTrue,
+      );
+      final combinedAssistant = assistantBlocks
+          .map((b) => (b as Map)['text'].toString())
+          .join('\n');
+      expect(combinedAssistant, contains('codex_bash'));
+      expect(combinedAssistant, contains('README.md'));
+      expect(combinedAssistant, contains('目录里有 README.md'));
     });
   });
 

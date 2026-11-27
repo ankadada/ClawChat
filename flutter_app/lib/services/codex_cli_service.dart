@@ -336,6 +336,7 @@ class CodexJsonlParser {
   String? _threadId;
   LlmUsage? _usage;
   bool _hadToolCalls = false;
+  bool _hasUnflushedCompletedTools = false;
   String? _lastError;
 
   String? get threadId => _threadId;
@@ -423,6 +424,10 @@ class CodexJsonlParser {
       final delta = _deltaFor('message:$itemId', full);
       if (delta.isEmpty) return const [];
       _accumulatedAgentText.write(delta);
+      if (_hasUnflushedCompletedTools) {
+        _hasUnflushedCompletedTools = false;
+        return [AgentIterationDone(const []), AgentTextDelta(delta)];
+      }
       return [AgentTextDelta(delta)];
     }
 
@@ -449,6 +454,7 @@ class CodexJsonlParser {
         final summary = output.trim().isNotEmpty
             ? output
             : (exitCode != null ? 'exit code: $exitCode' : 'done');
+        _hasUnflushedCompletedTools = true;
         events.add(AgentToolDone(
           itemId,
           summary,
@@ -475,6 +481,7 @@ class CodexJsonlParser {
         }
       }
       _hadToolCalls = true;
+      _hasUnflushedCompletedTools = true;
       return [
         AgentToolStart(
           itemId,
@@ -515,6 +522,7 @@ class CodexJsonlParser {
             item['query']?.toString() ??
             'completed';
         final err = item['error']?.toString();
+        _hasUnflushedCompletedTools = true;
         events.add(AgentToolDone(
           itemId,
           err != null && err.isNotEmpty ? err : result,
