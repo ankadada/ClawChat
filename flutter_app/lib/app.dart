@@ -30,25 +30,26 @@ Future<void> initThemeFromPreferences() async {
   fontScaleNotifier.value = prefs.fontScale;
 }
 
-/// Refined minimalist palette for a pocket-native AI agent client.
+/// Fresh, airy minimalist palette paired with the sky-cobalt ClawChat mark.
 class AppColors {
   AppColors._();
 
-  static const Color accent = Color(0xFF3B82F6);
-  static const Color accentSoft = Color(0x1F3B82F6);
-  static const Color darkBg = Color(0xFF0E1015);
-  static const Color darkSurface = Color(0xFF161922);
-  static const Color darkSurfaceAlt = Color(0xFF1E2230);
-  static const Color darkBorder = Color(0xFF282D3E);
+  static const Color accent = Color(0xFF2563EB);
+  static const Color accentSky = Color(0xFF0EA5E9);
+  static const Color accentSoft = Color(0x1A2563EB);
+  static const Color darkBg = Color(0xFF0D1117);
+  static const Color darkSurface = Color(0xFF161B26);
+  static const Color darkSurfaceAlt = Color(0xFF1E2534);
+  static const Color darkBorder = Color(0xFF273144);
   static const Color darkMutedText = Color(0xFF94A3B8);
-  static const Color lightBg = Color(0xFFFAF9F7);
+  static const Color lightBg = Color(0xFFF6F8FB);
   static const Color lightSurface = Color(0xFFFFFFFF);
-  static const Color lightSurfaceAlt = Color(0xFFF3F4F6);
-  static const Color lightBorder = Color(0xFFE5E7EB);
-  static const Color statusGreen = Color(0xFF22C55E);
-  static const Color statusAmber = Color(0xFFF59E0B);
-  static const Color statusRed = Color(0xFFEF4444);
-  static const Color statusGrey = Color(0xFF6B7280);
+  static const Color lightSurfaceAlt = Color(0xFFEFF3F8);
+  static const Color lightBorder = Color(0xFFE2E8F0);
+  static const Color statusGreen = Color(0xFF16A34A);
+  static const Color statusAmber = Color(0xFFD97706);
+  static const Color statusRed = Color(0xFFDC2626);
+  static const Color statusGrey = Color(0xFF64748B);
   static const Color mutedText = Color(0xFF64748B);
 }
 
@@ -106,6 +107,7 @@ class _ClawChatAppState extends State<ClawChatApp> {
       surface: AppColors.lightSurface,
     ).copyWith(
       primary: AppColors.accent,
+      secondary: AppColors.accentSky,
       surfaceContainerLowest: AppColors.lightBg,
       surfaceContainerLow: AppColors.lightSurface,
       surfaceContainer: AppColors.lightSurfaceAlt,
@@ -127,6 +129,8 @@ class _ClawChatAppState extends State<ClawChatApp> {
       cardTheme: CardThemeData(
         color: AppColors.lightSurface,
         elevation: 0,
+        margin: EdgeInsets.zero,
+        clipBehavior: Clip.antiAlias,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppRadii.m),
           side: const BorderSide(color: AppColors.lightBorder),
@@ -162,7 +166,8 @@ class _ClawChatAppState extends State<ClawChatApp> {
       brightness: Brightness.dark,
       surface: AppColors.darkSurface,
     ).copyWith(
-      primary: AppColors.accent,
+      primary: const Color(0xFF60A5FA),
+      secondary: AppColors.accentSky,
       surfaceContainerLowest: AppColors.darkBg,
       surfaceContainerLow: AppColors.darkSurface,
       surfaceContainer: AppColors.darkSurfaceAlt,
@@ -184,6 +189,8 @@ class _ClawChatAppState extends State<ClawChatApp> {
       cardTheme: CardThemeData(
         color: AppColors.darkSurface,
         elevation: 0,
+        margin: EdgeInsets.zero,
+        clipBehavior: Clip.antiAlias,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppRadii.m),
           side: const BorderSide(color: AppColors.darkBorder),
@@ -207,7 +214,7 @@ class _ClawChatAppState extends State<ClawChatApp> {
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadii.m),
-          borderSide: const BorderSide(color: AppColors.accent, width: 1.5),
+          borderSide: const BorderSide(color: Color(0xFF60A5FA), width: 1.5),
         ),
       ),
     );
@@ -253,44 +260,75 @@ class _ClawChatAppState extends State<ClawChatApp> {
   }
 }
 
-/// Responsive root container: single-pane Chat on phones, dual-pane Sessions +
-/// Chat on wide tablets and unfolded foldable screens.
-class ResponsiveHomeShell extends StatelessWidget {
+/// Responsive root container: single-pane Chat on narrow/folded screens,
+/// automatic side-by-side Sessions + Chat on unfolded foldables (>= 600dp or
+/// book posture) and tablets.
+class ResponsiveHomeShell extends StatefulWidget {
   const ResponsiveHomeShell({super.key});
+
+  @override
+  State<ResponsiveHomeShell> createState() => _ResponsiveHomeShellState();
+}
+
+class _ResponsiveHomeShellState extends State<ResponsiveHomeShell> {
+  // Keep ChatScreen's state alive across fold/unfold transitions so drafts,
+  // focus, and scroll position survive smoothly.
+  final GlobalKey _chatKey = GlobalKey(debugLabel: 'responsive-chat-screen');
 
   @override
   Widget build(BuildContext context) {
     final mq = MediaQuery.of(context);
-    final foldable = FoldableLayout.resolve(
-      mq.size,
-      mq.displayFeatures,
-      bottomInset: mq.viewInsets.bottom,
-    );
-    final isBook = foldable.posture == FoldablePosture.book &&
-        foldable.auxiliary != null;
-    final wide = isBook || mq.size.width >= 720;
-    final sidebarWidth = isBook
-        ? foldable.auxiliary!.width.clamp(240.0, 360.0)
-        : 290.0;
-
     return AppHardwareShortcuts(
       onNewChat: () {
         context.read<ChatProvider>().createNewSession();
       },
-      child: wide
-          ? Row(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final size = constraints.biggest.isFinite
+              ? constraints.biggest
+              : mq.size;
+          final foldable = FoldableLayout.resolve(
+            size,
+            mq.displayFeatures,
+            bottomInset: mq.viewInsets.bottom,
+          );
+          final dualPane = foldable.useDualPane(size);
+          if (!dualPane) {
+            return ChatScreen(key: _chatKey, showDrawerButton: true);
+          }
+
+          final sidebarWidth = foldable.leftPaneWidth(
+            size,
+            minWidth: 248.0,
+            maxWidth: 316.0,
+            fraction: 0.36,
+          );
+          final hingeGap = foldable.hingeGapWidth;
+
+          return Material(
+            key: const ValueKey('responsive-dual-pane-shell'),
+            color: Theme.of(context).scaffoldBackgroundColor,
+            child: Row(
               children: [
                 SizedBox(
                   width: sidebarWidth,
                   child: const ChatSessionsScreen(embedded: true),
                 ),
-                const VerticalDivider(width: 1),
-                const Expanded(
-                  child: ChatScreen(showDrawerButton: false),
+                if (hingeGap > 0)
+                  SizedBox(
+                    width: hingeGap,
+                    child: const Center(child: VerticalDivider(width: 1)),
+                  )
+                else
+                  const VerticalDivider(width: 1),
+                Expanded(
+                  child: ChatScreen(key: _chatKey, showDrawerButton: false),
                 ),
               ],
-            )
-          : const ChatScreen(showDrawerButton: true),
+            ),
+          );
+        },
+      ),
     );
   }
 }

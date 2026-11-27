@@ -1,13 +1,17 @@
 import 'dart:io';
 
+import 'package:clawchat/app.dart';
 import 'package:clawchat/providers/chat_provider.dart';
 import 'package:clawchat/screens/browser_screen.dart';
 import 'package:clawchat/screens/chat_screen.dart';
+import 'package:clawchat/screens/chat_sessions_screen.dart';
+import 'package:clawchat/screens/model_api_settings_screen.dart';
 import 'package:clawchat/screens/settings_screen.dart';
 import 'package:clawchat/services/browser_service.dart';
 import 'package:clawchat/services/draft_store.dart';
 import 'package:clawchat/services/preferences_service.dart';
 import 'package:clawchat/services/skill_service.dart';
+import 'package:clawchat/widgets/claw_brand_mark.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -67,7 +71,11 @@ void main() {
     return provider;
   }
 
-  Widget wrapWithProviders(ChatProvider provider, Widget child) {
+  Widget wrapWithProviders(
+    ChatProvider provider,
+    Widget child, {
+    double textScale = 1.0,
+  }) {
     return MultiProvider(
       providers: [
         ChangeNotifierProvider<ChatProvider>.value(value: provider),
@@ -75,21 +83,31 @@ void main() {
           value: provider.browserService,
         ),
       ],
-      child: MaterialApp(home: child),
+      child: MaterialApp(
+        builder: (context, inner) => MediaQuery(
+          data: MediaQuery.of(context).copyWith(
+            textScaler: TextScaler.linear(textScale),
+          ),
+          child: inner ?? const SizedBox.shrink(),
+        ),
+        home: child,
+      ),
     );
   }
 
-  testWidgets('ChatScreen renders pocket-agent welcome starters and quick tools', (tester) async {
+  testWidgets('ChatScreen renders pocket-agent welcome starters, brand mark, and quick tools', (tester) async {
     final provider = (await tester.runAsync(buildReadyProvider))!;
     addTearDown(provider.dispose);
 
     await tester.pumpWidget(wrapWithProviders(provider, const ChatScreen()));
     await tester.pumpAndSettle();
 
+    expect(find.byType(ClawBrandMark), findsOneWidget);
     expect(find.text('口袋本地 Agent'), findsOneWidget);
     expect(find.text('浏览器自动化'), findsOneWidget);
     expect(find.text('内置浏览器'), findsOneWidget);
     expect(find.text('Linux 终端'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('BrowserScreen renders clean idle launcher without requiring native WebView', (tester) async {
@@ -101,19 +119,134 @@ void main() {
 
     expect(find.text('内置 Agent 浏览器'), findsOneWidget);
     expect(find.text('Hacker News'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
-  testWidgets('SettingsScreen exposes Accessibility UI Automation and SKILL.md controls', (tester) async {
+  testWidgets('SettingsScreen renders cleanly with zero overflow on narrow 353dp cover screen at 1.3x scale', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(provider.dispose);
+
+    await tester.pumpWidget(
+      wrapWithProviders(provider, const SettingsScreen(), textScale: 1.3),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('settings-dual-column')), findsNothing);
+    expect(find.text('模型与 API'), findsOneWidget);
+    expect(find.text('启用 Android 无障碍 UI 自动化'), findsOneWidget);
+
+    await tester.scrollUntilVisible(find.text('本地 Skills（SKILL.md）'), 250);
+    expect(find.text('本地 Skills（SKILL.md）'), findsOneWidget);
+
+    await tester.scrollUntilVisible(find.text('主题外观'), 250);
+    expect(find.text('主题外观'), findsOneWidget);
+    expect(find.text('字体缩放'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('SettingsScreen automatically splits into two parallel columns on unfolded 718dp foldable', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(718.67, 781.33);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
     final provider = (await tester.runAsync(buildReadyProvider))!;
     addTearDown(provider.dispose);
 
     await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
     await tester.pumpAndSettle();
 
-    expect(find.text('模型与 API'), findsOneWidget);
-    expect(find.text('启用 Android 无障碍 UI 自动化'), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings-dual-column')), findsOneWidget);
+    final leftHeader = tester.getTopLeft(find.text('模型与 API'));
+    final rightHeader = tester.getTopLeft(find.text('本地 Skills（SKILL.md）'));
+    expect(rightHeader.dx, greaterThan(leftHeader.dx + 200));
+    expect(tester.takeException(), isNull);
+  });
 
-    await tester.scrollUntilVisible(find.text('本地 Skills（SKILL.md）'), 250);
-    expect(find.text('本地 Skills（SKILL.md）'), findsOneWidget);
+  testWidgets('ResponsiveHomeShell transitions seamlessly from 353dp folded to 718dp unfolded dual-pane', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(provider.dispose);
+
+    await tester.pumpWidget(
+      wrapWithProviders(provider, const ResponsiveHomeShell()),
+    );
+    await tester.pumpAndSettle();
+
+    // Folded cover screen: single pane ChatScreen only.
+    expect(find.byKey(const ValueKey('responsive-dual-pane-shell')), findsNothing);
+    expect(find.byType(ChatScreen), findsOneWidget);
+    expect(find.byType(ChatSessionsScreen), findsNothing);
+
+    // Unfold to Honor Magic V2 inner screen (718.67 x 781.33 dp): automatic side-by-side!
+    tester.view.physicalSize = const Size(718.67, 781.33);
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('responsive-dual-pane-shell')), findsOneWidget);
+    expect(find.byType(ChatSessionsScreen), findsOneWidget);
+    expect(find.byType(ChatScreen), findsOneWidget);
+
+    final sidebarRect = tester.getRect(find.byType(ChatSessionsScreen));
+    final chatRect = tester.getRect(find.byType(ChatScreen));
+    expect(chatRect.left, greaterThanOrEqualTo(sidebarRect.right));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('SettingsScreen with loaded skills and ModelApiSettingsScreen stay overflow-free at 718dp + 1.3x scale', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(718.67, 781.33);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final provider = (await tester.runAsync(() async {
+      final p = await buildReadyProvider();
+      await p.importSkill(
+        id: 'daily-brief',
+        markdownContent:
+            '---\nname: 每日简报助手\ndescription: 自动抓取日程、天气与关键技术新闻并生成简洁早报\n---\n\n## 步骤\n1. 读取日历\n',
+      );
+      return p;
+    }))!;
+    addTearDown(provider.dispose);
+
+    await tester.pumpWidget(
+      wrapWithProviders(provider, const SettingsScreen(), textScale: 1.3),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('settings-dual-column')), findsOneWidget);
+    expect(find.text('每日简报助手'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await tester.pumpWidget(
+      wrapWithProviders(provider, const ModelApiSettingsScreen(), textScale: 1.3),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    // Also stress test ResponsiveHomeShell unfolded at 1.3x text scale.
+    await tester.pumpWidget(
+      wrapWithProviders(provider, const ResponsiveHomeShell(), textScale: 1.3),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('responsive-dual-pane-shell')), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -7,6 +8,7 @@ import 'package:provider/provider.dart';
 import '../app.dart' show AppRadii;
 import '../constants.dart';
 import '../l10n/app_strings.dart';
+import '../layout/foldable_layout.dart';
 import '../services/capability_summary.dart';
 import '../models/provider_profile.dart';
 import '../providers/chat_provider.dart';
@@ -706,32 +708,51 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
           ),
         ),
       ),
-      ListTile(
-        title: const Text(AppStrings.apiFormat),
-        subtitle: Text(_apiFormat == ProviderProfile.anthropicFormat
-            ? 'Anthropic'
-            : AppStrings.openaiCompatible),
-        trailing: DropdownButton<String>(
-          value: _apiFormat,
-          items: const [
-            DropdownMenuItem(
-              value: ProviderProfile.anthropicFormat,
-              child: Text('Anthropic'),
-            ),
-            DropdownMenuItem(
-              value: ProviderProfile.openaiFormat,
-              child: Text(AppStrings.openaiCompatible),
+      Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(AppStrings.apiFormat),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: SegmentedButton<String>(
+                showSelectedIcon: false,
+                style: SegmentedButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                ),
+                segments: const [
+                  ButtonSegment(
+                    value: ProviderProfile.anthropicFormat,
+                    label: Text(
+                      'Anthropic',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  ButtonSegment(
+                    value: ProviderProfile.openaiFormat,
+                    label: Text(
+                      AppStrings.openaiCompatible,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+                selected: {_apiFormat},
+                onSelectionChanged: (selection) {
+                  final v = selection.first;
+                  setState(() {
+                    _apiFormat = v;
+                    _availableModels = [];
+                    _manualModelInput = false;
+                  });
+                  _scheduleSave();
+                },
+              ),
             ),
           ],
-          onChanged: (v) {
-            if (v == null) return;
-            setState(() {
-              _apiFormat = v;
-              _availableModels = [];
-              _manualModelInput = false;
-            });
-            _scheduleSave();
-          },
         ),
       ),
       Padding(
@@ -1192,23 +1213,86 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                     ),
                   ),
                 )
-              : ListView(
-                  padding: const EdgeInsets.symmetric(vertical: 4),
-                  children: [
-                    if (_loadError != null)
-                      ListTile(
-                        leading: const Icon(Icons.error_outline),
-                        title: Text(_loadError!),
-                        trailing: TextButton(
-                          onPressed: _loadSettings,
-                          child: const Text(AppStrings.retry),
+              : LayoutBuilder(
+                  builder: (context, constraints) {
+                    final mq = MediaQuery.of(context);
+                    final size = constraints.biggest.isFinite
+                        ? constraints.biggest
+                        : mq.size;
+                    final foldable = FoldableLayout.resolve(
+                      size,
+                      mq.displayFeatures,
+                      bottomInset: mq.viewInsets.bottom,
+                    );
+                    if (foldable.useDualPane(size)) {
+                      final gap = math.max(8.0, foldable.hingeGapWidth);
+                      return SingleChildScrollView(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 8,
+                          vertical: 8,
                         ),
-                      ),
-                    _profileList(theme),
-                    _profileForm(theme),
-                    _fallbackSettings(theme),
-                    _advancedSettings(theme),
-                  ],
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 1080),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                if (_loadError != null)
+                                  ListTile(
+                                    leading: const Icon(Icons.error_outline),
+                                    title: Text(_loadError!),
+                                    trailing: TextButton(
+                                      onPressed: _loadSettings,
+                                      child: const Text(AppStrings.retry),
+                                    ),
+                                  ),
+                                Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Expanded(
+                                      child: Column(
+                                        children: [
+                                          _profileList(theme),
+                                          _fallbackSettings(theme),
+                                        ],
+                                      ),
+                                    ),
+                                    SizedBox(width: gap),
+                                    Expanded(
+                                      child: Column(
+                                        children: [
+                                          _profileForm(theme),
+                                          _advancedSettings(theme),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    }
+                    return ListView(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      children: [
+                        if (_loadError != null)
+                          ListTile(
+                            leading: const Icon(Icons.error_outline),
+                            title: Text(_loadError!),
+                            trailing: TextButton(
+                              onPressed: _loadSettings,
+                              child: const Text(AppStrings.retry),
+                            ),
+                          ),
+                        _profileList(theme),
+                        _profileForm(theme),
+                        _fallbackSettings(theme),
+                        _advancedSettings(theme),
+                      ],
+                    );
+                  },
                 ),
     );
   }

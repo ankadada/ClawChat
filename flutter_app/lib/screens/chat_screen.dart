@@ -11,6 +11,7 @@ import '../services/browser_service.dart';
 import '../services/file_attachment_service.dart';
 import '../services/tools/tool_policy.dart';
 import '../widgets/agent_status_bar.dart';
+import '../widgets/claw_brand_mark.dart';
 import '../widgets/pasted_text_blocks.dart';
 import '../widgets/reasoning_text_panel.dart';
 import '../widgets/streaming_text.dart';
@@ -245,25 +246,24 @@ class _ChatScreenState extends State<ChatScreen> {
             ),
             actions: [
               if (browser.hasSession)
-                Padding(
-                  padding: const EdgeInsets.only(right: 4),
-                  child: ActionChip(
-                    avatar: Icon(
+                IconButton(
+                  tooltip: browser.isLoading ? '浏览器加载中' : '查看内置浏览器',
+                  onPressed: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(builder: (_) => const BrowserScreen()),
+                    );
+                  },
+                  icon: Badge(
+                    smallSize: 8,
+                    backgroundColor: browser.isLoading
+                        ? AppColors.statusAmber
+                        : cs.primary,
+                    child: Icon(
                       Icons.public_rounded,
-                      size: 15,
+                      size: 20,
                       color: cs.primary,
                     ),
-                    label: Text(
-                      browser.isLoading ? '浏览中' : '浏览器',
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(builder: (_) => const BrowserScreen()),
-                      );
-                    },
                   ),
                 ),
               IconButton(
@@ -339,20 +339,8 @@ class _ChatScreenState extends State<ChatScreen> {
           constraints: const BoxConstraints(maxWidth: 540),
           child: Column(
             children: [
-              Container(
-                width: 56,
-                height: 56,
-                decoration: BoxDecoration(
-                  color: cs.primary.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(18),
-                ),
-                child: Icon(
-                  Icons.terminal_rounded,
-                  size: 28,
-                  color: cs.primary,
-                ),
-              ),
-              const SizedBox(height: 14),
+              const ClawBrandMark(size: 62),
+              const SizedBox(height: 16),
               Text(
                 '口袋本地 Agent',
                 style: Theme.of(context)
@@ -385,59 +373,69 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               ],
               const SizedBox(height: 22),
-              Wrap(
-                spacing: 10,
-                runSpacing: 10,
-                alignment: WrapAlignment.center,
-                children: [
-                  for (final item in starters)
-                    SizedBox(
-                      width: 250,
-                      child: InkWell(
-                        onTap: () => _send(provider, item.$3),
-                        borderRadius: BorderRadius.circular(AppRadii.m),
-                        child: Container(
-                          padding: const EdgeInsets.all(14),
-                          decoration: BoxDecoration(
-                            color: cs.surfaceContainerLow,
+              LayoutBuilder(
+                builder: (context, constraints) {
+                  final twoCols = constraints.maxWidth >= 380;
+                  final cardWidth = twoCols
+                      ? (constraints.maxWidth - 10) / 2
+                      : constraints.maxWidth;
+                  return Wrap(
+                    spacing: 10,
+                    runSpacing: 10,
+                    children: [
+                      for (final item in starters)
+                        SizedBox(
+                          width: cardWidth,
+                          child: InkWell(
+                            onTap: () => _send(provider, item.$3),
                             borderRadius: BorderRadius.circular(AppRadii.m),
-                            border: Border.all(color: cs.outlineVariant),
-                          ),
-                          child: Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Icon(item.$1, size: 18, color: cs.primary),
-                              const SizedBox(width: 10),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      item.$2,
-                                      style: const TextStyle(
-                                        fontWeight: FontWeight.w600,
-                                        fontSize: 13,
-                                      ),
-                                    ),
-                                    const SizedBox(height: 3),
-                                    Text(
-                                      item.$3,
-                                      maxLines: 2,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 12,
-                                        color: AppColors.mutedText,
-                                      ),
-                                    ),
-                                  ],
-                                ),
+                            child: Container(
+                              padding: const EdgeInsets.all(14),
+                              decoration: BoxDecoration(
+                                color: cs.surfaceContainerLow,
+                                borderRadius: BorderRadius.circular(AppRadii.m),
+                                border: Border.all(color: cs.outlineVariant),
                               ),
-                            ],
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Icon(item.$1, size: 18, color: cs.primary),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          item.$2,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontWeight: FontWeight.w600,
+                                            fontSize: 13,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 3),
+                                        Text(
+                                          item.$3,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: const TextStyle(
+                                            fontSize: 12,
+                                            color: AppColors.mutedText,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
                           ),
                         ),
-                      ),
-                    ),
-                ],
+                    ],
+                  );
+                },
               ),
               const SizedBox(height: 20),
               Wrap(
@@ -741,28 +739,33 @@ class _MessageBubble extends StatelessWidget {
     final isUser = message.role == 'user';
 
     if (isUser) {
-      return Align(
-        alignment: Alignment.centerRight,
-        child: Container(
-          constraints: BoxConstraints(
-            maxWidth: MediaQuery.of(context).size.width * 0.82,
-          ),
-          margin: const EdgeInsets.symmetric(vertical: 6),
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          decoration: BoxDecoration(
-            color: cs.primary,
-            borderRadius: const BorderRadius.only(
-              topLeft: Radius.circular(18),
-              topRight: Radius.circular(18),
-              bottomLeft: Radius.circular(18),
-              bottomRight: Radius.circular(4),
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final maxBubble = constraints.maxWidth.isFinite
+              ? constraints.maxWidth * 0.82
+              : MediaQuery.of(context).size.width * 0.82;
+          return Align(
+            alignment: Alignment.centerRight,
+            child: Container(
+              constraints: BoxConstraints(maxWidth: maxBubble),
+              margin: const EdgeInsets.symmetric(vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: cs.primary,
+                borderRadius: const BorderRadius.only(
+                  topLeft: Radius.circular(18),
+                  topRight: Radius.circular(18),
+                  bottomLeft: Radius.circular(18),
+                  bottomRight: Radius.circular(4),
+                ),
+              ),
+              child: SelectableText(
+                message.textContent,
+                style: const TextStyle(color: Colors.white, height: 1.45),
+              ),
             ),
-          ),
-          child: SelectableText(
-            message.textContent,
-            style: const TextStyle(color: Colors.white, height: 1.45),
-          ),
-        ),
+          );
+        },
       );
     }
 

@@ -1,5 +1,10 @@
 import 'dart:ui';
 
+/// Material 3 Medium/Expanded threshold that reliably captures unfolded
+/// foldables (e.g., Honor Magic V2 at ~718dp, Galaxy Z Fold at ~673dp,
+/// Pixel Fold at ~700dp) as well as landscape tablets.
+const double kFoldableDualPaneBreakpoint = 600.0;
+
 enum FoldablePosture { flat, book, tabletop }
 
 final class FoldableLayout {
@@ -16,6 +21,34 @@ final class FoldableLayout {
   final Rect? occlusion;
 
   bool get hasSeparatedRegions => auxiliary != null;
+
+  /// True when the window should arrange primary + auxiliary panes side by side
+  /// (either physically split in book posture, or wide enough on an unfolded
+  /// foldable / tablet).
+  bool useDualPane(
+    Size size, {
+    double breakpoint = kFoldableDualPaneBreakpoint,
+  }) {
+    if (posture == FoldablePosture.book && auxiliary != null) return true;
+    return size.width >= breakpoint;
+  }
+
+  /// Width reserved for a physical vertical hinge occlusion when in book posture.
+  double get hingeGapWidth =>
+      posture == FoldablePosture.book ? (occlusion?.width ?? 0.0) : 0.0;
+
+  /// Computes a comfortable sidebar / left-pane width for dual-pane layouts.
+  double leftPaneWidth(
+    Size size, {
+    double minWidth = 248.0,
+    double maxWidth = 320.0,
+    double fraction = 0.36,
+  }) {
+    if (posture == FoldablePosture.book && auxiliary != null) {
+      return auxiliary!.width.clamp(minWidth, maxWidth);
+    }
+    return (size.width * fraction).clamp(minWidth, maxWidth);
+  }
 
   static FoldableLayout resolve(
     Size size,

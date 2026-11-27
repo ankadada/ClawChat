@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../app.dart';
 import '../models/chat_models.dart';
 import '../providers/chat_provider.dart';
+import '../widgets/claw_brand_mark.dart';
 import 'browser_screen.dart';
 import 'settings_screen.dart';
 import 'terminal_screen.dart';
@@ -82,26 +83,31 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
                 padding: const EdgeInsets.fromLTRB(14, 12, 10, 8),
                 child: Row(
                   children: [
-                    Icon(Icons.terminal_rounded, size: 20, color: cs.primary),
-                    const SizedBox(width: 8),
-                    Text(
-                      'ClawChat',
-                      style: Theme.of(context)
-                          .textTheme
-                          .titleMedium
-                          ?.copyWith(fontWeight: FontWeight.w700),
+                    const ClawBrandMark(size: 28, showShadow: false),
+                    const SizedBox(width: 9),
+                    Expanded(
+                      child: Text(
+                        'ClawChat',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context)
+                            .textTheme
+                            .titleMedium
+                            ?.copyWith(fontWeight: FontWeight.w700),
+                      ),
                     ),
-                    const Spacer(),
+                    const SizedBox(width: 6),
                     FilledButton.tonalIcon(
                       onPressed: () async {
                         await provider.createNewSession();
                         widget.onSessionSelected?.call();
                       },
-                      icon: const Icon(Icons.add_rounded, size: 18),
+                      icon: const Icon(Icons.add_rounded, size: 17),
                       label: const Text('新对话'),
                       style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
                         padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
+                          horizontal: 10,
                           vertical: 8,
                         ),
                       ),
@@ -277,6 +283,8 @@ class _QuickToolTile extends StatelessWidget {
               const SizedBox(height: 4),
               Text(
                 label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w500),
               ),
             ],

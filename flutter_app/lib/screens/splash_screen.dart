@@ -5,6 +5,7 @@ import '../app.dart';
 import '../providers/chat_provider.dart';
 import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
+import '../widgets/claw_brand_mark.dart';
 import 'onboarding_screen.dart';
 
 class SplashScreen extends StatefulWidget {
@@ -54,19 +55,7 @@ class _SplashScreenState extends State<SplashScreen> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 68,
-              height: 68,
-              decoration: BoxDecoration(
-                color: cs.primary.withValues(alpha: 0.12),
-                borderRadius: BorderRadius.circular(20),
-              ),
-              child: Icon(
-                Icons.terminal_rounded,
-                size: 34,
-                color: cs.primary,
-              ),
-            ),
+            const ClawBrandMark(size: 72),
             const SizedBox(height: 18),
             Text(
               'ClawChat',

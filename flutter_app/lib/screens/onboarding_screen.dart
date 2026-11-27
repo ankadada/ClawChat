@@ -7,6 +7,7 @@ import '../models/setup_state.dart';
 import '../providers/chat_provider.dart';
 import '../services/bootstrap_service.dart';
 import '../services/preferences_service.dart';
+import '../widgets/claw_brand_mark.dart';
 
 class _ProviderPreset {
   final String name;
@@ -174,38 +175,28 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 children: [
                   Row(
                     children: [
-                      Container(
-                        width: 44,
-                        height: 44,
-                        decoration: BoxDecoration(
-                          color: cs.primary.withValues(alpha: 0.12),
-                          borderRadius: BorderRadius.circular(14),
-                        ),
-                        child: Icon(
-                          Icons.terminal_rounded,
-                          color: cs.primary,
-                          size: 24,
-                        ),
-                      ),
+                      const ClawBrandMark(size: 46),
                       const SizedBox(width: 12),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'ClawChat',
-                            style: Theme.of(context)
-                                .textTheme
-                                .titleLarge
-                                ?.copyWith(fontWeight: FontWeight.w700),
-                          ),
-                          Text(
-                            '手机本地 AI Agent 客户端',
-                            style: Theme.of(context)
-                                .textTheme
-                                .bodySmall
-                                ?.copyWith(color: AppColors.mutedText),
-                          ),
-                        ],
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'ClawChat',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .titleLarge
+                                  ?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                            Text(
+                              '手机本地 AI Agent 客户端',
+                              style: Theme.of(context)
+                                  .textTheme
+                                  .bodySmall
+                                  ?.copyWith(color: AppColors.mutedText),
+                            ),
+                          ],
+                        ),
                       ),
                     ],
                   ),
