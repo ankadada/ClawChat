@@ -377,6 +377,7 @@ internal class ProcessManager(
         operationId: String? = null,
         continuationKey: CommandOwnerKey? = null,
         scopedEnvironment: Map<String, String> = emptyMap(),
+        skillEnvironment: Map<String, String> = emptyMap(),
     ): String {
         require(continuationKey == null || continuationKey.operationId == operationId) {
             "continuation operation identity mismatch"
@@ -387,19 +388,28 @@ internal class ProcessManager(
         require(validScopedEnvironment(scopedEnvironment)) {
             "invalid scoped command environment"
         }
+        require(validSkillEnvironment(skillEnvironment)) {
+            "invalid skill command environment"
+        }
+        val injectedEnvironment = LinkedHashMap<String, String>(
+            skillEnvironment.size + scopedEnvironment.size,
+        ).apply {
+            putAll(skillEnvironment)
+            putAll(scopedEnvironment)
+        }
         val cmd = buildInstallCommand(
             command,
             mountStorage,
-            preserveScopedEnvironment = scopedEnvironment.isNotEmpty(),
+            preserveScopedEnvironment = injectedEnvironment.isNotEmpty(),
         )
-        val env = prootEnv().toMutableMap().apply { putAll(scopedEnvironment) }
+        val env = prootEnv().toMutableMap().apply { putAll(injectedEnvironment) }
         // Keep this immutable while the reader thread is alive so a slow EOF
         // cannot race cleanup and emit an unredacted trailing line.
-        val secretValues = scopedEnvironment.values.sortedByDescending(String::length)
+        val secretValues = injectedEnvironment.values.sortedByDescending(String::length)
         val process = try {
             try {
                 if (continuationKey == null) {
-                    startDirectCommand(cmd, env, operationId, scopedEnvironment.keys)
+                    startDirectCommand(cmd, env, operationId, injectedEnvironment.keys)
                 } else {
                     startContinuationCommand(
                         cmd = cmd,
@@ -407,7 +417,7 @@ internal class ProcessManager(
                         key = continuationKey,
                         timeoutSeconds = timeoutSeconds,
                         operationId = operationId,
-                        scopedEnvironmentKeys = scopedEnvironment.keys,
+                        scopedEnvironmentKeys = injectedEnvironment.keys,
                     )
                 }
             } catch (error: Exception) {
@@ -415,13 +425,14 @@ internal class ProcessManager(
                     error.message ?: "scoped command start failed",
                     secretValues,
                 )
-                if (scopedEnvironment.isNotEmpty()) {
+                if (injectedEnvironment.isNotEmpty()) {
                     throw IllegalStateException(safeMessage)
                 }
                 throw error
             }
         } finally {
-            scopedEnvironment.keys.forEach(env::remove)
+            injectedEnvironment.keys.forEach(env::remove)
+            injectedEnvironment.clear()
         }
         val output = StringBuilder()
         val errorLines = StringBuilder()
@@ -722,6 +733,42 @@ internal class ProcessManager(
         if (environment.keys != SCOPED_ENVIRONMENT_KEYS) return false
         return validScopedValue(environment["LARKSUITE_CLI_APP_ID"], 256) &&
             validScopedValue(environment["LARKSUITE_CLI_APP_SECRET"], 512)
+    }
+
+    private fun validSkillEnvironment(environment: Map<String, String>): Boolean {
+        if (environment.isEmpty()) return true
+        if (environment.size > 20) return false
+        val nameRegex = Regex("^[A-Za-z_][A-Za-z0-9_]*$")
+        val protected = setOf(
+            "HOME",
+            "USER",
+            "PATH",
+            "SHELL",
+            "TERM",
+            "TMPDIR",
+            "LANG",
+            "COLUMNS",
+            "LINES",
+            "LD_LIBRARY_PATH",
+            "PROOT_TMP_DIR",
+            "PROOT_LOADER",
+            "PROOT_LOADER_32",
+            "OPENAI_API_KEY",
+            "CODEX_API_KEY",
+            "LARKSUITE_CLI_APP_ID",
+            "LARKSUITE_CLI_APP_SECRET",
+        )
+        for ((key, value) in environment) {
+            if (key.length > 128 || !nameRegex.matches(key)) return false
+            val upper = key.uppercase()
+            if (protected.contains(upper) ||
+                upper.startsWith("PROOT_") ||
+                upper.startsWith("CLAWCHAT_")) {
+                return false
+            }
+            if (!validScopedValue(value, 8192)) return false
+        }
+        return true
     }
 
     private fun validScopedValue(value: String?, maxLength: Int): Boolean =

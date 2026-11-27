@@ -525,8 +525,29 @@ class _SettingsScreenState extends State<SettingsScreen>
           ),
         ),
         Card(
-          child: provider.skills.isEmpty
-              ? const ListTile(
+          child: Column(
+            children: [
+              ListTile(
+                key: const ValueKey('settings-env-vars-entry'),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 2,
+                ),
+                leading: const Icon(Icons.vpn_key_outlined, size: 20),
+                title: const Text('环境变量与密钥'),
+                subtitle: Text(
+                  provider.prefs.envVars.isEmpty
+                      ? '未配置 · 供 Skill / CLI 使用的加密密钥变量'
+                      : '已配置 ${provider.prefs.envVars.length} 项 · 加密存储，值始终隐藏',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _showEnvVarsSheet(context, provider),
+              ),
+              const Divider(),
+              if (provider.skills.isEmpty)
+                const ListTile(
                   contentPadding: EdgeInsets.symmetric(
                     horizontal: 16,
                     vertical: 6,
@@ -537,80 +558,79 @@ class _SettingsScreenState extends State<SettingsScreen>
                     '可将 SKILL.md 放入 /root/workspace/.skills/<id>/ 或点击右上角导入',
                   ),
                 )
-              : Column(
-                  children: [
-                    for (var i = 0; i < provider.skills.length; i++) ...[
-                      if (i > 0) const Divider(),
-                      InkWell(
-                        onTap: () => _previewSkill(
-                          provider.skills[i],
-                          provider,
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 16,
-                            vertical: 10,
-                          ),
-                          child: Row(
-                            children: [
-                              Icon(
-                                Icons.description_outlined,
-                                size: 20,
-                                color: provider.skills[i].enabled
-                                    ? cs.primary
-                                    : AppColors.mutedText,
-                              ),
-                              const SizedBox(width: 14),
-                              Expanded(
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.start,
-                                  children: [
-                                    Text(
-                                      provider.skills[i].name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .bodyLarge
-                                          ?.copyWith(
-                                            fontWeight: FontWeight.w500,
-                                          ),
-                                    ),
-                                    if (provider
-                                        .skills[i].description.isNotEmpty) ...[
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        provider.skills[i].description,
-                                        maxLines: 2,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .bodySmall
-                                            ?.copyWith(
-                                              color: AppColors.mutedText,
-                                            ),
-                                      ),
-                                    ],
-                                  ],
-                                ),
-                              ),
-                              const SizedBox(width: 8),
-                              Switch(
-                                value: provider.skills[i].enabled,
-                                materialTapTargetSize:
-                                    MaterialTapTargetSize.shrinkWrap,
-                                onChanged: (v) => provider.setSkillEnabled(
-                                  provider.skills[i].id,
-                                  v,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
+              else
+                for (var i = 0; i < provider.skills.length; i++) ...[
+                  if (i > 0) const Divider(),
+                  InkWell(
+                    onTap: () => _previewSkill(
+                      provider.skills[i],
+                      provider,
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
                       ),
-                    ],
-                  ],
-                ),
+                      child: Row(
+                        children: [
+                          Icon(
+                            Icons.description_outlined,
+                            size: 20,
+                            color: provider.skills[i].enabled
+                                ? cs.primary
+                                : AppColors.mutedText,
+                          ),
+                          const SizedBox(width: 14),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  provider.skills[i].name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: Theme.of(context)
+                                      .textTheme
+                                      .bodyLarge
+                                      ?.copyWith(
+                                        fontWeight: FontWeight.w500,
+                                      ),
+                                ),
+                                if (provider
+                                    .skills[i].description.isNotEmpty) ...[
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    provider.skills[i].description,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodySmall
+                                        ?.copyWith(
+                                          color: AppColors.mutedText,
+                                        ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Switch(
+                            value: provider.skills[i].enabled,
+                            materialTapTargetSize:
+                                MaterialTapTargetSize.shrinkWrap,
+                            onChanged: (v) => provider.setSkillEnabled(
+                              provider.skills[i].id,
+                              v,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+            ],
+          ),
         ),
       ],
     );
@@ -823,6 +843,238 @@ class _SettingsScreenState extends State<SettingsScreen>
         ),
       ),
     );
+  }
+
+  static final RegExp _envVarNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
+  static const int _maxEnvVarCount = 100;
+  static const Set<String> _protectedEnvVarNames = {
+    'HOME',
+    'USER',
+    'PATH',
+    'SHELL',
+    'TERM',
+    'TMPDIR',
+    'LANG',
+    'COLUMNS',
+    'LINES',
+    'LD_LIBRARY_PATH',
+    'PROOT_TMP_DIR',
+    'PROOT_LOADER',
+    'PROOT_LOADER_32',
+    'OPENAI_API_KEY',
+    'CODEX_API_KEY',
+    'LARKSUITE_CLI_APP_ID',
+    'LARKSUITE_CLI_APP_SECRET',
+  };
+
+  Future<void> _showEnvVarsSheet(
+    BuildContext context,
+    ChatProvider provider,
+  ) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (sheetCtx, setSheetState) {
+          final envMap = provider.prefs.envVars;
+          final keys = envMap.keys.toList()..sort();
+          final cs = Theme.of(sheetCtx).colorScheme;
+
+          Future<void> openEditor({String? existingKey}) async {
+            final saved = await _showAddOrEditEnvVarDialog(
+              sheetCtx,
+              provider,
+              existingKey: existingKey,
+            );
+            if (saved) {
+              setSheetState(() {});
+              if (mounted) setState(() {});
+            }
+          }
+
+          Future<void> confirmDelete(String key) async {
+            final confirmed = await showDialog<bool>(
+              context: sheetCtx,
+              builder: (dlgCtx) => AlertDialog(
+                title: const Text('删除环境变量'),
+                content: Text('确定删除环境变量 $key？删除后依赖该变量的 Skill 将无法读取它。'),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.pop(dlgCtx, false),
+                    child: const Text('取消'),
+                  ),
+                  FilledButton(
+                    onPressed: () => Navigator.pop(dlgCtx, true),
+                    child: const Text('删除'),
+                  ),
+                ],
+              ),
+            );
+            if (confirmed != true) return;
+            final updated = Map<String, String>.from(provider.prefs.envVars)
+              ..remove(key);
+            provider.prefs.envVars = updated;
+            setSheetState(() {});
+            if (mounted) setState(() {});
+          }
+
+          return DraggableScrollableSheet(
+            expand: false,
+            initialChildSize: 0.65,
+            maxChildSize: 0.92,
+            builder: (_, scrollController) => Padding(
+              padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '环境变量与密钥',
+                          style: Theme.of(sheetCtx)
+                              .textTheme
+                              .titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
+                      ),
+                      FilledButton.tonalIcon(
+                        key: const ValueKey('env-vars-add-button'),
+                        onPressed: () => openEditor(),
+                        icon: const Icon(Icons.add_rounded, size: 18),
+                        label: const Text('添加'),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 8),
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainer,
+                      borderRadius: BorderRadius.circular(AppRadii.s),
+                    ),
+                    child: Text(
+                      '变量值采用本地加密存储且始终隐藏，不会向模型明文回显。Codex 模式可直接通过 \$VAR_NAME 使用；普通模式通过 bash 的 env_names 显式按名调用。',
+                      style: Theme.of(sheetCtx).textTheme.bodySmall?.copyWith(
+                            color: AppColors.mutedText,
+                            height: 1.4,
+                          ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  Expanded(
+                    child: keys.isEmpty
+                        ? Center(
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 16,
+                              ),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(
+                                    Icons.vpn_key_off_outlined,
+                                    size: 32,
+                                    color: AppColors.mutedText,
+                                  ),
+                                  const SizedBox(height: 10),
+                                  const Text('暂无环境变量'),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    '例如 GITHUB_TOKEN、JIRA_API_TOKEN、GOOGLE_ACCESS_TOKEN、FEISHU_APP_ID',
+                                    textAlign: TextAlign.center,
+                                    style: Theme.of(sheetCtx)
+                                        .textTheme
+                                        .bodySmall
+                                        ?.copyWith(color: AppColors.mutedText),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          )
+                        : ListView.separated(
+                            controller: scrollController,
+                            itemCount: keys.length,
+                            separatorBuilder: (_, __) =>
+                                const Divider(height: 1),
+                            itemBuilder: (_, idx) {
+                              final key = keys[idx];
+                              return ListTile(
+                                contentPadding: const EdgeInsets.symmetric(
+                                  horizontal: 4,
+                                  vertical: 2,
+                                ),
+                                leading: const Icon(
+                                  Icons.key_rounded,
+                                  size: 18,
+                                ),
+                                title: Text(
+                                  key,
+                                  style: const TextStyle(
+                                    fontFamily: 'DejaVuSansMono',
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                                subtitle: const Text('••••••'),
+                                onTap: () => openEditor(existingKey: key),
+                                trailing: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    IconButton(
+                                      tooltip: '更新变量值',
+                                      icon: const Icon(
+                                        Icons.edit_outlined,
+                                        size: 18,
+                                      ),
+                                      onPressed: () =>
+                                          openEditor(existingKey: key),
+                                    ),
+                                    IconButton(
+                                      key: ValueKey('env-var-delete-$key'),
+                                      tooltip: '删除环境变量',
+                                      icon: const Icon(
+                                        Icons.delete_outline_rounded,
+                                        size: 18,
+                                      ),
+                                      onPressed: () => confirmDelete(key),
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  Future<bool> _showAddOrEditEnvVarDialog(
+    BuildContext context,
+    ChatProvider provider, {
+    String? existingKey,
+  }) async {
+    final saved = await showDialog<bool>(
+      context: context,
+      builder: (_) => _EnvVarEditorDialog(
+        provider: provider,
+        existingKey: existingKey,
+        namePattern: _envVarNamePattern,
+        protectedNames: _protectedEnvVarNames,
+        maxCount: _maxEnvVarCount,
+      ),
+    );
+    return saved == true;
   }
 
   Widget _buildAppearanceSection(BuildContext context, ChatProvider provider) {
@@ -1210,6 +1462,151 @@ class _IconBadge extends StatelessWidget {
         borderRadius: BorderRadius.circular(10),
       ),
       child: Icon(icon, size: 19, color: color),
+    );
+  }
+}
+
+class _EnvVarEditorDialog extends StatefulWidget {
+  const _EnvVarEditorDialog({
+    required this.provider,
+    required this.namePattern,
+    required this.protectedNames,
+    required this.maxCount,
+    this.existingKey,
+  });
+
+  final ChatProvider provider;
+  final String? existingKey;
+  final RegExp namePattern;
+  final Set<String> protectedNames;
+  final int maxCount;
+
+  @override
+  State<_EnvVarEditorDialog> createState() => _EnvVarEditorDialogState();
+}
+
+class _EnvVarEditorDialogState extends State<_EnvVarEditorDialog> {
+  late final TextEditingController _keyController;
+  final TextEditingController _valueController = TextEditingController();
+  bool _obscure = true;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _keyController = TextEditingController(text: widget.existingKey ?? '');
+  }
+
+  @override
+  void dispose() {
+    _keyController.dispose();
+    _valueController.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final name = _keyController.text.trim();
+    final value = _valueController.text;
+    if (name.isEmpty) {
+      setState(() => _errorText = '变量名必填');
+      return;
+    }
+    if (name.length > 128 || !widget.namePattern.hasMatch(name)) {
+      setState(() => _errorText = '变量名只能包含字母、数字和下划线，且不能以数字开头');
+      return;
+    }
+    final upper = name.toUpperCase();
+    if (widget.protectedNames.contains(upper) ||
+        upper.startsWith('PROOT_') ||
+        upper.startsWith('CLAWCHAT_')) {
+      setState(() => _errorText = '$name 为系统保留变量名，不能覆盖');
+      return;
+    }
+    if (value.isEmpty) {
+      setState(() => _errorText = '变量值不能为空');
+      return;
+    }
+    if (value.length > 8192 ||
+        value.codeUnits.any((u) => u < 0x20 || u == 0x7f)) {
+      setState(() => _errorText = '变量值不能包含换行/控制字符，且不超过 8192 字符');
+      return;
+    }
+    final updated = Map<String, String>.from(widget.provider.prefs.envVars);
+    if (!updated.containsKey(name) && updated.length >= widget.maxCount) {
+      setState(() => _errorText = '环境变量数量已达上限（${widget.maxCount} 个）');
+      return;
+    }
+    updated[name] = value;
+    widget.provider.prefs.envVars = updated;
+    Navigator.pop(context, true);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isEditing = widget.existingKey != null;
+    return AlertDialog(
+      title: Text(isEditing ? '更新 ${widget.existingKey}' : '添加环境变量'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              key: const ValueKey('env-var-name-field'),
+              controller: _keyController,
+              readOnly: isEditing,
+              autocorrect: false,
+              enableSuggestions: false,
+              decoration: const InputDecoration(
+                labelText: '变量名',
+                hintText: '例如 GITHUB_TOKEN',
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const ValueKey('env-var-value-field'),
+              controller: _valueController,
+              obscureText: _obscure,
+              autocorrect: false,
+              enableSuggestions: false,
+              decoration: InputDecoration(
+                labelText: isEditing ? '新变量值（不显示旧值）' : '变量值',
+                suffixIcon: IconButton(
+                  tooltip: _obscure ? '显示' : '隐藏',
+                  icon: Icon(
+                    _obscure
+                        ? Icons.visibility_outlined
+                        : Icons.visibility_off_outlined,
+                    size: 18,
+                  ),
+                  onPressed: () => setState(() => _obscure = !_obscure),
+                ),
+              ),
+            ),
+            if (_errorText != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _errorText!,
+                style: TextStyle(
+                  fontSize: 12,
+                  color: Theme.of(context).colorScheme.error,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const ValueKey('env-var-save-button'),
+          onPressed: _save,
+          child: const Text('保存'),
+        ),
+      ],
     );
   }
 }

@@ -670,4 +670,54 @@ void main() {
     expect(themeAccentNotifier.value, PreferencesService.themeAccentGraphite);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('SettingsScreen manages encrypted environment variables for skills on 353dp screen', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      provider.dispose();
+    });
+
+    await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
+    await tester.pumpAndSettle();
+
+    final envEntry = find.byKey(const ValueKey('settings-env-vars-entry'));
+    await tester.scrollUntilVisible(envEntry, 250);
+    await tester.ensureVisible(envEntry);
+    await tester.pumpAndSettle();
+    await tester.tap(envEntry);
+    await tester.pumpAndSettle();
+
+    expect(find.text('暂无环境变量'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('env-vars-add-button')));
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const ValueKey('env-var-name-field')),
+      'JIRA_API_TOKEN',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('env-var-value-field')),
+      'secret_jira_value_123',
+    );
+    await tester.tap(find.byKey(const ValueKey('env-var-save-button')));
+    await tester.pumpAndSettle();
+
+    expect(provider.prefs.envVars['JIRA_API_TOKEN'], 'secret_jira_value_123');
+    expect(find.text('JIRA_API_TOKEN'), findsOneWidget);
+    expect(find.text('••••••'), findsOneWidget);
+    // Secret value must never appear in the UI list.
+    expect(find.textContaining('secret_jira_value_123'), findsNothing);
+
+    await tester.tap(find.byKey(const ValueKey('env-var-delete-JIRA_API_TOKEN')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('删除'));
+    await tester.pumpAndSettle();
+
+    expect(provider.prefs.envVars.containsKey('JIRA_API_TOKEN'), isFalse);
+    expect(tester.takeException(), isNull);
+  });
 }

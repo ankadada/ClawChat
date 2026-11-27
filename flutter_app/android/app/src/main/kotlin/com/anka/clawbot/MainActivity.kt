@@ -77,6 +77,49 @@ private fun validScopedLarkValue(value: String?, maxLength: Int): Boolean =
     value != null && value.isNotEmpty() && value.length <= maxLength &&
         value.none { it.code < 0x20 || it.code == 0x7f }
 
+private val SKILL_ENV_NAME_REGEX = Regex("^[A-Za-z_][A-Za-z0-9_]*$")
+private val PROTECTED_SKILL_ENV_KEYS = setOf(
+    "HOME",
+    "USER",
+    "PATH",
+    "SHELL",
+    "TERM",
+    "TMPDIR",
+    "LANG",
+    "COLUMNS",
+    "LINES",
+    "LD_LIBRARY_PATH",
+    "PROOT_TMP_DIR",
+    "PROOT_LOADER",
+    "PROOT_LOADER_32",
+    "OPENAI_API_KEY",
+    "CODEX_API_KEY",
+    "LARKSUITE_CLI_APP_ID",
+    "LARKSUITE_CLI_APP_SECRET",
+)
+
+internal fun parseSkillEnvironment(
+    rawEnvironment: Any?,
+): MutableMap<String, String>? {
+    if (rawEnvironment == null) return mutableMapOf()
+    val map = rawEnvironment as? Map<*, *> ?: return null
+    if (map.size > 20) return null
+    val values = LinkedHashMap<String, String>(map.size)
+    for ((key, value) in map) {
+        if (key !is String || value !is String) return null
+        if (key.length > 128 || !SKILL_ENV_NAME_REGEX.matches(key)) return null
+        val upper = key.uppercase()
+        if (PROTECTED_SKILL_ENV_KEYS.contains(upper) ||
+            upper.startsWith("PROOT_") ||
+            upper.startsWith("CLAWCHAT_")) {
+            return null
+        }
+        if (!validScopedLarkValue(value, 8192)) return null
+        values[key] = value
+    }
+    return values
+}
+
 class MainActivity : FlutterActivity() {
     private val CHANNEL = "com.anka.clawbot/native"
 
@@ -658,22 +701,34 @@ class MainActivity : FlutterActivity() {
                     val rawLarkCliCredentialScope =
                         call.argument<Any?>("larkCliCredentialScope")
                     val rawScopedEnvironment = call.argument<Any?>("scopedEnvironment")
+                    val rawSkillEnvironment = call.argument<Any?>("skillEnvironment")
                     val scopedEnvironment = parseScopedLarkEnvironment(
                         rawLarkCliCredentialScope,
                         rawScopedEnvironment,
                     )
+                    val skillEnvironment = parseSkillEnvironment(rawSkillEnvironment)
                     if (command == null) {
                         scopedEnvironment?.clear()
+                        skillEnvironment?.clear()
                         result.error("INVALID_ARGS", "command required", null)
                     } else if (scopedEnvironment == null) {
+                        skillEnvironment?.clear()
                         result.error(
                             "PROOT_LARK_CREDENTIAL_SCOPE_INVALID",
                             "lark-cli credential scope unavailable: LARK_CREDENTIAL_SCOPE_INVALID",
                             mapOf("reason" to "LARK_CREDENTIAL_SCOPE_INVALID"),
                         )
+                    } else if (skillEnvironment == null) {
+                        scopedEnvironment.clear()
+                        result.error(
+                            "PROOT_SKILL_ENV_INVALID",
+                            "skill environment scope invalid",
+                            mapOf("reason" to "SKILL_ENV_INVALID"),
+                        )
                     } else if (requireBackgroundContinuation &&
                         (operationId.isNullOrBlank() || continuationSessionId.isNullOrBlank())) {
                         scopedEnvironment.clear()
+                        skillEnvironment.clear()
                         result.error(
                             "INVALID_ARGS",
                             "background continuation identity required",
@@ -700,6 +755,7 @@ class MainActivity : FlutterActivity() {
                         val reserveOutcome = reservation.outcome
                         if (reserveOutcome != CommandReserveOutcome.NEW) {
                             scopedEnvironment.clear()
+                            skillEnvironment.clear()
                             val reason = if (
                                 reservation.admissionReason == CommandAdmissionReason.ADMITTED
                             ) {
@@ -744,6 +800,7 @@ class MainActivity : FlutterActivity() {
                                     operationId,
                                     continuationKey,
                                     scopedEnvironment,
+                                    skillEnvironment,
                                 )
                                 safeRunOnUiThread { result.success(output) }
                             } catch (e: Exception) {
@@ -756,6 +813,7 @@ class MainActivity : FlutterActivity() {
                                     )
                                 }
                                 scopedEnvironment.clear()
+                                skillEnvironment.clear()
                             }
                         }.start()
                     }

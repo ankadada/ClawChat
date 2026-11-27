@@ -387,6 +387,7 @@ class NativeBridge {
     bool requireBackgroundContinuation = false,
     bool larkCliCredentialScope = false,
     Map<String, String>? scopedEnvironment,
+    Map<String, String>? skillEnvironment,
   }) async {
     return (await _channel.invokeMethod<String>('runInProot', {
       'command': command,
@@ -399,6 +400,8 @@ class NativeBridge {
       'larkCliCredentialScope': larkCliCredentialScope,
       if (scopedEnvironment != null && scopedEnvironment.isNotEmpty)
         'scopedEnvironment': Map<String, String>.from(scopedEnvironment),
+      if (skillEnvironment != null && skillEnvironment.isNotEmpty)
+        'skillEnvironment': Map<String, String>.from(skillEnvironment),
     }))!;
   }
 

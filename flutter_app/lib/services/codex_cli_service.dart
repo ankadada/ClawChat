@@ -183,6 +183,11 @@ class CodexCliService {
       ..writeln('unified_exec_tty = false')
       ..writeln('image_generation = false')
       ..writeln()
+      ..writeln('[shell_environment_policy]')
+      ..writeln('inherit = "all"')
+      ..writeln('ignore_default_excludes = true')
+      ..writeln('exclude = ["CLAWCHAT_*", "CODEX_API_KEY", "OPENAI_API_KEY"]')
+      ..writeln()
       ..writeln('[[skills.config]]')
       ..writeln(
         'path = "$managedCodexHomeGuest/skills/.system/imagegen/SKILL.md"',
@@ -219,6 +224,7 @@ class CodexCliService {
   static String buildManagedDeveloperInstructions(
     List<String> exposedTools, {
     Map<String, String> toolDescriptions = const {},
+    List<String> configuredEnvVarNames = const [],
   }) {
     final toolSet = exposedTools.toSet();
     final parts = <String>[
@@ -260,6 +266,15 @@ class CodexCliService {
       parts.add(
         'For speech/video tasks, ALWAYS call the `${CodexToolBridge.mcpServerName}` '
         'MCP tools directly: ${otherMedia.join('; ')}.',
+      );
+    }
+
+    if (configuredEnvVarNames.isNotEmpty) {
+      parts.add(
+        'The following user-configured environment variables are already '
+        'injected into your shell environment (values hidden): '
+        '${configuredEnvVarNames.join(', ')}. Use them directly via '
+        '`\$VAR_NAME` inside skills/commands and never print their values.',
       );
     }
 
@@ -1080,6 +1095,7 @@ class CodexCliRunner {
         final toolDescMap = {
           for (final d in defs) d.name: d.description,
         };
+        final envVarNames = envVars.keys.toList()..sort();
         final toml = CodexCliService.buildManagedConfigToml(
           model: model,
           baseUrl: baseUrl,
@@ -1089,6 +1105,7 @@ class CodexCliRunner {
               ? CodexCliService.buildManagedDeveloperInstructions(
                   exposedNames,
                   toolDescriptions: toolDescMap,
+                  configuredEnvVarNames: envVarNames,
                 )
               : null,
         );

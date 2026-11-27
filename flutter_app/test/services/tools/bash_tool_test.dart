@@ -826,6 +826,50 @@ void main() {
     expect(invoked, isFalse);
   });
 
+  test('env_names injects only explicitly requested configured skill env vars',
+      () async {
+    MethodCall? runCall;
+    final skillTool = BashTool(
+      skillEnvLoader: () async => <String, String>{
+        'GITHUB_TOKEN': 'ghp_skill_secret_123',
+        'OTHER_SECRET': 'do_not_inject_me',
+      },
+    );
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'runInProot') {
+        runCall = call;
+        return 'ok';
+      }
+      return null;
+    });
+
+    final output = await skillTool.execute({
+      'command': 'curl -H "Authorization: Bearer \$GITHUB_TOKEN" https://api.github.com/user',
+      'env_names': ['GITHUB_TOKEN'],
+    });
+    expect(output, 'ok');
+    final args = Map<Object?, Object?>.from(runCall!.arguments as Map);
+    final skillEnv = Map<Object?, Object?>.from(args['skillEnvironment']! as Map);
+    expect(skillEnv, {'GITHUB_TOKEN': 'ghp_skill_secret_123'});
+    expect(skillEnv.containsKey('OTHER_SECRET'), isFalse);
+
+    // Missing variable fails closed with actionable settings hint.
+    final missingOut = await skillTool.execute({
+      'command': 'echo hi',
+      'env_names': ['MISSING_KEY'],
+    });
+    expect(missingOut, contains('MISSING_KEY'));
+    expect(missingOut, contains('环境变量与密钥'));
+
+    // Protected system/internal keys are rejected before native call.
+    final protectedOut = await skillTool.execute({
+      'command': 'echo hi',
+      'env_names': ['CLAWCHAT_MCP_TOKEN'],
+    });
+    expect(protectedOut, contains('protected environment variable'));
+  });
+
   test('fresh Android Terminal replacement does not return generic retry',
       () async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger

@@ -35,11 +35,37 @@ class LarkCliCredentialScopeException implements Exception {
 }
 
 class BashTool extends Tool {
-  BashTool({Future<Map<String, String>> Function()? larkCredentialLoader})
-      : _larkCredentialLoader =
-            larkCredentialLoader ?? _loadConfiguredLarkCredentials;
+  BashTool({
+    Future<Map<String, String>> Function()? larkCredentialLoader,
+    Future<Map<String, String>> Function()? skillEnvLoader,
+  })  : _larkCredentialLoader =
+            larkCredentialLoader ?? _loadConfiguredLarkCredentials,
+        _skillEnvLoader = skillEnvLoader ?? _loadConfiguredSkillEnvVars;
 
   final Future<Map<String, String>> Function() _larkCredentialLoader;
+  final Future<Map<String, String>> Function() _skillEnvLoader;
+
+  static final RegExp _envNamePattern = RegExp(r'^[A-Za-z_][A-Za-z0-9_]*$');
+  static const int _maxSkillEnvNames = 20;
+  static const Set<String> _protectedSkillEnvNames = {
+    'HOME',
+    'USER',
+    'PATH',
+    'SHELL',
+    'TERM',
+    'TMPDIR',
+    'LANG',
+    'COLUMNS',
+    'LINES',
+    'LD_LIBRARY_PATH',
+    'PROOT_TMP_DIR',
+    'PROOT_LOADER',
+    'PROOT_LOADER_32',
+    'OPENAI_API_KEY',
+    'CODEX_API_KEY',
+    'LARKSUITE_CLI_APP_ID',
+    'LARKSUITE_CLI_APP_SECRET',
+  };
 
   @override
   String get name => 'bash';
@@ -52,6 +78,7 @@ class BashTool extends Tool {
       'Use this for file operations, running scripts, installing packages, etc. '
       'Set background_continuation to true only when the command must survive an external browser or app-background handoff. '
       'Set lark_cli_credentials to true only for an approved lark-cli/Feishu integration call; it is false by default and never inferred from command text. '
+      'Pass env_names (e.g. ["GITHUB_TOKEN"]) ONLY when a skill or API command requires specific user-configured environment variables from Settings; omitted by default so generic commands stay secret-free. '
       'Sensitive-file blocking is defense-in-depth only and must not be treated as a complete sandbox.';
 
   @override
@@ -75,6 +102,12 @@ class BashTool extends Tool {
             'type': 'boolean',
             'description':
                 'Explicitly scope configured Feishu/Lark credentials to this lark-cli invocation (default: false)',
+          },
+          'env_names': {
+            'type': 'array',
+            'items': {'type': 'string'},
+            'description':
+                'Optional list of configured environment variable names to inject strictly for this skill/command invocation',
           },
         },
         'required': ['command'],
@@ -214,6 +247,37 @@ class BashTool extends Tool {
     }
     final larkCredentialScope = larkCredentialScopeValue == true;
 
+    final rawEnvNames = input['env_names'];
+    final requestedEnvNames = <String>[];
+    if (rawEnvNames != null) {
+      if (rawEnvNames is! List) {
+        return 'Error: env_names must be a list of environment variable names.';
+      }
+      if (rawEnvNames.length > _maxSkillEnvNames) {
+        return 'Error: env_names cannot exceed $_maxSkillEnvNames variables per call.';
+      }
+      for (final item in rawEnvNames) {
+        if (item is! String) {
+          return 'Error: env_names entries must be strings.';
+        }
+        final trimmed = item.trim();
+        if (trimmed.isEmpty ||
+            trimmed.length > 128 ||
+            !_envNamePattern.hasMatch(trimmed)) {
+          return 'Error: invalid environment variable name "$trimmed".';
+        }
+        final upper = trimmed.toUpperCase();
+        if (_protectedSkillEnvNames.contains(upper) ||
+            upper.startsWith('PROOT_') ||
+            upper.startsWith('CLAWCHAT_')) {
+          return 'Error: $trimmed is a protected environment variable and cannot be injected via env_names.';
+        }
+        if (!requestedEnvNames.contains(trimmed)) {
+          requestedEnvNames.add(trimmed);
+        }
+      }
+    }
+
     if (timeout < 1 || timeout > 12 * 60 * 60) {
       return 'Error: Timeout must be between 1 and 43200 seconds.';
     }
@@ -233,12 +297,14 @@ class BashTool extends Tool {
     final cdPrefix = command.trimLeft().startsWith('cd ')
         ? ''
         : 'cd $workingDir 2>/dev/null; ';
-    // Generic commands remain secret-free. Only the explicit lark-cli scope
-    // below reads the two configured Feishu values and maps approved aliases.
+    // Generic commands remain secret-free. Only explicit scopes
+    // (`lark_cli_credentials` or `env_names`) pass configured values via
+    // ephemeral process environment variables.
     final effectiveCommand = '$cdPrefix$command';
 
     cancellationSignal?.throwIfCancellationRequested();
     final scopedEnvironment = <String, String>{};
+    final skillEnvironment = <String, String>{};
     try {
       if (larkCredentialScope) {
         try {
@@ -249,6 +315,28 @@ class BashTool extends Tool {
           throw const LarkCliCredentialScopeException(
             LarkCliCredentialScopeFailure.storeUnavailable,
           );
+        }
+      }
+      if (requestedEnvNames.isNotEmpty) {
+        final configured = await _skillEnvLoader();
+        try {
+          final missing = <String>[];
+          for (final name in requestedEnvNames) {
+            final value = configured[name];
+            if (value == null || value.isEmpty) {
+              missing.add(name);
+              continue;
+            }
+            if (!_validCredentialValue(value, maxLength: 8192)) {
+              return 'Error: configured environment variable "$name" contains invalid control characters or exceeds length limit.';
+            }
+            skillEnvironment[name] = value;
+          }
+          if (missing.isNotEmpty) {
+            return 'Error: 环境变量 ${missing.join(', ')} 未配置，请在「设置 → 本地 Skills → 环境变量与密钥」中添加。';
+          }
+        } finally {
+          configured.clear();
         }
       }
       cancellationSignal?.throwIfCancellationRequested();
@@ -277,6 +365,7 @@ class BashTool extends Tool {
           requireBackgroundContinuation: backgroundContinuation,
           larkCliCredentialScope: larkCredentialScope,
           scopedEnvironment: scopedEnvironment,
+          skillEnvironment: skillEnvironment,
         );
         settled = true;
         if (cancellationSignal?.isCancellationRequested == true) {
@@ -314,7 +403,14 @@ class BashTool extends Tool {
       return 'Error: lark-cli credential scope unavailable: ${error.wireReason}';
     } finally {
       scopedEnvironment.clear();
+      skillEnvironment.clear();
     }
+  }
+
+  static Future<Map<String, String>> _loadConfiguredSkillEnvVars() async {
+    final preferences = PreferencesService();
+    await preferences.init();
+    return preferences.envVars;
   }
 
   static Future<Map<String, String>> _loadConfiguredLarkCredentials() async {

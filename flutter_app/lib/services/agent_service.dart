@@ -208,6 +208,7 @@ class AgentService {
       basePrompt: systemPrompt ?? '',
       sessionId: sessionId,
       memoryEnabled: memoryEnabled,
+      configuredEnvVarNames: envVars.keys.toList()..sort(),
     );
 
     final toolDefinitions = enableTools
@@ -572,6 +573,7 @@ class AgentService {
     required String basePrompt,
     required String? sessionId,
     required bool memoryEnabled,
+    List<String> configuredEnvVarNames = const [],
   }) async {
     final buf = StringBuffer(basePrompt.trim());
 
@@ -582,6 +584,17 @@ class AgentService {
         }
         buf.write(_skillService.buildSkillCatalogPrompt());
       } catch (_) {}
+    }
+
+    if (configuredEnvVarNames.isNotEmpty) {
+      buf.write(
+        '\n\nConfigured secret environment variable names (values hidden): '
+        '${configuredEnvVarNames.join(', ')}. '
+        'When a skill or command needs one of these variables, pass '
+        '`env_names: ["VAR_NAME"]` to `bash` (or `lark_cli_credentials: true` '
+        'for Feishu/Lark CLI). Never ask the user to paste secret values in '
+        'chat when the variable name is already configured.',
+      );
     }
 
     if (memoryEnabled && MemoryService.isEnabledForSessionSync(sessionId)) {

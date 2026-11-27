@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:clawchat/providers/chat_provider.dart';
+import 'package:clawchat/services/codex_cli_service.dart';
 import 'package:clawchat/services/draft_store.dart';
 import 'package:clawchat/services/preferences_service.dart';
 import 'package:clawchat/services/skill_service.dart';
@@ -215,5 +216,24 @@ void main() {
     // Unsupported value safely normalizes back to mist_blue.
     prefs.themeAccent = 'neon_rainbow';
     expect(prefs.themeAccent, PreferencesService.themeAccentMistBlue);
+  });
+
+  test('Codex managed config preserves user skill env vars while blocking internal API keys', () {
+    final toml = CodexCliService.buildManagedConfigToml(
+      model: 'gpt-5-codex',
+      baseUrl: 'https://proxy.example/v1',
+      developerInstructions: CodexCliService.buildManagedDeveloperInstructions(
+        const ['phone_read'],
+        configuredEnvVarNames: const ['GITHUB_TOKEN', 'JIRA_API_TOKEN'],
+      ),
+    );
+    expect(toml, contains('[shell_environment_policy]'));
+    expect(toml, contains('inherit = "all"'));
+    expect(toml, contains('ignore_default_excludes = true'));
+    expect(
+      toml,
+      contains('exclude = ["CLAWCHAT_*", "CODEX_API_KEY", "OPENAI_API_KEY"]'),
+    );
+    expect(toml, contains('GITHUB_TOKEN, JIRA_API_TOKEN'));
   });
 }

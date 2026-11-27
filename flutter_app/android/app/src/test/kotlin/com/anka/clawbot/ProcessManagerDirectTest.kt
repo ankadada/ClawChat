@@ -35,6 +35,22 @@ class ProcessManagerDirectTest {
     }
 
     @Test
+    fun nativeSkillEnvironmentParserValidatesKeysAndBlocksProtectedNames() {
+        assertEquals(emptyMap<String, String>(), parseSkillEnvironment(null))
+        assertEquals(
+            mapOf("GITHUB_TOKEN" to "ghp_123", "JIRA_API_TOKEN" to "tok_456"),
+            parseSkillEnvironment(
+                mapOf("GITHUB_TOKEN" to "ghp_123", "JIRA_API_TOKEN" to "tok_456"),
+            ),
+        )
+        assertNull(parseSkillEnvironment(mapOf("PATH" to "/tmp")))
+        assertNull(parseSkillEnvironment(mapOf("CLAWCHAT_MCP_TOKEN" to "abc")))
+        assertNull(parseSkillEnvironment(mapOf("PROOT_LOADER" to "/bin/sh")))
+        assertNull(parseSkillEnvironment(mapOf("1INVALID" to "abc")))
+        assertNull(parseSkillEnvironment(mapOf("GOOD_KEY" to "line1\nline2")))
+    }
+
+    @Test
     fun mcpStreamOversizedLineTerminatesChildAndDropsBytes() {
         val manager = mcpTestManager()
         val process = McpStreamFakeProcess()
