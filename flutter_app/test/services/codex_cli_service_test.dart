@@ -1,0 +1,388 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:clawchat/models/chat_models.dart';
+import 'package:clawchat/models/provider_profile.dart';
+import 'package:clawchat/services/agent_service.dart';
+import 'package:clawchat/services/codex_cli_service.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+class _MemorySink implements IOSink {
+  final StringBuffer written = StringBuffer();
+  bool closed = false;
+  final Completer<void> _done = Completer<void>();
+
+  @override
+  Encoding encoding = utf8;
+
+  @override
+  void add(List<int> data) => written.write(encoding.decode(data));
+
+  @override
+  void addError(Object error, [StackTrace? stackTrace]) {}
+
+  @override
+  Future addStream(Stream<List<int>> stream) async {
+    await for (final chunk in stream) {
+      add(chunk);
+    }
+  }
+
+  @override
+  Future close() async {
+    closed = true;
+    if (!_done.isCompleted) _done.complete();
+  }
+
+  @override
+  Future get done => _done.future;
+
+  @override
+  Future flush() async {}
+
+  @override
+  void write(Object? object) => written.write(object);
+
+  @override
+  void writeAll(Iterable objects, [String separator = '']) =>
+      written.writeAll(objects, separator);
+
+  @override
+  void writeCharCode(int charCode) => written.writeCharCode(charCode);
+
+  @override
+  void writeln([Object? object = '']) => written.writeln(object);
+}
+
+class _FakeCodexProcess implements CodexManagedProcess {
+  final StreamController<List<int>> stdoutCtrl = StreamController<List<int>>();
+  final StreamController<List<int>> stderrCtrl = StreamController<List<int>>();
+  final _MemorySink stdinSink = _MemorySink();
+  final Completer<int> exitCompleter = Completer<int>();
+  bool killed = false;
+
+  @override
+  Stream<List<int>> get stdout => stdoutCtrl.stream;
+
+  @override
+  Stream<List<int>> get stderr => stderrCtrl.stream;
+
+  @override
+  IOSink get stdin => stdinSink;
+
+  @override
+  Future<int> get exitCode => exitCompleter.future;
+
+  @override
+  bool kill([ProcessSignal signal = ProcessSignal.sigterm]) {
+    killed = true;
+    if (!stdoutCtrl.isClosed) stdoutCtrl.close();
+    if (!stderrCtrl.isClosed) stderrCtrl.close();
+    if (!exitCompleter.isCompleted) exitCompleter.complete(143);
+    return true;
+  }
+
+  void emitStdoutLine(String line) => stdoutCtrl.add(utf8.encode('$line\n'));
+  void emitStderr(String text) => stderrCtrl.add(utf8.encode(text));
+
+  Future<void> finish(int code) async {
+    await stdoutCtrl.close();
+    await stderrCtrl.close();
+    if (!exitCompleter.isCompleted) exitCompleter.complete(code);
+  }
+}
+
+void main() {
+  tearDown(() {
+    CodexCliService.prootRunnerForTesting = null;
+  });
+
+  group('CodexCliService config & command helpers', () {
+    test('normalizeBaseUrl appends /v1 for bare host and preserves proxy paths', () {
+      expect(CodexCliService.normalizeBaseUrl(''), '');
+      expect(
+        CodexCliService.normalizeBaseUrl('https://proxy.corp.internal/'),
+        'https://proxy.corp.internal/v1',
+      );
+      expect(
+        CodexCliService.normalizeBaseUrl('https://proxy.corp.internal/v1/'),
+        'https://proxy.corp.internal/v1',
+      );
+      expect(
+        CodexCliService.normalizeBaseUrl('https://proxy.corp.internal/ai/openai/v1'),
+        'https://proxy.corp.internal/ai/openai/v1',
+      );
+      expect(CodexCliService.normalizeBaseUrl('ftp://invalid.host'), '');
+    });
+
+    test('buildManagedConfigToml generates custom proxy provider without embedding API key', () {
+      final toml = CodexCliService.buildManagedConfigToml(
+        model: 'corp-prefix/gpt-5-codex',
+        baseUrl: 'https://proxy.corp.internal',
+        thinkingBudget: 10000,
+      );
+      expect(toml, contains('model = "corp-prefix/gpt-5-codex"'));
+      expect(toml, contains('model_reasoning_effort = "medium"'));
+      expect(toml, contains('sandbox_mode = "danger-full-access"'));
+      expect(toml, contains('model_provider = "clawchat_configured"'));
+      expect(toml, contains('base_url = "https://proxy.corp.internal/v1"'));
+      expect(toml, contains('wire_api = "responses"'));
+      expect(toml, contains('env_key = "CLAWCHAT_CODEX_API_KEY"'));
+      expect(toml, isNot(contains('sk-')));
+    });
+
+    test('buildManagedConfigToml omits custom provider when baseUrl is empty', () {
+      final toml = CodexCliService.buildManagedConfigToml(
+        model: 'gpt-5-codex',
+      );
+      expect(toml, contains('model = "gpt-5-codex"'));
+      expect(toml, isNot(contains('[model_providers.')));
+    });
+
+    test('buildExecCommand switches cleanly between exec and exec resume', () {
+      final fresh = CodexCliService.buildExecCommand(cwd: '/root/workspace');
+      expect(fresh, [
+        'codex',
+        'exec',
+        '--json',
+        '--skip-git-repo-check',
+        '--dangerously-bypass-approvals-and-sandbox',
+        '-C',
+        '/root/workspace',
+        '-',
+      ]);
+
+      final resumed = CodexCliService.buildExecCommand(
+        cwd: '/root/workspace',
+        threadId: '0199a213-81c0-7800-8aa1-bbab2a035a53',
+      );
+      expect(resumed, [
+        'codex',
+        'exec',
+        'resume',
+        '0199a213-81c0-7800-8aa1-bbab2a035a53',
+        '--json',
+        '--skip-git-repo-check',
+        '--dangerously-bypass-approvals-and-sandbox',
+        '-',
+      ]);
+    });
+
+    test('checkInstallation parses FOUND and MISSING probes', () async {
+      CodexCliService.prootRunnerForTesting = (cmd, {int timeout = 30}) async =>
+          'FOUND|aarch64|/usr/local/bin/codex|codex-cli 0.172.0\n';
+      final found = await CodexCliService.checkInstallation();
+      expect(found.installed, isTrue);
+      expect(found.arch, 'aarch64');
+      expect(found.binaryPath, '/usr/local/bin/codex');
+      expect(found.version, 'codex-cli 0.172.0');
+
+      CodexCliService.prootRunnerForTesting = (cmd, {int timeout = 30}) async =>
+          'MISSING|aarch64||\n';
+      final missing = await CodexCliService.checkInstallation();
+      expect(missing.installed, isFalse);
+      expect(missing.arch, 'aarch64');
+    });
+  });
+
+  group('CodexJsonlParser', () {
+    test('parses incremental updates without duplicating text and maps tools + usage', () {
+      final parser = CodexJsonlParser();
+
+      expect(
+        parser.parseLine('{"type":"thread.started","thread_id":"thr_123"}'),
+        isEmpty,
+      );
+      expect(parser.threadId, 'thr_123');
+
+      final started = parser.parseLine('{"type":"turn.started"}');
+      expect(started.single, isA<AgentThinking>());
+
+      final r1 = parser.parseLine(
+        '{"type":"item.updated","item":{"id":"r1","type":"reasoning","text":"Checking"}}',
+      );
+      expect((r1.single as AgentReasoningDelta).text, 'Checking');
+
+      final r2 = parser.parseLine(
+        '{"type":"item.completed","item":{"id":"r1","type":"reasoning","text":"Checking files"}}',
+      );
+      expect((r2.single as AgentReasoningDelta).text, ' files');
+
+      final toolStart = parser.parseLine(
+        '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"ls -la"}}',
+      );
+      expect((toolStart.single as AgentToolStart).toolName, 'codex_bash');
+
+      final toolDone = parser.parseLine(
+        '{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"ls -la","aggregated_output":"README.md","exit_code":0}}',
+      );
+      final doneEvt = toolDone.single as AgentToolDone;
+      expect(doneEvt.output, 'README.md');
+      expect(doneEvt.isError, isFalse);
+
+      final m1 = parser.parseLine(
+        '{"type":"item.updated","item":{"id":"m1","type":"agent_message","text":"Hello"}}',
+      );
+      expect((m1.single as AgentTextDelta).text, 'Hello');
+
+      final m2 = parser.parseLine(
+        '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Hello world!"}}',
+      );
+      expect((m2.single as AgentTextDelta).text, ' world!');
+      expect(parser.finalText, 'Hello world!');
+
+      parser.parseLine(
+        '{"type":"turn.completed","usage":{"input_tokens":120,"output_tokens":34,"cached_input_tokens":50}}',
+      );
+      expect(parser.usage?.inputTokens, 120);
+      expect(parser.usage?.outputTokens, 34);
+      expect(parser.usage?.cacheReadInputTokens, 50);
+      expect(parser.hadToolCalls, isTrue);
+    });
+  });
+
+  group('CodexCliRunner end-to-end', () {
+    late Directory tempRootfs;
+
+    setUp(() async {
+      tempRootfs = await Directory.systemTemp.createTemp('clawchat_codex_test_');
+    });
+
+    tearDown(() {
+      if (tempRootfs.existsSync()) tempRootfs.deleteSync(recursive: true);
+    });
+
+    test('writes key-free managed config.toml, injects key via env only, and streams completion', () async {
+      final fakeProc = _FakeCodexProcess();
+      List<String>? capturedArgs;
+      Map<String, String>? capturedEnv;
+      String? capturedThreadId;
+
+      final runner = CodexCliRunner(
+        prootConfigProvider: () async => {
+          'executable': '/fake/libproot.so',
+          'rootfsDir': tempRootfs.path,
+          'tmpDir': '${tempRootfs.path}/tmp',
+          'configDir': '${tempRootfs.path}/cfg',
+          'homeDir': '${tempRootfs.path}/home',
+          'libDir': '${tempRootfs.path}/lib',
+          'nativeLibDir': '/fake',
+          'storageGranted': 'false',
+          'PROOT_TMP_DIR': '${tempRootfs.path}/tmp',
+          'PROOT_LOADER': '/fake/libprootloader.so',
+          'PROOT_LOADER_32': '/fake/libprootloader32.so',
+          'LD_LIBRARY_PATH': '/fake',
+          'machine': 'aarch64',
+        },
+        processStarter: (exe, args, env) async {
+          capturedArgs = args;
+          capturedEnv = env;
+          scheduleMicrotask(() async {
+            fakeProc.emitStdoutLine('{"type":"thread.started","thread_id":"thr_abc"}');
+            fakeProc.emitStdoutLine('{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"All set"}}');
+            fakeProc.emitStdoutLine('{"type":"turn.completed","usage":{"input_tokens":10,"output_tokens":5}}');
+            await fakeProc.finish(0);
+          });
+          return fakeProc;
+        },
+      );
+
+      const secretKey = 'sk-super-secret-company-key-12345';
+      final events = await runner
+          .run(
+            prompt: 'Inspect workspace',
+            model: 'corp/gpt-5-codex',
+            apiKey: secretKey,
+            baseUrl: 'https://proxy.corp.internal',
+            onThreadId: (tid) => capturedThreadId = tid,
+          )
+          .toList();
+
+      // Managed config.toml was created with proxy config and ZERO API key.
+      final configFile = File('${tempRootfs.path}/root/.clawchat-codex/config.toml');
+      expect(configFile.existsSync(), isTrue);
+      final configText = configFile.readAsStringSync();
+      expect(configText, contains('base_url = "https://proxy.corp.internal/v1"'));
+      expect(configText, isNot(contains(secretKey)));
+
+      // API key is injected via OS process env, NEVER in CLI argv.
+      expect(capturedEnv?[CodexCliService.managedApiKeyEnvName], secretKey);
+      expect(capturedEnv?['CODEX_API_KEY'], secretKey);
+      expect(capturedArgs!.join(' '), isNot(contains(secretKey)));
+      expect(fakeProc.stdinSink.written.toString(), 'Inspect workspace');
+      expect(fakeProc.stdinSink.closed, isTrue);
+
+      expect(capturedThreadId, 'thr_abc');
+      expect(events.whereType<AgentTextDelta>().map((e) => e.text).join(), 'All set');
+      final complete = events.whereType<AgentComplete>().single;
+      expect(complete.finalText, 'All set');
+      expect(complete.inputTokens, 10);
+      expect(complete.outputTokens, 5);
+    });
+
+    test('redacts API key from stderr error output on non-zero exit', () async {
+      final fakeProc = _FakeCodexProcess();
+      const secretKey = 'sk-do-not-leak-99999';
+
+      final runner = CodexCliRunner(
+        prootConfigProvider: () async => {
+          'executable': '/fake/libproot.so',
+          'rootfsDir': tempRootfs.path,
+          'tmpDir': '${tempRootfs.path}/tmp',
+          'configDir': '${tempRootfs.path}/cfg',
+          'homeDir': '${tempRootfs.path}/home',
+          'libDir': '${tempRootfs.path}/lib',
+          'nativeLibDir': '/fake',
+          'storageGranted': 'false',
+          'PROOT_TMP_DIR': '${tempRootfs.path}/tmp',
+          'PROOT_LOADER': '/fake/libprootloader.so',
+          'PROOT_LOADER_32': '/fake/libprootloader32.so',
+          'LD_LIBRARY_PATH': '/fake',
+          'machine': 'aarch64',
+        },
+        processStarter: (exe, args, env) async {
+          scheduleMicrotask(() async {
+            fakeProc.emitStderr('auth failed for token $secretKey');
+            await fakeProc.finish(1);
+          });
+          return fakeProc;
+        },
+      );
+
+      final events = await runner
+          .run(
+            prompt: 'hi',
+            model: 'gpt-5-codex',
+            apiKey: secretKey,
+          )
+          .toList();
+
+      final err = events.whereType<AgentError>().single;
+      expect(err.message, isNot(contains(secretKey)));
+      expect(err.message, contains('退出码 1'));
+    });
+
+    test('ProviderProfile and ChatSession round-trip codex_cli format and codexThreadId', () {
+      final profile = ProviderProfile(
+        name: 'Company Codex',
+        apiFormat: ProviderProfile.codexCliFormat,
+        apiKey: 'sk-test',
+        baseUrl: 'https://proxy.corp.internal',
+        model: 'corp/gpt-5-codex',
+        maxTokens: 8192,
+        thinkingBudget: 0,
+        temperature: 0.7,
+      );
+      final restoredProfile = ProviderProfile.fromJson(profile.toJson());
+      expect(restoredProfile.apiFormat, ProviderProfile.codexCliFormat);
+
+      final session = ChatSession(
+        id: 'sess-1',
+        codexThreadId: 'thr_0199a213',
+      );
+      final restoredSession = ChatSession.fromJson(session.toJson());
+      expect(restoredSession.codexThreadId, 'thr_0199a213');
+    });
+  });
+}

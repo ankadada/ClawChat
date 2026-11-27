@@ -8,6 +8,7 @@ import 'package:clawchat/screens/chat_sessions_screen.dart';
 import 'package:clawchat/screens/model_api_settings_screen.dart';
 import 'package:clawchat/screens/settings_screen.dart';
 import 'package:clawchat/services/browser_service.dart';
+import 'package:clawchat/services/codex_cli_service.dart';
 import 'package:clawchat/services/draft_store.dart';
 import 'package:clawchat/services/preferences_service.dart';
 import 'package:clawchat/services/skill_service.dart';
@@ -297,6 +298,35 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byType(DropdownButtonFormField<String>), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ModelApiSettingsScreen exposes Codex CLI mode with status panel and one-click install on 353dp screen', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    CodexCliService.prootRunnerForTesting = (cmd, {int timeout = 30}) async =>
+        'MISSING|aarch64||\n';
+    addTearDown(() {
+      CodexCliService.prootRunnerForTesting = null;
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(provider.dispose);
+
+    await tester.pumpWidget(
+      wrapWithProviders(provider, const ModelApiSettingsScreen()),
+    );
+    await tester.pumpAndSettle();
+
+    final codexSegment = find.text('Codex CLI');
+    await tester.ensureVisible(codexSegment);
+    await tester.tap(codexSegment);
+    await tester.pumpAndSettle();
+
+    expect(find.byKey(const ValueKey('codex-cli-status-panel')), findsOneWidget);
+    expect(find.byKey(const ValueKey('codex-cli-install-button')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

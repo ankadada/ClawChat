@@ -11,6 +11,7 @@ import '../models/provider_profile.dart';
 import '../models/workspace.dart';
 import '../services/agent_service.dart';
 import '../services/browser_service.dart';
+import '../services/codex_cli_service.dart';
 import '../services/context_manager.dart';
 import '../services/draft_store.dart';
 import '../services/file_attachment_service.dart';
@@ -55,6 +56,7 @@ class ChatProvider extends ChangeNotifier {
   final BrowserService _browserService;
   final DraftStore _draftStore;
   final ContextManager _contextManager;
+  final CodexCliRunner Function() _codexRunnerFactory;
 
   List<ChatSession> _sessions = [];
   String? _currentSessionId;
@@ -69,6 +71,7 @@ class ChatProvider extends ChangeNotifier {
 
   AgentService? _activeAgent;
   LlmService? _activeLlm;
+  CodexCliRunner? _activeCodexRunner;
   int _activeRunToken = 0;
   String? _activeRunSessionId;
 
@@ -87,12 +90,14 @@ class ChatProvider extends ChangeNotifier {
     BrowserService? browserService,
     DraftStore? draftStore,
     ContextManager? contextManager,
+    CodexCliRunner Function()? codexRunnerFactory,
   })  : _prefs = prefs ?? PreferencesService(),
         _storage = storage ?? SessionStorage(),
         _skillService = skillService ?? SkillService(prefs: prefs),
         _browserService = browserService ?? BrowserService.instance,
         _draftStore = draftStore ?? DraftStore(),
-        _contextManager = contextManager ?? ContextManager();
+        _contextManager = contextManager ?? ContextManager(),
+        _codexRunnerFactory = codexRunnerFactory ?? CodexCliRunner.new;
 
   // ── Public getters ──────────────────────────────────────────────
 
@@ -409,6 +414,7 @@ class ChatProvider extends ChangeNotifier {
     if (_activeRunSessionId == session.id) cancelAgent();
     session.messages.clear();
     session.contextSummary = null;
+    session.codexThreadId = null;
     session.inFlightAgentRun = null;
     session.title = '新对话';
     session.updatedAt = DateTime.now();
@@ -507,7 +513,9 @@ class ChatProvider extends ChangeNotifier {
 
     final session = currentSession ?? await createNewSession();
     final profile = _prefs.activeProfile;
-    if (profile.apiKey.trim().isEmpty) {
+    final needsApiKey = profile.apiFormat != ProviderProfile.codexCliFormat ||
+        profile.baseUrl.trim().isNotEmpty;
+    if (needsApiKey && profile.apiKey.trim().isEmpty) {
       _agentStatus = AgentStatus.error;
       _errorMessage = '请先在「设置 → 模型与 API」配置 API Key。';
       _safeNotify();
@@ -560,6 +568,9 @@ class ChatProvider extends ChangeNotifier {
       session.messages.removeLast();
     }
     if (session.messages.isEmpty) return;
+    if (session.messages.where((m) => m.role == 'user').length <= 1) {
+      session.codexThreadId = null;
+    }
     session.updatedAt = DateTime.now();
     await _storage.saveSession(session);
     _safeNotify();
@@ -570,6 +581,8 @@ class ChatProvider extends ChangeNotifier {
     _activeRunToken++;
     _activeAgent?.cancel();
     _activeLlm?.dispose();
+    _activeCodexRunner?.cancel();
+    _activeCodexRunner = null;
     if (_pendingApproval != null && !_pendingApproval!.completer.isCompleted) {
       _pendingApproval!.completer.complete(false);
     }
@@ -621,6 +634,7 @@ class ChatProvider extends ChangeNotifier {
 
     final profile = _prefs.activeProfile;
     final formatStr = session.apiFormatOverride ?? profile.apiFormat;
+    final isCodexCli = formatStr == ProviderProfile.codexCliFormat;
     final apiFormat = formatStr == 'openai'
         ? ApiFormat.openai
         : ApiFormat.anthropic;
@@ -631,51 +645,88 @@ class ChatProvider extends ChangeNotifier {
         ? session.modelOverride!
         : profile.model;
 
-    final llmConfig = LlmConfig(
-      apiKey: profile.apiKey,
-      baseUrl: baseUrl,
-      model: model,
-      format: apiFormat,
-      maxTokens: profile.maxTokens,
-      thinkingBudget: profile.thinkingBudget,
-      temperature: profile.temperature,
-    );
+    ToolRegistry? tools;
+    Stream<AgentEvent> eventStream;
 
-    final llm = LlmService(llmConfig);
-    final tools = ToolRegistry.withDefaults(
-      prefs: _prefs,
-      skillService: _skillService,
-      browserService: _browserService,
-    );
+    if (isCodexCli) {
+      final runner = _codexRunnerFactory();
+      _activeCodexRunner = runner;
+      final prompt = _buildCodexPrompt(session);
+      final workspaceRoot = workspaceForSession(session).rootPath;
+      eventStream = runner.run(
+        prompt: prompt,
+        model: model,
+        apiKey: profile.apiKey,
+        baseUrl: baseUrl,
+        thinkingBudget: profile.thinkingBudget,
+        cwd: workspaceRoot,
+        threadId: session.codexThreadId,
+        envVars: _prefs.envVars,
+        onThreadId: (tid) {
+          if (_disposed || runToken != _activeRunToken) return;
+          session.codexThreadId = tid;
+          unawaited(_storage.saveSession(session).catchError((_) {}));
+        },
+      );
+    } else {
+      final llmConfig = LlmConfig(
+        apiKey: profile.apiKey,
+        baseUrl: baseUrl,
+        model: model,
+        format: apiFormat,
+        maxTokens: profile.maxTokens,
+        thinkingBudget: profile.thinkingBudget,
+        temperature: profile.temperature,
+      );
 
-    final policy = ToolPolicy(
-      approvalRequiredFor: switch (_prefs.toolApprovalPolicy) {
-        PreferencesService.toolApprovalAlways => const {
-            ToolRisk.moderate,
-            ToolRisk.dangerous,
-          },
-        PreferencesService.toolApprovalAuto => const {ToolRisk.dangerous},
-        _ => const {ToolRisk.moderate, ToolRisk.dangerous},
-      },
-      onApprovalRequired: _requestToolApproval,
-      deniedToolNames: _prefs.deniedToolNames,
-      bashCommandDenyPatterns: _prefs.bashCommandDenyPatterns,
-    );
+      final llm = LlmService(llmConfig);
+      tools = ToolRegistry.withDefaults(
+        prefs: _prefs,
+        skillService: _skillService,
+        browserService: _browserService,
+      );
 
-    final agent = AgentService(
-      llm: llm,
-      tools: tools,
-      policy: policy,
-      skillService: _skillService,
-    );
-    _activeLlm = llm;
-    _activeAgent = agent;
+      final policy = ToolPolicy(
+        approvalRequiredFor: switch (_prefs.toolApprovalPolicy) {
+          PreferencesService.toolApprovalAlways => const {
+              ToolRisk.moderate,
+              ToolRisk.dangerous,
+            },
+          PreferencesService.toolApprovalAuto => const {ToolRisk.dangerous},
+          _ => const {ToolRisk.moderate, ToolRisk.dangerous},
+        },
+        onApprovalRequired: _requestToolApproval,
+        deniedToolNames: _prefs.deniedToolNames,
+        bashCommandDenyPatterns: _prefs.bashCommandDenyPatterns,
+      );
 
-    final systemPrompt = (session.systemPrompt?.trim().isNotEmpty == true)
-        ? session.systemPrompt!
-        : (_prefs.systemPrompt?.trim().isNotEmpty == true
-            ? _prefs.systemPrompt!
-            : AppConstants.defaultSystemPrompt);
+      final agent = AgentService(
+        llm: llm,
+        tools: tools,
+        policy: policy,
+        skillService: _skillService,
+      );
+      _activeLlm = llm;
+      _activeAgent = agent;
+
+      final systemPrompt = (session.systemPrompt?.trim().isNotEmpty == true)
+          ? session.systemPrompt!
+          : (_prefs.systemPrompt?.trim().isNotEmpty == true
+              ? _prefs.systemPrompt!
+              : AppConstants.defaultSystemPrompt);
+
+      final apiMessages = session.toApiMessages();
+      eventStream = agent.run(
+        messages: apiMessages,
+        systemPrompt: systemPrompt,
+        maxIterations: _prefs.agentMaxIterations,
+        sessionId: session.id,
+        runAttemptId: runAttemptId,
+        envVars: _prefs.envVars,
+        memoryEnabled: _prefs.memoryEnabled,
+        historyMessages: session.messages,
+      );
+    }
 
     // Track per-iteration assistant/tool messages cleanly.
     final currentTurnText = StringBuffer();
@@ -712,18 +763,7 @@ class ChatProvider extends ChangeNotifier {
     }
 
     try {
-      final apiMessages = session.toApiMessages();
-
-      await for (final event in agent.run(
-        messages: apiMessages,
-        systemPrompt: systemPrompt,
-        maxIterations: _prefs.agentMaxIterations,
-        sessionId: session.id,
-        runAttemptId: runAttemptId,
-        envVars: _prefs.envVars,
-        memoryEnabled: _prefs.memoryEnabled,
-        historyMessages: session.messages,
-      )) {
+      await for (final event in eventStream) {
         if (_disposed || runToken != _activeRunToken) break;
 
         if (event is AgentThinking) {
@@ -798,6 +838,14 @@ class ChatProvider extends ChangeNotifier {
           _safeNotify();
         } else if (event is AgentError) {
           await flushAssistantAndTools();
+          if (isCodexCli && session.codexThreadId != null) {
+            final lower = event.message.toLowerCase();
+            if (lower.contains('not found') ||
+                lower.contains('no rollout') ||
+                lower.contains('invalid thread')) {
+              session.codexThreadId = null;
+            }
+          }
           final classified =
               ProviderErrorClassifier.classify(event.cause ?? event.message);
           final hint = classified.retryHint;
@@ -836,6 +884,7 @@ class ChatProvider extends ChangeNotifier {
         await _storage.saveSession(session);
         _activeAgent = null;
         _activeLlm = null;
+        _activeCodexRunner = null;
         _activeRunSessionId = null;
         if (_agentStatus != AgentStatus.error) {
           _agentStatus = AgentStatus.idle;
@@ -845,8 +894,39 @@ class ChatProvider extends ChangeNotifier {
       try {
         await NativeBridge.stopAgentServiceForSession(session.id);
       } catch (_) {}
-      await tools.dispose();
+      await tools?.dispose();
     }
+  }
+
+  String _buildCodexPrompt(ChatSession session) {
+    final textMessages = session.messages
+        .where((m) =>
+            !m.isSystemNotice &&
+            !m.hasAssistantError &&
+            m.textContent.trim().isNotEmpty)
+        .toList();
+    if (textMessages.isEmpty) return '';
+    final latest = textMessages.last.textContent.trim();
+    // When resuming an existing Codex thread, or on the very first turn, pass
+    // the latest user prompt directly without duplicating history.
+    if (session.codexThreadId != null || textMessages.length <= 1) {
+      return latest;
+    }
+    // Switching from another model into Codex CLI mid-session: include recent
+    // turns as compact context so the new Codex thread has continuity.
+    final prior = textMessages.sublist(0, textMessages.length - 1);
+    final recent =
+        prior.length > 8 ? prior.sublist(prior.length - 8) : prior;
+    final buf = StringBuffer('[Previous conversation context]\n');
+    for (final m in recent) {
+      final role = m.role == 'user' ? 'User' : 'Assistant';
+      buf.writeln('$role: ${m.textContent.trim()}');
+    }
+    buf
+      ..writeln()
+      ..writeln('[Current user request]')
+      ..write(latest);
+    return buf.toString();
   }
 
   void _safeNotify() {
@@ -859,6 +939,7 @@ class ChatProvider extends ChangeNotifier {
     _streamFlusher.cancel();
     _activeAgent?.cancel();
     _activeLlm?.dispose();
+    _activeCodexRunner?.cancel();
     if (_pendingApproval != null && !_pendingApproval!.completer.isCompleted) {
       _pendingApproval!.completer.complete(false);
     }

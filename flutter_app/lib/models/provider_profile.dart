@@ -135,6 +135,7 @@ class ModelGroup {
 class ProviderProfile {
   static const anthropicFormat = 'anthropic';
   static const openaiFormat = 'openai';
+  static const codexCliFormat = 'codex_cli';
 
   final String id;
   String name;
@@ -258,7 +259,9 @@ class ProviderProfile {
 
   static String _normalizeApiFormat(Object? value) {
     final text = value?.toString();
-    return text == openaiFormat ? openaiFormat : anthropicFormat;
+    if (text == openaiFormat) return openaiFormat;
+    if (text == codexCliFormat) return codexCliFormat;
+    return anthropicFormat;
   }
 
   static String _stringValue(Object? value, {String fallback = ''}) {

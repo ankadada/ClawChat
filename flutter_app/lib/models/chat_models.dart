@@ -601,6 +601,8 @@ class ChatSession {
   /// Workspace this session is attached to. Null keeps the pre-workspace
   /// behaviour: the session follows whichever workspace is active.
   String? workspaceId;
+  /// Official Codex CLI thread id for multi-turn `codex exec resume`.
+  String? codexThreadId;
   ContextSummary? contextSummary;
   AgentRunRecoveryMarker? inFlightAgentRun;
   final List<WorkspaceImportReceipt> pendingWorkspaceImports;
@@ -618,6 +620,7 @@ class ChatSession {
     this.folder,
     this.modelGroupId,
     this.workspaceId,
+    this.codexThreadId,
     this.contextSummary,
     this.inFlightAgentRun,
     List<WorkspaceImportReceipt>? pendingWorkspaceImports,
@@ -659,6 +662,7 @@ class ChatSession {
         if (folder != null) 'folder': folder,
         if (modelGroupId != null) 'modelGroupId': modelGroupId,
         if (workspaceId != null) 'workspaceId': workspaceId,
+        if (codexThreadId != null) 'codexThreadId': codexThreadId,
         if (contextSummary != null) 'contextSummary': contextSummary!.toJson(),
         if (inFlightAgentRun != null)
           'inFlightAgentRun': inFlightAgentRun!.toJson(),
@@ -689,6 +693,7 @@ class ChatSession {
       folder: json['folder'] as String?,
       modelGroupId: json['modelGroupId'] as String?,
       workspaceId: _sanitizeOptionalId(json['workspaceId']),
+      codexThreadId: _sanitizeOptionalId(json['codexThreadId']),
       contextSummary: rawSummary is Map
           ? ContextSummary.fromJson(Map<String, dynamic>.from(rawSummary))
           : null,
@@ -725,11 +730,13 @@ class ChatSession {
     String? folder,
     String? modelGroupId,
     String? workspaceId,
+    String? codexThreadId,
     ContextSummary? contextSummary,
     AgentRunRecoveryMarker? inFlightAgentRun,
     List<WorkspaceImportReceipt>? pendingWorkspaceImports,
     bool clearFolder = false,
     bool clearModelGroup = false,
+    bool clearCodexThreadId = false,
     bool clearContextSummary = false,
     bool clearInFlightAgentRun = false,
   }) {
@@ -747,6 +754,8 @@ class ChatSession {
       modelGroupId:
           clearModelGroup ? null : (modelGroupId ?? this.modelGroupId),
       workspaceId: workspaceId ?? this.workspaceId,
+      codexThreadId:
+          clearCodexThreadId ? null : (codexThreadId ?? this.codexThreadId),
       contextSummary:
           clearContextSummary ? null : (contextSummary ?? this.contextSummary),
       inFlightAgentRun: clearInFlightAgentRun

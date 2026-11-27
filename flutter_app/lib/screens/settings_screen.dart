@@ -223,6 +223,12 @@ class _SettingsScreenState extends State<SettingsScreen>
     final cs = Theme.of(context).colorScheme;
     final hasKey = profile.apiKey.trim().isNotEmpty;
 
+    final formatLabel = switch (profile.apiFormat) {
+      'codex_cli' => 'Codex CLI',
+      'openai' => 'OpenAI',
+      _ => 'Anthropic',
+    };
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -234,7 +240,9 @@ class _SettingsScreenState extends State<SettingsScreen>
               vertical: 6,
             ),
             leading: _IconBadge(
-              icon: Icons.hub_outlined,
+              icon: profile.apiFormat == 'codex_cli'
+                  ? Icons.terminal_rounded
+                  : Icons.hub_outlined,
               color: hasKey ? cs.primary : AppColors.statusAmber,
             ),
             title: Text(
@@ -245,7 +253,7 @@ class _SettingsScreenState extends State<SettingsScreen>
             ),
             subtitle: Text(
               hasKey
-                  ? '${profile.apiFormat.toUpperCase()} · ${profile.model}'
+                  ? '$formatLabel · ${profile.model}'
                   : '尚未填写 API Key · ${profile.model}',
               maxLines: 2,
               overflow: TextOverflow.ellipsis,

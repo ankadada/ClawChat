@@ -10,6 +10,7 @@ import '../constants.dart';
 import '../l10n/app_strings.dart';
 import '../layout/foldable_layout.dart';
 import '../services/capability_summary.dart';
+import '../services/codex_cli_service.dart';
 import '../models/provider_profile.dart';
 import '../providers/chat_provider.dart';
 import '../services/fallback_model_selection.dart';
@@ -57,6 +58,10 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
   Timer? _savedIndicatorTimer;
   bool _hasPendingSave = false;
   bool _showSaved = false;
+  CodexInstallStatus? _codexStatus;
+  bool _checkingCodex = false;
+  bool _installingCodex = false;
+  String? _codexInstallProgress;
 
   static const _validContextTokenBudgets = [32768, 65536, 200000];
   static const _thinkingBudgets = [0, 4096, 10000, 20000, 32000];
@@ -153,6 +158,54 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
     _temperature = profile.temperature;
     _availableModels = [];
     _manualModelInput = false;
+    if (_apiFormat == ProviderProfile.codexCliFormat) {
+      unawaited(_checkCodexStatus());
+    }
+  }
+
+  Future<void> _checkCodexStatus() async {
+    if (_checkingCodex) return;
+    setState(() => _checkingCodex = true);
+    try {
+      final status = await CodexCliService.checkInstallation();
+      if (!mounted) return;
+      setState(() => _codexStatus = status);
+    } finally {
+      if (mounted) setState(() => _checkingCodex = false);
+    }
+  }
+
+  Future<void> _installCodexCli() async {
+    if (_installingCodex) return;
+    setState(() {
+      _installingCodex = true;
+      _codexInstallProgress = '正在准备安装官方 Codex CLI...';
+    });
+    try {
+      final status = await CodexCliService.installOfficialCodex(
+        onProgress: (msg) {
+          if (mounted) setState(() => _codexInstallProgress = msg);
+        },
+      );
+      if (!mounted) return;
+      setState(() => _codexStatus = status);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            status.installed
+                ? '官方 Codex CLI 安装成功（${status.version ?? status.binaryPath ?? '已就绪'}）'
+                : (status.error ?? '安装失败，请检查网络连接'),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() {
+          _installingCodex = false;
+          _codexInstallProgress = null;
+        });
+      }
+    }
   }
 
   void _scheduleSave() {
@@ -635,9 +688,11 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
               backgroundColor: theme.colorScheme.primary.withAlpha(20),
               foregroundColor: theme.colorScheme.primary,
               child: Icon(
-                profile.apiFormat == ProviderProfile.openaiFormat
-                    ? Icons.api
-                    : Icons.auto_awesome,
+                switch (profile.apiFormat) {
+                  ProviderProfile.openaiFormat => Icons.api,
+                  ProviderProfile.codexCliFormat => Icons.terminal_rounded,
+                  _ => Icons.auto_awesome,
+                },
               ),
             ),
             title: Row(
@@ -721,6 +776,11 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                 showSelectedIcon: false,
                 style: SegmentedButton.styleFrom(
                   visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 8,
+                  ),
+                  textStyle: const TextStyle(fontSize: 12.5),
                 ),
                 segments: const [
                   ButtonSegment(
@@ -734,7 +794,15 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                   ButtonSegment(
                     value: ProviderProfile.openaiFormat,
                     label: Text(
-                      AppStrings.openaiCompatible,
+                      'OpenAI',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  ButtonSegment(
+                    value: ProviderProfile.codexCliFormat,
+                    label: Text(
+                      'Codex CLI',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -748,13 +816,30 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                     _availableModels = [];
                     _manualModelInput = false;
                   });
+                  if (v == ProviderProfile.codexCliFormat) {
+                    unawaited(_checkCodexStatus());
+                  }
                   _scheduleSave();
                 },
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              switch (_apiFormat) {
+                ProviderProfile.codexCliFormat =>
+                  '本地沙箱正版官方 Codex CLI · 自动托管配置，无需手动编辑 config.toml',
+                ProviderProfile.openaiFormat => AppStrings.openaiCompatibleSubtitle,
+                _ => 'Anthropic Messages 协议（Claude 官方或兼容代理）',
+              },
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
           ],
         ),
       ),
+      if (_apiFormat == ProviderProfile.codexCliFormat)
+        _codexCliStatusPanel(theme),
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         child: TextField(
@@ -1044,6 +1129,110 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
             ],
           ),
           onTap: () => unawaited(_editFallbackTarget(index)),
+        ),
+      ),
+    );
+  }
+
+  Widget _codexCliStatusPanel(ThemeData theme) {
+    final status = _codexStatus;
+    final installed = status?.installed == true;
+    final cs = theme.colorScheme;
+    final accentColor = installed ? const Color(0xFF16A34A) : cs.primary;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Container(
+        key: const ValueKey('codex-cli-status-panel'),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: accentColor.withValues(alpha: 0.08),
+          borderRadius: BorderRadius.circular(AppRadii.s),
+          border: Border.all(color: accentColor.withValues(alpha: 0.28)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Icon(
+                  installed
+                      ? Icons.check_circle_outline_rounded
+                      : Icons.terminal_rounded,
+                  size: 18,
+                  color: accentColor,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    _installingCodex
+                        ? (_codexInstallProgress ?? '正在安装官方 Codex CLI...')
+                        : _checkingCodex
+                            ? '正在检测本地官方 Codex CLI...'
+                            : installed
+                                ? '官方 Codex CLI 已就绪'
+                                : '尚未安装官方 Codex CLI',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: accentColor,
+                    ),
+                  ),
+                ),
+                if (!_installingCodex)
+                  IconButton(
+                    tooltip: '重新检测',
+                    visualDensity: VisualDensity.compact,
+                    constraints:
+                        const BoxConstraints(minWidth: 32, minHeight: 32),
+                    icon: const Icon(Icons.refresh_rounded, size: 17),
+                    onPressed: _checkingCodex ? null : _checkCodexStatus,
+                  ),
+              ],
+            ),
+            if (installed && status?.version != null) ...[
+              const SizedBox(height: 2),
+              Text(
+                '${status!.version} · ${status.binaryPath ?? CodexCliService.defaultInstallBinary}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ] else if (!installed && status?.error != null && !_installingCodex) ...[
+              const SizedBox(height: 4),
+              Text(
+                status!.error!,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: cs.error,
+                ),
+              ),
+            ],
+            const SizedBox(height: 6),
+            Text(
+              '在下方填好 API Key、Base URL 与模型即可在聊天中直接使用；API Key 仅通过进程环境变量注入，不会写入 config.toml。',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+            if (_installingCodex) ...[
+              const SizedBox(height: 10),
+              const LinearProgressIndicator(),
+            ] else if (!installed) ...[
+              const SizedBox(height: 10),
+              SizedBox(
+                width: double.infinity,
+                child: FilledButton.tonalIcon(
+                  key: const ValueKey('codex-cli-install-button'),
+                  onPressed: _installCodexCli,
+                  icon: const Icon(Icons.download_rounded, size: 18),
+                  label: const Text('一键安装官方 Codex CLI'),
+                ),
+              ),
+            ],
+          ],
         ),
       ),
     );

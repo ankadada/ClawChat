@@ -4,27 +4,37 @@ import 'model_capability_registry.dart';
 
 class CapabilitySummary {
   final ResolvedModelProfile resolvedProfile;
+  final bool isCodexCli;
 
-  const CapabilitySummary(this.resolvedProfile);
+  const CapabilitySummary(
+    this.resolvedProfile, {
+    this.isCodexCli = false,
+  });
 
   factory CapabilitySummary.resolve(ProviderProfile profile) {
-    final apiFormat = profile.apiFormat == ProviderProfile.openaiFormat
-        ? ApiFormat.openai
-        : ApiFormat.anthropic;
+    final isCodex = profile.apiFormat == ProviderProfile.codexCliFormat;
+    final apiFormat =
+        (profile.apiFormat == ProviderProfile.openaiFormat || isCodex)
+            ? ApiFormat.openai
+            : ApiFormat.anthropic;
     final baseUrl = profile.baseUrl.trim().isNotEmpty
         ? profile.baseUrl.trim()
         : _defaultBaseUrl(apiFormat);
-    return CapabilitySummary(CapabilityRegistry.instance.resolve(
-      apiFormat: apiFormat,
-      baseUrl: baseUrl,
-      model: profile.effectiveModel,
-      override: profile.capabilityOverride,
-    ));
+    return CapabilitySummary(
+      CapabilityRegistry.instance.resolve(
+        apiFormat: apiFormat,
+        baseUrl: baseUrl,
+        model: profile.effectiveModel,
+        override: profile.capabilityOverride,
+      ),
+      isCodexCli: isCodex,
+    );
   }
 
   String get modelId => resolvedProfile.modelId;
 
   String get providerLabel {
+    if (isCodexCli) return 'Codex CLI';
     return switch (resolvedProfile.provider.kind) {
       ProviderKind.anthropicNative => 'Anthropic',
       ProviderKind.openaiNative => 'OpenAI',

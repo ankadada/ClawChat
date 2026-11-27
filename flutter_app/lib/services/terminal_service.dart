@@ -152,6 +152,103 @@ class TerminalService {
     };
   }
 
+  /// Builds PRoot arguments to execute a non-interactive command inside Alpine
+  /// Linux while keeping sensitive variables (e.g. API keys) strictly in the
+  /// OS process environment rather than CLI argv.
+  ///
+  /// The guest `/usr/bin/env` invocation strips the 4 PRoot host variables so
+  /// they do not leak into guest tools, while preserving any extra variables
+  /// injected via [buildProotExecHostEnv].
+  static List<String> buildProotExecArgs(
+    Map<String, String> config, {
+    required List<String> command,
+    String cwd = '/root/workspace',
+    bool mountStorage = false,
+    Map<String, String> guestEnv = const {},
+  }) {
+    final procFakes = '${config['configDir']}/proc_fakes';
+    final sysFakes = '${config['configDir']}/sys_fakes';
+    final rootfsDir = config['rootfsDir']!;
+    final machine = config['machine'] ?? 'aarch64';
+
+    final kernelRelease = '\\Linux\\localhost\\$_fakeKernelRelease'
+        '\\$_fakeKernelVersion\\$machine\\localdomain\\-1\\';
+
+    final args = <String>[
+      '--change-id=0:0',
+      '--sysvipc',
+      '--kernel-release=$kernelRelease',
+      '--link2symlink',
+      '-L',
+      '--kill-on-exit',
+      '--rootfs=$rootfsDir',
+      '--cwd=$cwd',
+      '--bind=/dev',
+      '--bind=/dev/urandom:/dev/random',
+      '--bind=/proc',
+      '--bind=/proc/self/fd:/dev/fd',
+      '--bind=/proc/self/fd/0:/dev/stdin',
+      '--bind=/proc/self/fd/1:/dev/stdout',
+      '--bind=/proc/self/fd/2:/dev/stderr',
+      '--bind=/sys',
+      '--bind=$procFakes/loadavg:/proc/loadavg',
+      '--bind=$procFakes/stat:/proc/stat',
+      '--bind=$procFakes/uptime:/proc/uptime',
+      '--bind=$procFakes/version:/proc/version',
+      '--bind=$procFakes/vmstat:/proc/vmstat',
+      '--bind=$procFakes/cap_last_cap:/proc/sys/kernel/cap_last_cap',
+      '--bind=$procFakes/max_user_watches:/proc/sys/fs/inotify/max_user_watches',
+      '--bind=$procFakes/fips_enabled:/proc/sys/crypto/fips_enabled',
+      '--bind=$rootfsDir/tmp:/dev/shm',
+      '--bind=$sysFakes/empty:/sys/fs/selinux',
+      '--bind=${config['configDir']}/resolv.conf:/etc/resolv.conf',
+      '--bind=${config['homeDir']}:/root/home',
+    ];
+
+    if (mountStorage && config['storageGranted'] == 'true') {
+      args.addAll([
+        '--bind=/storage:/storage',
+        '--bind=/storage/emulated/0:/sdcard',
+      ]);
+    }
+
+    args.addAll([
+      '/usr/bin/env',
+      '-u',
+      'PROOT_TMP_DIR',
+      '-u',
+      'PROOT_LOADER',
+      '-u',
+      'PROOT_LOADER_32',
+      '-u',
+      'LD_LIBRARY_PATH',
+      'HOME=/root',
+      'USER=root',
+      'LANG=C.UTF-8',
+      'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+      'TERM=dumb',
+      'NO_COLOR=1',
+      'TMPDIR=/tmp',
+      for (final entry in guestEnv.entries) '${entry.key}=${entry.value}',
+      ...command,
+    ]);
+
+    return args;
+  }
+
+  /// Host environment for [Process.start] when running a non-interactive
+  /// command inside PRoot: includes PRoot loader vars plus secret/runtime vars
+  /// passed strictly via the process environment table (never CLI argv).
+  static Map<String, String> buildProotExecHostEnv(
+    Map<String, String> config, {
+    Map<String, String> extraEnv = const {},
+  }) {
+    return {
+      ...buildHostEnv(config),
+      ...extraEnv,
+    };
+  }
+
   static Future<String> _getMachineString() async {
     try {
       return _machineForArch(await NativeBridge.getArch());
