@@ -12,6 +12,7 @@ import 'bash_tool.dart';
 import 'browser_tool.dart';
 import 'env_var_tool.dart';
 import 'load_skill_tool.dart';
+import 'media_tools.dart';
 import 'memory_tools.dart';
 import 'phone_tools.dart';
 import 'read_file_tool.dart';
@@ -163,6 +164,26 @@ class ToolRegistry {
         AndroidUiTool(prefs: prefs),
         risk: ToolRisk.dangerous,
         visibleWhen: () => prefs.allowAccessibilityUi,
+      );
+      registry.register(
+        ImageGenTool(prefs),
+        risk: ToolRisk.moderate,
+        visibleWhen: () => prefs.imageGenModel.isNotEmpty,
+      );
+      registry.register(
+        TextToSpeechTool(prefs),
+        risk: ToolRisk.moderate,
+        visibleWhen: () => prefs.ttsModel.isNotEmpty,
+      );
+      registry.register(
+        TranscribeAudioTool(prefs),
+        risk: ToolRisk.safe,
+        visibleWhen: () => prefs.sttModel.isNotEmpty,
+      );
+      registry.register(
+        VideoGenTool(prefs),
+        risk: ToolRisk.moderate,
+        visibleWhen: () => prefs.videoGenModel.isNotEmpty,
       );
     }
     return registry;

@@ -250,4 +250,51 @@ https://example.com/9
     expect(find.byType(Image), findsOneWidget);
     expect(find.byIcon(Icons.image_outlined), findsOneWidget);
   });
+
+  testWidgets('generate_image renders inline image preview without expanding',
+      (tester) async {
+    ToolCallCard.clearExpansionState();
+    const channel = MethodChannel(AppConstants.channelName);
+    final png = base64Decode(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8AARAAE/AP/'
+      'CoKpBwAAAABJRU5ErkJggg==',
+    );
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'readRootfsFileBytes') {
+        final args = Map<String, dynamic>.from(call.arguments as Map? ?? {});
+        return args['path'] == 'root/workspace/generated/img_demo.png'
+            ? png
+            : null;
+      }
+      return null;
+    });
+    addTearDown(() {
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, null);
+    });
+
+    await tester.pumpWidget(MaterialApp(
+      home: Scaffold(
+        body: ToolCallCard(
+          toolUse: ToolUseContent(
+            id: 'gen-1',
+            name: 'generate_image',
+            input: const {'prompt': 'a golden retriever on the beach'},
+          ),
+          toolOutput: '图像已生成并保存至：/root/workspace/generated/img_demo.png\n'
+              '模型：gpt-image-2 | 大小：12.0 KB',
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    expect(find.text('生图 · a golden retriever on the beach'), findsOneWidget);
+    // Exactly one Image rendered inline (not duplicated inside collapsed section).
+    expect(find.byType(Image), findsOneWidget);
+    // Tap image opens full-screen InteractiveViewer preview dialog.
+    await tester.tap(find.byType(Image));
+    await tester.pumpAndSettle();
+    expect(find.byType(InteractiveViewer), findsOneWidget);
+  });
 }

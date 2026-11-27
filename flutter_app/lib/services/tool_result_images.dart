@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'native_bridge.dart';
@@ -47,7 +48,7 @@ List<ToolResultImage> extractToolResultImages(
   }
 
   final pathPattern = RegExp(
-    r'(?:^|[\s\x22\x27`(=])((?:/root/workspace|/storage|/sdcard)/[^\s\x22\x27`)<>\]]+\.(?:png|jpe?g|gif|webp|bmp))',
+    r'(?:^|[\s\x22\x27`(=:：,，])((?:/root/workspace|/storage|/sdcard)/[^\s\x22\x27`)<>\]]+\.(?:png|jpe?g|gif|webp|bmp))',
     caseSensitive: false,
   );
   for (final match in pathPattern.allMatches(output)) {
@@ -191,6 +192,35 @@ class ToolResultImageResolver {
         final bytes = await readWorkspaceBytes(image.value);
         if (bytes == null) return null;
         return blockForBytes(bytes);
+    }
+  }
+
+  /// Bounded read of a workspace file for local UI preview (supports high-res
+  /// generated images up to 16 MB while keeping LLM upload budget at [maxBytes]).
+  static const int maxUiPreviewBytes = 16 * 1024 * 1024;
+
+  static Future<Uint8List?> readWorkspaceBytesForUi(String path) async {
+    final standard = await readWorkspaceBytes(path);
+    if (standard != null) return standard;
+    if (!_isAllowedPath(path)) return null;
+    try {
+      final filesDir = await NativeBridge.getFilesDir();
+      if (filesDir.isEmpty) return null;
+      final workspaceRootDir = Directory('$filesDir/rootfs/alpine$allowedRoot');
+      final file = File('$filesDir/rootfs/alpine$path');
+      if (!workspaceRootDir.existsSync() || !file.existsSync()) return null;
+      final canonicalRoot = workspaceRootDir.resolveSymbolicLinksSync();
+      final canonicalFile = file.resolveSymbolicLinksSync();
+      if (!canonicalFile
+          .startsWith('$canonicalRoot${Platform.pathSeparator}')) {
+        return null;
+      }
+      final length = await file.length();
+      if (length <= 0 || length > maxUiPreviewBytes) return null;
+      final bytes = await file.readAsBytes();
+      return detectMediaType(bytes) != null ? bytes : null;
+    } catch (_) {
+      return null;
     }
   }
 

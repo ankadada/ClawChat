@@ -71,15 +71,35 @@ class _ToolCallCardState extends State<ToolCallCard> {
   IconData _getToolIcon() {
     switch (widget.toolUse.name) {
       case 'bash':
+      case 'codex_bash':
         return Icons.terminal;
       case 'read_file':
         return Icons.description;
       case 'write_file':
+      case 'codex_file_change':
         return Icons.edit_document;
       case 'web_fetch':
         return Icons.language;
       case 'web_search':
+      case 'codex_web_search':
         return Icons.travel_explore;
+      case 'browser':
+        return Icons.web_outlined;
+      case 'phone_read':
+        return Icons.smartphone_outlined;
+      case 'phone_act':
+      case 'phone_send':
+        return Icons.touch_app_outlined;
+      case 'android_ui':
+        return Icons.accessibility_new_outlined;
+      case 'generate_image':
+        return Icons.image_outlined;
+      case 'text_to_speech':
+        return Icons.record_voice_over_outlined;
+      case 'transcribe_audio':
+        return Icons.graphic_eq_rounded;
+      case 'generate_video':
+        return Icons.movie_creation_outlined;
       default:
         return Icons.build;
     }
@@ -88,6 +108,7 @@ class _ToolCallCardState extends State<ToolCallCard> {
   String _getToolLabel() {
     switch (widget.toolUse.name) {
       case 'bash':
+      case 'codex_bash':
         return widget.toolUse.input['command'] as String? ?? 'Shell';
       case 'read_file':
         return widget.toolUse.input['path'] as String? ?? AppStrings.readFile;
@@ -96,7 +117,30 @@ class _ToolCallCardState extends State<ToolCallCard> {
       case 'web_fetch':
         return widget.toolUse.input['url'] as String? ?? AppStrings.webRequest;
       case 'web_search':
+      case 'codex_web_search':
         return widget.toolUse.input['query'] as String? ?? widget.toolUse.name;
+      case 'phone_read':
+      case 'phone_act':
+      case 'phone_send':
+        final action = widget.toolUse.input['action']?.toString();
+        return (action != null && action.isNotEmpty)
+            ? '${widget.toolUse.name} · $action'
+            : widget.toolUse.name;
+      case 'generate_image':
+        final prompt = widget.toolUse.input['prompt']?.toString().trim();
+        return (prompt != null && prompt.isNotEmpty) ? '生图 · $prompt' : '生成图像';
+      case 'text_to_speech':
+        final text = widget.toolUse.input['text']?.toString().trim();
+        return (text != null && text.isNotEmpty) ? '语音合成 · $text' : '语音合成';
+      case 'transcribe_audio':
+        final path = widget.toolUse.input['file_path']?.toString().trim();
+        return (path != null && path.isNotEmpty) ? '语音转写 · $path' : '语音转写';
+      case 'generate_video':
+        final prompt = widget.toolUse.input['prompt']?.toString().trim();
+        final taskId = widget.toolUse.input['task_id']?.toString().trim();
+        if (prompt != null && prompt.isNotEmpty) return '生成视频 · $prompt';
+        if (taskId != null && taskId.isNotEmpty) return '查询视频 · $taskId';
+        return '生成视频';
       default:
         return widget.toolUse.name;
     }
@@ -116,6 +160,11 @@ class _ToolCallCardState extends State<ToolCallCard> {
             : AppColors.statusGreen;
     final commandLifecycle =
         widget.toolUse.name == bashToolName ? _commandLifecycle(context) : null;
+    final inlineGeneratedImages = (widget.toolUse.name == 'generate_image' &&
+            !isError &&
+            widget.toolOutput != null)
+        ? extractToolResultImages(widget.toolOutput)
+        : const <ToolResultImage>[];
 
     return Container(
       margin: const EdgeInsets.symmetric(vertical: 4),
@@ -232,6 +281,23 @@ class _ToolCallCardState extends State<ToolCallCard> {
                         ),
                       ),
                     ),
+                  if (inlineGeneratedImages.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          for (final image in inlineGeneratedImages)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 6),
+                              child: _ToolResultImage(
+                                theme: theme,
+                                image: image,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
                   AnimatedCrossFade(
                     duration: const Duration(milliseconds: 260),
                     firstCurve: Curves.easeOutCubic,
@@ -244,7 +310,11 @@ class _ToolCallCardState extends State<ToolCallCard> {
                       width: double.infinity,
                       height: 0,
                     ),
-                    secondChild: _buildExpandedContent(theme, commandLifecycle),
+                    secondChild: _buildExpandedContent(
+                      theme,
+                      commandLifecycle,
+                      includeImages: inlineGeneratedImages.isEmpty,
+                    ),
                   ),
                 ],
               ),
@@ -302,8 +372,9 @@ class _ToolCallCardState extends State<ToolCallCard> {
 
   Widget _buildExpandedContent(
     ThemeData theme,
-    ToolCommandLifecycle? commandLifecycle,
-  ) {
+    ToolCommandLifecycle? commandLifecycle, {
+    bool includeImages = true,
+  }) {
     final output = widget.toolOutput;
 
     return Column(
@@ -350,7 +421,7 @@ class _ToolCallCardState extends State<ToolCallCard> {
                   language: 'text',
                   maxLines: 20,
                 ),
-                ..._buildResultImages(theme, output),
+                if (includeImages) ..._buildResultImages(theme, output),
                 if (widget.toolUse.name == 'web_search' &&
                     output.trim().isNotEmpty) ...[
                   _buildSearchSources(theme, output),
@@ -507,38 +578,44 @@ class _ToolResultImage extends StatelessWidget {
       case ToolResultImageKind.data:
         final bytes = _decodeDataUrl(image.value);
         if (bytes == null) return const SizedBox.shrink();
-        return _frame(
-          Image.memory(
-            bytes,
-            fit: BoxFit.contain,
-            gaplessPlayback: true,
-            errorBuilder: (_, __, ___) => _unavailable(),
-          ),
+        final img = Image.memory(
+          bytes,
+          fit: BoxFit.contain,
+          gaplessPlayback: true,
+          errorBuilder: (_, __, ___) => _unavailable(),
         );
+        return _frame(context, img, fullscreenChild: img);
       case ToolResultImageKind.network:
-        return _frame(
-          Image.network(
-            image.value,
-            fit: BoxFit.contain,
-            errorBuilder: (_, __, ___) => _unavailable(),
-          ),
+        final img = Image.network(
+          image.value,
+          fit: BoxFit.contain,
+          errorBuilder: (_, __, ___) => _unavailable(),
         );
+        return _frame(context, img, fullscreenChild: img, caption: image.value);
       case ToolResultImageKind.path:
         return FutureBuilder<Uint8List?>(
-          future: ToolResultImageResolver.readWorkspaceBytes(image.value),
+          future: ToolResultImageResolver.readWorkspaceBytesForUi(image.value),
           builder: (context, snapshot) {
             final bytes = snapshot.data;
             final mediaType = bytes == null
                 ? null
                 : ToolResultImageResolver.detectMediaType(bytes);
             if (bytes != null && mediaType != null) {
+              final img = Image.memory(
+                bytes,
+                fit: BoxFit.contain,
+                gaplessPlayback: true,
+                errorBuilder: (_, __, ___) => _unavailable(),
+              );
               return _frame(
-                Image.memory(
+                context,
+                img,
+                fullscreenChild: Image.memory(
                   bytes,
                   fit: BoxFit.contain,
                   gaplessPlayback: true,
-                  errorBuilder: (_, __, ___) => _unavailable(),
                 ),
+                caption: image.value,
               );
             }
             return _label(image.value);
@@ -567,13 +644,89 @@ class _ToolResultImage extends StatelessWidget {
         ],
       );
 
-  Widget _frame(Widget child) => ClipRRect(
-        borderRadius: BorderRadius.circular(AppRadii.s),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 240, maxWidth: 320),
-          child: child,
+  Widget _frame(
+    BuildContext context,
+    Widget child, {
+    required Widget fullscreenChild,
+    String? caption,
+  }) =>
+      GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () => _openFullscreen(context, fullscreenChild, caption),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(AppRadii.s),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(
+              minWidth: 48,
+              minHeight: 48,
+              maxHeight: 260,
+              maxWidth: 320,
+            ),
+            child: child,
+          ),
         ),
       );
+
+  void _openFullscreen(
+    BuildContext context,
+    Widget child,
+    String? caption,
+  ) {
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog.fullscreen(
+        backgroundColor: Colors.black,
+        child: SafeArea(
+          child: Stack(
+            children: [
+              Positioned.fill(
+                child: InteractiveViewer(
+                  minScale: 0.5,
+                  maxScale: 5.0,
+                  child: Center(child: child),
+                ),
+              ),
+              Positioned(
+                top: 8,
+                right: 8,
+                child: IconButton.filledTonal(
+                  tooltip: '关闭预览',
+                  icon: const Icon(Icons.close_rounded),
+                  onPressed: () => Navigator.of(ctx).pop(),
+                ),
+              ),
+              if (caption != null && caption.isNotEmpty)
+                Positioned(
+                  left: 16,
+                  right: 16,
+                  bottom: 16,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 8,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.black54,
+                      borderRadius: BorderRadius.circular(AppRadii.s),
+                    ),
+                    child: Text(
+                      caption,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: Colors.white70,
+                        fontSize: 12,
+                        fontFamily: 'monospace',
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget _unavailable() => Text(
         AppStrings.resultImageUnavailable,

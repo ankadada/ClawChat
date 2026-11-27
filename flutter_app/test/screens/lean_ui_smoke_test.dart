@@ -414,4 +414,72 @@ void main() {
     expect(provider.currentSession!.codexThreadId, isNull);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('ModelApiSettingsScreen configures multimodal models without overflow on 353dp screen', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final provider = (await tester.runAsync(() async {
+      final p = await buildReadyProvider();
+      await p.prefs.updateActiveProfile(
+        p.activeProfile.copyWith(
+          name: '公司代理',
+          apiFormat: ProviderProfile.openaiFormat,
+          apiKey: 'sk-corp-media',
+          baseUrl: 'https://proxy.corp.internal/v1',
+          model: 'deepseek-chat',
+        ),
+      );
+      return p;
+    }))!;
+    addTearDown(provider.dispose);
+
+    await tester.pumpWidget(
+      wrapWithProviders(
+        provider,
+        ModelApiSettingsScreen(
+          modelFetcher: ({
+            required String apiFormat,
+            required String apiKey,
+            String? baseUrl,
+          }) async =>
+              const [
+            'deepseek-chat',
+            'gemini-3-pro-image',
+            'gpt-image-2',
+            'qwen/qwen-audio-3.1-tts-plus',
+            'elevenlabs/scribe_v2',
+            'doubao-seedance-2-0-260128',
+          ],
+        ),
+        textScale: 1.2,
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final imageRow = find.byKey(const ValueKey('media-row-image'));
+    await tester.scrollUntilVisible(
+      imageRow,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(imageRow);
+    await tester.pumpAndSettle();
+
+    // Recommended image category should show gpt-image-2 and gemini-3-pro-image.
+    expect(find.text('gpt-image-2'), findsOneWidget);
+    expect(find.text('gemini-3-pro-image'), findsOneWidget);
+    await tester.tap(find.text('gemini-3-pro-image'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('media-model-confirm-button')));
+    await tester.pumpAndSettle();
+
+    expect(provider.prefs.imageGenModel, 'gemini-3-pro-image');
+    expect(tester.takeException(), isNull);
+  });
 }

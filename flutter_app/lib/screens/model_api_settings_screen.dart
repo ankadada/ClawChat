@@ -63,6 +63,13 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
   bool _checkingCodex = false;
   bool _installingCodex = false;
   String? _codexInstallProgress;
+  String? _mediaProfileId;
+  String _imageGenModel = '';
+  String _ttsModel = '';
+  String _sttModel = '';
+  String _videoGenModel = '';
+  List<String> _cachedMediaCatalog = [];
+  String? _cachedMediaCatalogProfileId;
 
   static const _validContextTokenBudgets = [32768, 65536, 200000];
   static const _thinkingBudgets = [0, 4096, 10000, 20000, 32000];
@@ -110,6 +117,15 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                 ? contextTokenBudget
                 : AppConstants.defaultContextTokenBudget;
         _autoCompact = _prefs.autoCompact;
+        final savedMediaProfileId = _prefs.mediaProfileId;
+        _mediaProfileId = savedMediaProfileId != null &&
+                profiles.any((p) => p.id == savedMediaProfileId)
+            ? savedMediaProfileId
+            : null;
+        _imageGenModel = _prefs.imageGenModel;
+        _ttsModel = _prefs.ttsModel;
+        _sttModel = _prefs.sttModel;
+        _videoGenModel = _prefs.videoGenModel;
         _loadError = null;
       });
     } catch (_) {
@@ -1155,6 +1171,311 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
     );
   }
 
+  ProviderProfile? _effectiveMediaProfile() {
+    if (_mediaProfileId != null) {
+      for (final p in _profiles) {
+        if (p.id == _mediaProfileId) return p;
+      }
+    }
+    return _prefs.resolveMediaProfile() ?? _editingProfile;
+  }
+
+  void _flashSavedBadge() {
+    _savedIndicatorTimer?.cancel();
+    if (!mounted) return;
+    setState(() => _showSaved = true);
+    _savedIndicatorTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _showSaved = false);
+    });
+  }
+
+  Future<void> _pickMediaModel(_MediaKind kind) async {
+    final profile = _effectiveMediaProfile();
+    if (profile == null || profile.apiKey.trim().isEmpty) {
+      _showModelFetchNotice('请先在上方配置包含 API Key 的代理档案');
+      return;
+    }
+
+    final currentModel = switch (kind) {
+      _MediaKind.image => _imageGenModel,
+      _MediaKind.tts => _ttsModel,
+      _MediaKind.stt => _sttModel,
+      _MediaKind.video => _videoGenModel,
+    };
+
+    final initialCatalog = _cachedMediaCatalogProfileId == profile.id
+        ? List<String>.from(_cachedMediaCatalog)
+        : <String>[];
+
+    final result = await showDialog<({String model, List<String> catalog})>(
+      context: context,
+      builder: (_) => _MediaModelPickerDialog(
+        kind: kind,
+        currentModel: currentModel,
+        initialCatalog: initialCatalog,
+        fetchCatalog: () async {
+          if (widget.modelFetcher != null) {
+            return widget.modelFetcher!(
+              apiFormat: ProviderProfile.openaiFormat,
+              apiKey: profile.apiKey.trim(),
+              baseUrl: profile.baseUrl.trim().isNotEmpty
+                  ? profile.baseUrl.trim()
+                  : null,
+            );
+          }
+          return LlmService.fetchModels(
+            apiFormat: ProviderProfile.openaiFormat,
+            apiKey: profile.apiKey.trim(),
+            baseUrl: profile.baseUrl.trim().isNotEmpty
+                ? profile.baseUrl.trim()
+                : null,
+            includeMediaModels: true,
+          );
+        },
+      ),
+    );
+    if (!mounted || result == null) return;
+
+    setState(() {
+      if (result.catalog.isNotEmpty) {
+        _cachedMediaCatalog = result.catalog;
+        _cachedMediaCatalogProfileId = profile.id;
+      }
+      switch (kind) {
+        case _MediaKind.image:
+          _imageGenModel = result.model;
+          _prefs.imageGenModel = result.model;
+        case _MediaKind.tts:
+          _ttsModel = result.model;
+          _prefs.ttsModel = result.model;
+        case _MediaKind.stt:
+          _sttModel = result.model;
+          _prefs.sttModel = result.model;
+        case _MediaKind.video:
+          _videoGenModel = result.model;
+          _prefs.videoGenModel = result.model;
+      }
+    });
+    _flashSavedBadge();
+  }
+
+  void _clearMediaModel(_MediaKind kind) {
+    setState(() {
+      switch (kind) {
+        case _MediaKind.image:
+          _imageGenModel = '';
+          _prefs.imageGenModel = '';
+        case _MediaKind.tts:
+          _ttsModel = '';
+          _prefs.ttsModel = '';
+        case _MediaKind.stt:
+          _sttModel = '';
+          _prefs.sttModel = '';
+        case _MediaKind.video:
+          _videoGenModel = '';
+          _prefs.videoGenModel = '';
+      }
+    });
+    _flashSavedBadge();
+  }
+
+  Widget _mediaModelsSettings(ThemeData theme) {
+    final cs = theme.colorScheme;
+    final selectedId = _mediaProfileId != null &&
+            _profiles.any((p) => p.id == _mediaProfileId)
+        ? _mediaProfileId
+        : null;
+
+    return _settingsGroup(theme, [
+      _groupHeader(theme, '多模态模型（图像 / 语音 / 视频）'),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+        child: Text(
+          '复用上方已有代理的 Base URL 与 API Key，配置后普通对话模型与 Codex CLI 均可直接调用生图、语音合成/转写与视频生成。',
+          style: theme.textTheme.bodySmall?.copyWith(
+            color: cs.onSurfaceVariant,
+          ),
+        ),
+      ),
+      Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+        child: DropdownButtonFormField<String?>(
+          key: const ValueKey('media-profile-selector'),
+          value: selectedId,
+          isExpanded: true,
+          decoration: const InputDecoration(
+            labelText: '复用代理档案',
+            isDense: true,
+          ),
+          selectedItemBuilder: (context) => [
+            const Align(
+              alignment: Alignment.centerLeft,
+              child: Text(
+                '自动选择（优先 OpenAI 兼容代理）',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            for (final p in _profiles)
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  p.displayName,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+          ],
+          items: [
+            const DropdownMenuItem<String?>(
+              value: null,
+              child: Text(
+                '自动选择（优先 OpenAI 兼容代理）',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            for (final p in _profiles)
+              DropdownMenuItem<String?>(
+                value: p.id,
+                child: Text(
+                  p.displayName,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+          ],
+          onChanged: (value) {
+            setState(() {
+              _mediaProfileId = value;
+              _cachedMediaCatalog = [];
+              _cachedMediaCatalogProfileId = null;
+            });
+            _prefs.mediaProfileId = value;
+            _flashSavedBadge();
+          },
+        ),
+      ),
+      _mediaModelRow(
+        theme,
+        kind: _MediaKind.image,
+        icon: Icons.image_outlined,
+        title: '图像生成',
+        model: _imageGenModel,
+      ),
+      _mediaModelRow(
+        theme,
+        kind: _MediaKind.tts,
+        icon: Icons.record_voice_over_outlined,
+        title: '语音合成 (TTS)',
+        model: _ttsModel,
+      ),
+      _mediaModelRow(
+        theme,
+        kind: _MediaKind.stt,
+        icon: Icons.graphic_eq_rounded,
+        title: '语音转写 (STT)',
+        model: _sttModel,
+      ),
+      _mediaModelRow(
+        theme,
+        kind: _MediaKind.video,
+        icon: Icons.movie_creation_outlined,
+        title: '视频生成',
+        model: _videoGenModel,
+      ),
+    ]);
+  }
+
+  Widget _mediaModelRow(
+    ThemeData theme, {
+    required _MediaKind kind,
+    required IconData icon,
+    required String title,
+    required String model,
+  }) {
+    final cs = theme.colorScheme;
+    final configured = model.trim().isNotEmpty;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: cs.surface,
+          borderRadius: BorderRadius.circular(AppRadii.s),
+          border: Border.all(
+            color: configured
+                ? cs.primary.withAlpha(90)
+                : cs.outline.withAlpha(40),
+          ),
+        ),
+        child: InkWell(
+          key: ValueKey('media-row-${kind.name}'),
+          borderRadius: BorderRadius.circular(AppRadii.s),
+          onTap: () => unawaited(_pickMediaModel(kind)),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                Icon(
+                  icon,
+                  size: 19,
+                  color: configured ? cs.primary : cs.onSurfaceVariant,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        configured ? model : '未启用（点击选择模型）',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: configured
+                              ? cs.primary
+                              : cs.onSurfaceVariant,
+                          fontFamily: configured ? 'DejaVuSansMono' : null,
+                          fontSize: configured ? 11.5 : 12,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                if (configured)
+                  IconButton(
+                    tooltip: '清除',
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints(
+                      minWidth: 32,
+                      minHeight: 32,
+                    ),
+                    icon: const Icon(Icons.close_rounded, size: 17),
+                    onPressed: () => _clearMediaModel(kind),
+                  )
+                else
+                  Icon(
+                    Icons.chevron_right_rounded,
+                    size: 18,
+                    color: cs.onSurfaceVariant,
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _fallbackSettings(ThemeData theme) {
     final profile = _editingProfile;
     if (profile == null) return const SizedBox.shrink();
@@ -1644,6 +1965,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                                       child: Column(
                                         children: [
                                           _profileList(theme),
+                                          _mediaModelsSettings(theme),
                                           _fallbackSettings(theme),
                                         ],
                                       ),
@@ -1679,6 +2001,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                           ),
                         _profileList(theme),
                         _profileForm(theme),
+                        _mediaModelsSettings(theme),
                         _fallbackSettings(theme),
                         _advancedSettings(theme),
                       ],
@@ -2313,6 +2636,286 @@ class _MultiModelPickerDialogState extends State<_MultiModelPickerDialog> {
               ? null
               : () => Navigator.pop(context, _selectedOrder),
           child: Text('确定（已选 ${_selectedOrder.length}）'),
+        ),
+      ],
+    );
+  }
+}
+
+enum _MediaKind {
+  image,
+  tts,
+  stt,
+  video;
+
+  String get title => switch (this) {
+        _MediaKind.image => '选择图像生成模型',
+        _MediaKind.tts => '选择语音合成 (TTS) 模型',
+        _MediaKind.stt => '选择语音转写 (STT) 模型',
+        _MediaKind.video => '选择视频生成模型',
+      };
+
+  String get hint => switch (this) {
+        _MediaKind.image => '如 gpt-image-2 / gemini-3-pro-image / seedream',
+        _MediaKind.tts => '如 qwen-audio-3.1-tts-plus / eleven_multilingual_v2',
+        _MediaKind.stt => '如 elevenlabs/scribe_v2 / whisper-1',
+        _MediaKind.video => '如 doubao-seedance / minimax-h3 / wan-3.0',
+      };
+
+  bool matchesCategory(String modelId) {
+    final lower = modelId.toLowerCase();
+    return switch (this) {
+      _MediaKind.image => RegExp(
+          r'image|banana|seedream|dall|flux|imagen|ideogram|midjourney|kolors',
+        ).hasMatch(lower),
+      _MediaKind.tts =>
+        RegExp(r'tts|eleven|speech|audio|voice').hasMatch(lower) &&
+            !lower.contains('scribe') &&
+            !lower.contains('whisper'),
+      _MediaKind.stt =>
+        RegExp(r'scribe|whisper|stt|transcrib|asr').hasMatch(lower),
+      _MediaKind.video => RegExp(
+          r'video|seedance|minimax-h|wan-|wan_|wan\.|sora|veo|kling|runway|luma|hailuo',
+        ).hasMatch(lower),
+    };
+  }
+}
+
+class _MediaModelPickerDialog extends StatefulWidget {
+  final _MediaKind kind;
+  final String currentModel;
+  final List<String> initialCatalog;
+  final Future<List<String>> Function() fetchCatalog;
+
+  const _MediaModelPickerDialog({
+    required this.kind,
+    required this.currentModel,
+    required this.initialCatalog,
+    required this.fetchCatalog,
+  });
+
+  @override
+  State<_MediaModelPickerDialog> createState() =>
+      _MediaModelPickerDialogState();
+}
+
+class _MediaModelPickerDialogState extends State<_MediaModelPickerDialog> {
+  final _searchController = TextEditingController();
+  late final TextEditingController _customController;
+  late List<String> _catalog;
+  late String _selected;
+  bool _recommendedOnly = true;
+  bool _fetching = false;
+  String? _fetchError;
+
+  @override
+  void initState() {
+    super.initState();
+    _selected = widget.currentModel.trim();
+    _customController = TextEditingController(text: _selected);
+    _catalog = List<String>.from(widget.initialCatalog);
+    if (_catalog.isEmpty) {
+      unawaited(_loadCatalog());
+    }
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    _customController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadCatalog() async {
+    if (_fetching) return;
+    setState(() {
+      _fetching = true;
+      _fetchError = null;
+    });
+    try {
+      final fetched = await widget.fetchCatalog();
+      if (!mounted) return;
+      setState(() {
+        _catalog = fetched;
+        _fetching = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _fetching = false;
+        _fetchError = '拉取失败，可直接手动输入模型 ID';
+      });
+    }
+  }
+
+  void _confirm(String model) {
+    final trimmed = model.trim();
+    Navigator.pop(
+      context,
+      (model: trimmed, catalog: _catalog),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final query = _searchController.text.trim().toLowerCase();
+    final recommended = _catalog
+        .where((m) => widget.kind.matchesCategory(m))
+        .toList(growable: false);
+    final baseList = (_recommendedOnly && recommended.isNotEmpty)
+        ? recommended
+        : _catalog;
+    final filtered = query.isEmpty
+        ? baseList
+        : baseList.where((m) => m.toLowerCase().contains(query)).toList();
+
+    return AlertDialog(
+      title: Row(
+        children: [
+          Expanded(
+            child: Text(
+              widget.kind.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          IconButton(
+            tooltip: '拉取代理模型列表',
+            icon: _fetching
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.refresh_rounded, size: 20),
+            onPressed: _fetching ? null : _loadCatalog,
+          ),
+        ],
+      ),
+      content: SizedBox(
+        width: 440,
+        height: 410,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            TextField(
+              key: const ValueKey('media-model-custom-input'),
+              controller: _customController,
+              textInputAction: TextInputAction.done,
+              onChanged: (v) => setState(() => _selected = v.trim()),
+              onSubmitted: (v) {
+                if (v.trim().isNotEmpty) _confirm(v);
+              },
+              decoration: InputDecoration(
+                isDense: true,
+                labelText: '模型 ID（可直接输入或从下方点选）',
+                hintText: widget.kind.hint,
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              key: const ValueKey('media-model-search-input'),
+              controller: _searchController,
+              onChanged: (_) => setState(() {}),
+              decoration: InputDecoration(
+                isDense: true,
+                hintText: '搜索代理返回的模型...',
+                prefixIcon: const Icon(Icons.search_rounded, size: 18),
+                suffixIcon: _searchController.text.isEmpty
+                    ? null
+                    : IconButton(
+                        icon: const Icon(Icons.clear_rounded, size: 16),
+                        onPressed: () {
+                          _searchController.clear();
+                          setState(() {});
+                        },
+                      ),
+              ),
+            ),
+            if (recommended.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                children: [
+                  ChoiceChip(
+                    label: Text('推荐分类 (${recommended.length})'),
+                    selected: _recommendedOnly,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => setState(() => _recommendedOnly = true),
+                  ),
+                  ChoiceChip(
+                    label: Text('全部模型 (${_catalog.length})'),
+                    selected: !_recommendedOnly,
+                    visualDensity: VisualDensity.compact,
+                    onSelected: (_) => setState(() => _recommendedOnly = false),
+                  ),
+                ],
+              ),
+            ],
+            if (_fetchError != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                _fetchError!,
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                      color: Theme.of(context).colorScheme.error,
+                    ),
+              ),
+            ],
+            const SizedBox(height: 8),
+            Expanded(
+              child: filtered.isEmpty
+                  ? Center(
+                      child: Text(
+                        _fetching ? '正在拉取模型列表...' : '暂无匹配模型，请在上方直接输入模型 ID',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    )
+                  : ListView.builder(
+                      itemCount: filtered.length,
+                      itemBuilder: (_, index) {
+                        final model = filtered[index];
+                        final isSelected = model == _selected;
+                        return ListTile(
+                          dense: true,
+                          contentPadding:
+                              const EdgeInsets.symmetric(horizontal: 6),
+                          leading: Icon(
+                            isSelected
+                                ? Icons.radio_button_checked_rounded
+                                : Icons.radio_button_off_rounded,
+                            size: 18,
+                            color: isSelected
+                                ? Theme.of(context).colorScheme.primary
+                                : null,
+                          ),
+                          title: Text(
+                            model,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(fontSize: 13),
+                          ),
+                          onTap: () {
+                            setState(() {
+                              _selected = model;
+                              _customController.text = model;
+                            });
+                          },
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text(AppStrings.cancel),
+        ),
+        FilledButton(
+          key: const ValueKey('media-model-confirm-button'),
+          onPressed: () => _confirm(_customController.text),
+          child: const Text('确定'),
         ),
       ],
     );

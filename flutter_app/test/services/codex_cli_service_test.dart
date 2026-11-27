@@ -7,6 +7,9 @@ import 'package:clawchat/models/provider_profile.dart';
 import 'package:clawchat/providers/chat_provider.dart';
 import 'package:clawchat/services/agent_service.dart';
 import 'package:clawchat/services/codex_cli_service.dart';
+import 'package:clawchat/services/codex_tool_bridge.dart';
+import 'package:clawchat/services/tools/tool_policy.dart';
+import 'package:clawchat/services/tools/tool_registry.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 class _MemorySink implements IOSink {
@@ -435,6 +438,111 @@ void main() {
       );
       final restoredSession = ChatSession.fromJson(session.toJson());
       expect(restoredSession.codexThreadId, 'thr_0199a213');
+    });
+
+    test('writes [mcp_servers.clawchat] and AGENTS.md while keeping MCP token env-only',
+        () async {
+      final registry = ToolRegistry.withDefaults();
+      final bridge = await CodexToolBridge.start(
+        tools: registry,
+        policy: const ToolPolicy(approvalRequiredFor: {}),
+      );
+      addTearDown(bridge.close);
+
+      final fakeProc = _FakeCodexProcess();
+      List<String>? capturedArgs;
+      Map<String, String>? capturedEnv;
+
+      final runner = CodexCliRunner(
+        prootConfigProvider: () async => {
+          'executable': '/fake/libproot.so',
+          'rootfsDir': tempRootfs.path,
+          'tmpDir': '${tempRootfs.path}/tmp',
+          'configDir': '${tempRootfs.path}/cfg',
+          'homeDir': '${tempRootfs.path}/home',
+          'libDir': '${tempRootfs.path}/lib',
+          'nativeLibDir': '/fake',
+          'storageGranted': 'false',
+          'PROOT_TMP_DIR': '${tempRootfs.path}/tmp',
+          'PROOT_LOADER': '/fake/libprootloader.so',
+          'PROOT_LOADER_32': '/fake/libprootloader32.so',
+          'LD_LIBRARY_PATH': '/fake',
+          'machine': 'aarch64',
+        },
+        processStarter: (exe, args, env) async {
+          capturedArgs = args;
+          capturedEnv = env;
+          scheduleMicrotask(() async {
+            fakeProc.emitStdoutLine(jsonEncode({
+              'type': 'item.started',
+              'item': {
+                'id': 'mcp_1',
+                'type': 'mcp_tool_call',
+                'tool': 'generate_image',
+                'arguments': {'prompt': 'cat'},
+              },
+            }));
+            fakeProc.emitStdoutLine(jsonEncode({
+              'type': 'item.completed',
+              'item': {
+                'id': 'mcp_1',
+                'type': 'mcp_tool_call',
+                'tool': 'generate_image',
+                'status': 'completed',
+                'result': {
+                  'content': [
+                    {
+                      'type': 'text',
+                      'text': '图像已生成：/root/workspace/generated/img_1.png',
+                    }
+                  ],
+                },
+              },
+            }));
+            fakeProc.emitStdoutLine(jsonEncode({
+              'type': 'item.completed',
+              'item': {
+                'id': 'msg_1',
+                'type': 'agent_message',
+                'text': '已经生成好了。',
+              },
+            }));
+            await fakeProc.finish(0);
+          });
+          return fakeProc;
+        },
+      );
+
+      final events = await runner
+          .run(
+            prompt: '画一只猫',
+            model: 'gpt-5-codex',
+            apiKey: 'sk-key',
+            baseUrl: 'https://proxy.corp.internal',
+            toolBridge: bridge,
+          )
+          .toList();
+
+      final configFile =
+          File('${tempRootfs.path}/root/.clawchat-codex/config.toml');
+      final configText = configFile.readAsStringSync();
+      expect(configText, contains('[mcp_servers.clawchat]'));
+      expect(configText, contains('url = "${bridge.endpointUrl}"'));
+      expect(configText, contains('bearer_token_env_var = "CLAWCHAT_MCP_TOKEN"'));
+      expect(configText, contains('tool_timeout_sec = 300.0'));
+      // Security invariant: bearer token NEVER written to disk or CLI argv.
+      expect(configText, isNot(contains(bridge.bearerToken)));
+      expect(capturedArgs!.join(' '), isNot(contains(bridge.bearerToken)));
+      expect(capturedEnv?[CodexToolBridge.mcpEnvVarName], bridge.bearerToken);
+
+      final agentsMd =
+          File('${tempRootfs.path}/root/.clawchat-codex/AGENTS.md');
+      expect(agentsMd.existsSync(), isTrue);
+      expect(agentsMd.readAsStringSync(), contains('clawchat'));
+
+      final toolDone = events.whereType<AgentToolDone>().single;
+      expect(toolDone.output, '图像已生成：/root/workspace/generated/img_1.png');
+      expect(toolDone.isError, isFalse);
     });
   });
 }

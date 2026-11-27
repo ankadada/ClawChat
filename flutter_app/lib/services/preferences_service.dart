@@ -107,6 +107,11 @@ class PreferencesService {
   static const _keyTerminalFontSize = 'terminal_font_size';
   static const _keyAllowAccessibilityUi = 'allow_accessibility_ui';
   static const _keyDisabledSkills = 'disabled_skills';
+  static const _keyMediaProfileId = 'media_profile_id';
+  static const _keyImageGenModel = 'image_gen_model';
+  static const _keyTtsModel = 'tts_model';
+  static const _keySttModel = 'stt_model';
+  static const _keyVideoGenModel = 'video_gen_model';
   static const _keyProviderProfiles = 'provider_profiles';
   static const _keyActiveProfileId = 'active_provider_profile_id';
   static const _keyModelGroups = 'model_groups';
@@ -1259,6 +1264,77 @@ class PreferencesService {
     final sorted = ids.map((s) => s.trim()).where((s) => s.isNotEmpty).toList()
       ..sort();
     _prefs.setStringList(_keyDisabledSkills, sorted);
+  }
+
+  // ── Multimodal Media Models (reuses ProviderProfile credentials) ────
+
+  /// Optional provider profile ID whose Base URL + API Key are reused for
+  /// image/TTS/STT/video generation. Null means auto-select the active or
+  /// first OpenAI-compatible profile with an API key.
+  String? get mediaProfileId {
+    if (!_initialized) return null;
+    final v = _prefs.getString(_keyMediaProfileId)?.trim();
+    return (v == null || v.isEmpty) ? null : v;
+  }
+
+  set mediaProfileId(String? id) {
+    if (!_initialized) return;
+    final trimmed = id?.trim();
+    if (trimmed == null || trimmed.isEmpty) {
+      _prefs.remove(_keyMediaProfileId);
+    } else {
+      _prefs.setString(_keyMediaProfileId, trimmed);
+    }
+  }
+
+  String get imageGenModel =>
+      _initialized ? (_prefs.getString(_keyImageGenModel) ?? '').trim() : '';
+  set imageGenModel(String v) {
+    if (_initialized) _prefs.setString(_keyImageGenModel, v.trim());
+  }
+
+  String get ttsModel =>
+      _initialized ? (_prefs.getString(_keyTtsModel) ?? '').trim() : '';
+  set ttsModel(String v) {
+    if (_initialized) _prefs.setString(_keyTtsModel, v.trim());
+  }
+
+  String get sttModel =>
+      _initialized ? (_prefs.getString(_keySttModel) ?? '').trim() : '';
+  set sttModel(String v) {
+    if (_initialized) _prefs.setString(_keySttModel, v.trim());
+  }
+
+  String get videoGenModel =>
+      _initialized ? (_prefs.getString(_keyVideoGenModel) ?? '').trim() : '';
+  set videoGenModel(String v) {
+    if (_initialized) _prefs.setString(_keyVideoGenModel, v.trim());
+  }
+
+  /// Resolves the provider profile supplying Base URL + API Key for media tools.
+  ProviderProfile? resolveMediaProfile() {
+    final preferredId = mediaProfileId;
+    if (preferredId != null) {
+      for (final p in _cachedProfiles) {
+        if (p.id == preferredId) return p.copyWith();
+      }
+    }
+    final active = _activeProfile;
+    if (active.apiKey.trim().isNotEmpty &&
+        active.apiFormat == ProviderProfile.openaiFormat) {
+      return active.copyWith();
+    }
+    for (final p in _cachedProfiles) {
+      if (p.apiKey.trim().isNotEmpty &&
+          p.apiFormat == ProviderProfile.openaiFormat) {
+        return p.copyWith();
+      }
+    }
+    if (active.apiKey.trim().isNotEmpty) return active.copyWith();
+    for (final p in _cachedProfiles) {
+      if (p.apiKey.trim().isNotEmpty) return p.copyWith();
+    }
+    return null;
   }
 
   /// Whether the non-secret settings have been initialized on this install.

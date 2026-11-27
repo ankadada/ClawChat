@@ -511,6 +511,7 @@ class LlmService {
     required String apiKey,
     String? baseUrl,
     AppHttpClient? httpClient,
+    bool includeMediaModels = false,
   }) async {
     final client = httpClient ?? AppHttpClientRegistry.instance.client;
     if (apiFormat == 'anthropic') {
@@ -569,11 +570,12 @@ class LlmService {
             .whereType<String>()
             .where((id) =>
                 id.isNotEmpty &&
-                !id.contains('embed') &&
-                !id.contains('tts') &&
-                !id.contains('dall-e') &&
-                !id.contains('whisper') &&
-                !id.contains('moderation'))
+                (includeMediaModels ||
+                    (!id.contains('embed') &&
+                        !id.contains('tts') &&
+                        !id.contains('dall-e') &&
+                        !id.contains('whisper') &&
+                        !id.contains('moderation'))))
             .toList()
           ..sort();
         return models;
@@ -605,6 +607,11 @@ class LlmService {
   static String _joinBaseUrl(String baseUrl, String path) {
     return '${baseUrl.replaceFirst(RegExp(r'/+$'), '')}$path';
   }
+
+  /// Joins a configured [baseUrl] with an API [endpointPath] (e.g. `/v1/images/generations`),
+  /// normalizing trailing slashes, `/v1` suffixes, and known endpoint suffixes.
+  static String joinEndpointUrl(String baseUrl, String endpointPath) =>
+      _joinEndpointUrl(baseUrl, endpointPath);
 
   static String _joinEndpointUrl(String baseUrl, String endpointPath) {
     final trimmedBase = baseUrl.trim();

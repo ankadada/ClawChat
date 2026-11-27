@@ -12,6 +12,7 @@ import '../models/workspace.dart';
 import '../services/agent_service.dart';
 import '../services/browser_service.dart';
 import '../services/codex_cli_service.dart';
+import '../services/codex_tool_bridge.dart';
 import '../services/context_manager.dart';
 import '../services/draft_store.dart';
 import '../services/file_attachment_service.dart';
@@ -700,7 +701,27 @@ class ChatProvider extends ChangeNotifier {
         ? session.modelOverride!
         : profile.model;
 
-    ToolRegistry? tools;
+    final tools = ToolRegistry.withDefaults(
+      prefs: _prefs,
+      skillService: _skillService,
+      browserService: _browserService,
+    );
+
+    final policy = ToolPolicy(
+      approvalRequiredFor: switch (_prefs.toolApprovalPolicy) {
+        PreferencesService.toolApprovalAlways => const {
+            ToolRisk.moderate,
+            ToolRisk.dangerous,
+          },
+        PreferencesService.toolApprovalAuto => const {ToolRisk.dangerous},
+        _ => const {ToolRisk.moderate, ToolRisk.dangerous},
+      },
+      onApprovalRequired: _requestToolApproval,
+      deniedToolNames: _prefs.deniedToolNames,
+      bashCommandDenyPatterns: _prefs.bashCommandDenyPatterns,
+    );
+
+    CodexToolBridge? codexBridge;
     Stream<AgentEvent> eventStream;
 
     if (isCodexCli) {
@@ -708,6 +729,22 @@ class ChatProvider extends ChangeNotifier {
       _activeCodexRunner = runner;
       final prompt = _buildCodexPrompt(session);
       final workspaceRoot = workspaceForSession(session).rootPath;
+      try {
+        codexBridge = await CodexToolBridge.start(
+          tools: tools,
+          policy: policy,
+          sessionId: session.id,
+          runAttemptId: runAttemptId,
+          userPromptText: prompt,
+          secretValues: {
+            ..._prefs.envVars,
+            if (profile.apiKey.trim().isNotEmpty)
+              '_codex_api_key': profile.apiKey.trim(),
+          },
+        );
+      } catch (e) {
+        debugPrint('Failed to start CodexToolBridge: $e');
+      }
       eventStream = runner.run(
         prompt: prompt,
         model: model,
@@ -717,6 +754,7 @@ class ChatProvider extends ChangeNotifier {
         cwd: workspaceRoot,
         threadId: session.codexThreadId,
         envVars: _prefs.envVars,
+        toolBridge: codexBridge,
         onThreadId: (tid) {
           if (_disposed || runToken != _activeRunToken) return;
           session.codexThreadId = tid;
@@ -735,25 +773,6 @@ class ChatProvider extends ChangeNotifier {
       );
 
       final llm = LlmService(llmConfig);
-      tools = ToolRegistry.withDefaults(
-        prefs: _prefs,
-        skillService: _skillService,
-        browserService: _browserService,
-      );
-
-      final policy = ToolPolicy(
-        approvalRequiredFor: switch (_prefs.toolApprovalPolicy) {
-          PreferencesService.toolApprovalAlways => const {
-              ToolRisk.moderate,
-              ToolRisk.dangerous,
-            },
-          PreferencesService.toolApprovalAuto => const {ToolRisk.dangerous},
-          _ => const {ToolRisk.moderate, ToolRisk.dangerous},
-        },
-        onApprovalRequired: _requestToolApproval,
-        deniedToolNames: _prefs.deniedToolNames,
-        bashCommandDenyPatterns: _prefs.bashCommandDenyPatterns,
-      );
 
       final agent = AgentService(
         llm: llm,
@@ -949,7 +968,8 @@ class ChatProvider extends ChangeNotifier {
       try {
         await NativeBridge.stopAgentServiceForSession(session.id);
       } catch (_) {}
-      await tools?.dispose();
+      await codexBridge?.close();
+      await tools.dispose();
     }
   }
 
