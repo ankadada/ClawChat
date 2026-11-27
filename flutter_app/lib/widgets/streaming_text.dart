@@ -4,7 +4,72 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'code_block.dart';
 import 'markdown_table_view.dart';
+import 'tool_call_card.dart';
 import '../l10n/app_strings.dart';
+
+/// Temporarily repairs an unfinished trailing Markdown line during streaming so
+/// unclosed `**bold**` or `` `code` `` renders smoothly without flashing raw
+/// markers, while suppressing bare incomplete syntax prefixes (`#`, `-`, ```` ``` ````).
+@visibleForTesting
+String repairStreamingMarkdownTail(String trailing) {
+  if (trailing.isEmpty) return '';
+  final trimmed = trailing.trim();
+  if (trimmed.isEmpty) return trailing;
+  // Suppress bare incomplete block markers or half-typed code fences / image links.
+  if (RegExp(r'^(?:#{1,6}|[-*>]|`{1,3}[a-zA-Z0-9_-]*|\*\*|!\[[^\]]*(?:\]\([^)]*)?)$')
+      .hasMatch(trimmed)) {
+    return '';
+  }
+
+  var repaired = trailing;
+  // Close unclosed inline code backtick (ignore fenced ```).
+  if (!repaired.contains('```')) {
+    final tickCount = '`'.allMatches(repaired).length;
+    if (tickCount.isOdd && !repaired.endsWith('`')) {
+      repaired = '$repaired`';
+    }
+  }
+  // Close unclosed bold **...** if text already started after the opening **.
+  final boldCount = '**'.allMatches(repaired).length;
+  if (boldCount.isOdd && !repaired.endsWith('**')) {
+    repaired = '$repaired**';
+  }
+  return repaired;
+}
+
+/// Resolves a Markdown image source (`![alt](src)`) to a displayable
+/// [ToolResultImage] for workspace files (`/root/workspace/...` or relative
+/// `generated/...`), data URLs, or https URLs.
+@visibleForTesting
+ToolResultImage? resolveMarkdownImageSource(String rawSrc) {
+  final src = rawSrc.trim();
+  if (src.isEmpty || src.contains('..') || src.contains('\x00')) return null;
+  if (src.startsWith('data:image/')) {
+    return ToolResultImage(ToolResultImageKind.data, src);
+  }
+  if (src.startsWith('https://') || src.startsWith('http://')) {
+    return ToolResultImage(ToolResultImageKind.network, src);
+  }
+  final lower = src.toLowerCase();
+  final hasImageExt = lower.endsWith('.png') ||
+      lower.endsWith('.jpg') ||
+      lower.endsWith('.jpeg') ||
+      lower.endsWith('.webp') ||
+      lower.endsWith('.gif');
+  if (!hasImageExt) return null;
+
+  if (src.startsWith('/root/workspace/')) {
+    return ToolResultImage(ToolResultImageKind.path, src);
+  }
+  final cleaned = src.replaceFirst(RegExp(r'^\./'), '');
+  if (!cleaned.startsWith('/') && cleaned.isNotEmpty) {
+    return ToolResultImage(
+      ToolResultImageKind.path,
+      '/root/workspace/$cleaned',
+    );
+  }
+  return null;
+}
 
 class StreamingText extends StatefulWidget {
   final String text;
@@ -216,7 +281,7 @@ class _StreamingTextState extends State<StreamingText>
         _cachedMaxWidth == maxInlineWidth) {
       final result = List<InlineSpan>.from(_cachedSpans!);
       if (trailing.isNotEmpty) {
-        result.add(TextSpan(text: trailing));
+        _appendTrailingSpans(trailing, context, theme, result, maxInlineWidth);
       }
       if (widget.isStreaming) {
         result.add(_cursorSpan(theme));
@@ -255,7 +320,7 @@ class _StreamingTextState extends State<StreamingText>
       _cachedMaxWidth = maxInlineWidth;
       final result = List<InlineSpan>.from(newSpans);
       if (trailing.isNotEmpty) {
-        result.add(TextSpan(text: trailing));
+        _appendTrailingSpans(trailing, context, theme, result, maxInlineWidth);
       }
       if (widget.isStreaming) {
         result.add(_cursorSpan(theme));
@@ -278,12 +343,30 @@ class _StreamingTextState extends State<StreamingText>
     }
     final result = List<InlineSpan>.from(spans);
     if (trailing.isNotEmpty) {
-      result.add(TextSpan(text: trailing));
+      _appendTrailingSpans(trailing, context, theme, result, maxInlineWidth);
     }
     if (widget.isStreaming) {
       result.add(_cursorSpan(theme));
     }
     return result;
+  }
+
+  void _appendTrailingSpans(
+    String trailing,
+    BuildContext context,
+    ThemeData theme,
+    List<InlineSpan> target,
+    double maxInlineWidth,
+  ) {
+    final repaired = repairStreamingMarkdownTail(trailing);
+    if (repaired.isEmpty) return;
+    if (!repaired.contains('**') && !repaired.contains('`')) {
+      target.add(TextSpan(text: repaired));
+      return;
+    }
+    final savedLastParseEnd = _lastParseEnd;
+    _appendParsedSpans(repaired, context, theme, target, 0, maxInlineWidth);
+    _lastParseEnd = savedLastParseEnd;
   }
 
   InlineSpan _cursorSpan(ThemeData theme) {
@@ -316,6 +399,7 @@ class _StreamingTextState extends State<StreamingText>
   static final _bulletRegex = RegExp(r'^[-*]\s+(.+)$', multiLine: true);
   static final _hrRegex = RegExp(r'^---+$', multiLine: true);
   static final _blockquoteRegex = RegExp(r'^>\s*(.+)$', multiLine: true);
+  static final _imageRegex = RegExp(r'!\[([^\]]*)\]\(([^)\s]+)\)');
   static final _linkRegex = RegExp(r'\[([^\]]+)\]\(([^)]+)\)');
 
   List<InlineSpan> _parseFullText(
@@ -397,6 +481,12 @@ class _StreamingTextState extends State<StreamingText>
       if (!allMatches
           .any((m) => match.start >= m.start && match.end <= m.end)) {
         allMatches.add(_MatchInfo(match.start, match.end, 'blockquote', match));
+      }
+    }
+    for (final match in _imageRegex.allMatches(text, from)) {
+      if (!allMatches
+          .any((m) => match.start >= m.start && match.end <= m.end)) {
+        allMatches.add(_MatchInfo(match.start, match.end, 'image', match));
       }
     }
     for (final match in _linkRegex.allMatches(text, from)) {
@@ -531,6 +621,23 @@ class _StreamingTextState extends State<StreamingText>
               fontStyle: FontStyle.italic,
             ),
           ));
+        case 'image':
+          final alt = info.match.group(1)?.trim() ?? '';
+          final rawSrc = info.match.group(2) ?? '';
+          final resolved = resolveMarkdownImageSource(rawSrc);
+          if (resolved != null) {
+            spans.add(const TextSpan(text: '\n'));
+            spans.add(WidgetSpan(
+              alignment: PlaceholderAlignment.middle,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 6),
+                child: WorkspaceImagePreview(image: resolved),
+              ),
+            ));
+            spans.add(const TextSpan(text: '\n'));
+          } else {
+            spans.add(TextSpan(text: alt.isNotEmpty ? '[$alt]' : info.match.group(0)!));
+          }
         case 'link':
           final linkText = info.match.group(1)!;
           final url = info.match.group(2)!;

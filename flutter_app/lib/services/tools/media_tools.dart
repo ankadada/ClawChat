@@ -1079,6 +1079,77 @@ class TranscribeAudioTool extends Tool {
   final http.Client? _httpClient;
   final RootfsDirProvider _rootfsDirProvider;
 
+  /// Transcribes a local host audio file (e.g. from Android voice recorder
+  /// cache) directly via configured STT models with automatic fallback.
+  static Future<({String text, String usedModel})> transcribeHostAudioFile({
+    required PreferencesService prefs,
+    required File hostFile,
+    String? language,
+    http.Client? httpClient,
+  }) async {
+    final cfg = _MediaToolSupport.resolveConfig(
+      prefs: prefs,
+      configuredModels: prefs.sttModels,
+      settingLabel: '语音转写（STT）',
+    );
+    if (!hostFile.existsSync()) {
+      throw const _MediaConfigException('未找到录音文件，请重试。');
+    }
+    final length = await hostFile.length();
+    if (length == 0) {
+      throw const _MediaConfigException('录音内容为空，请按住稍长一点再说话。');
+    }
+    if (length > _MediaToolSupport.maxAudioUploadBytes) {
+      throw const _MediaConfigException('录音文件超过 25 MB 限制。');
+    }
+    final bytes = await hostFile.readAsBytes();
+    final filename = hostFile.path.split(Platform.pathSeparator).last;
+    final url = LlmService.joinEndpointUrl(
+      cfg.baseUrl,
+      '/v1/audio/transcriptions',
+    );
+    final uri = ApiValidator.validateBearerUrl(url, context: 'STT endpoint');
+    final client = httpClient ?? AppHttpClientRegistry.instance.client;
+
+    final outcome = await _MediaToolSupport.runWithFallback<String>(
+      candidates: cfg.candidates,
+      apiKey: cfg.apiKey,
+      attempt: (model) async {
+        final request = http.MultipartRequest('POST', uri)
+          ..headers['Authorization'] = 'Bearer ${cfg.apiKey}'
+          ..fields['model'] = model;
+        if (language != null && language.isNotEmpty) {
+          request.fields['language'] = language;
+        }
+        request.files.add(
+          http.MultipartFile.fromBytes('file', bytes, filename: filename),
+        );
+        final streamed =
+            await client.send(request).timeout(const Duration(seconds: 90));
+        final response = await http.Response.fromStream(streamed)
+            .timeout(const Duration(seconds: 90));
+        _MediaToolSupport.throwIfAuthFailure(
+          response.statusCode,
+          response.body,
+          cfg.apiKey,
+        );
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          throw Exception(
+            'HTTP ${response.statusCode}: ${_MediaToolSupport.truncateError(response.body, cfg.apiKey)}',
+          );
+        }
+        try {
+          final decoded = jsonDecode(response.body);
+          if (decoded is Map && decoded['text'] != null) {
+            return decoded['text'].toString().trim();
+          }
+        } catch (_) {}
+        return response.body.trim();
+      },
+    );
+    return (text: outcome.value, usedModel: outcome.usedModel);
+  }
+
   @override
   String get name => 'transcribe_audio';
 

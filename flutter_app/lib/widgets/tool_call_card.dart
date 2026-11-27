@@ -566,6 +566,25 @@ class SearchSource {
   });
 }
 
+/// Renders a workspace image path (or data URL) inline with pinch-zoom
+/// fullscreen preview and one-tap Save to System Gallery.
+class WorkspaceImagePreview extends StatelessWidget {
+  const WorkspaceImagePreview({
+    super.key,
+    required this.image,
+  });
+
+  final ToolResultImage image;
+
+  @override
+  Widget build(BuildContext context) {
+    return _ToolResultImage(
+      theme: Theme.of(context),
+      image: image,
+    );
+  }
+}
+
 class _ToolResultImage extends StatelessWidget {
   final ThemeData theme;
   final ToolResultImage image;
@@ -578,13 +597,22 @@ class _ToolResultImage extends StatelessWidget {
       case ToolResultImageKind.data:
         final bytes = _decodeDataUrl(image.value);
         if (bytes == null) return const SizedBox.shrink();
+        final mediaType =
+            ToolResultImageResolver.detectMediaType(bytes) ?? 'image/png';
         final img = Image.memory(
           bytes,
           fit: BoxFit.contain,
           gaplessPlayback: true,
           errorBuilder: (_, __, ___) => _unavailable(),
         );
-        return _frame(context, img, fullscreenChild: img);
+        return _frame(
+          context,
+          img,
+          fullscreenChild: img,
+          saveBytes: bytes,
+          mimeType: mediaType,
+          fileName: _defaultFileName(null, mediaType),
+        );
       case ToolResultImageKind.network:
         final img = Image.network(
           image.value,
@@ -616,11 +644,59 @@ class _ToolResultImage extends StatelessWidget {
                   gaplessPlayback: true,
                 ),
                 caption: image.value,
+                saveBytes: bytes,
+                mimeType: mediaType,
+                fileName: _defaultFileName(image.value, mediaType),
               );
             }
             return _label(image.value);
           },
         );
+    }
+  }
+
+  static String _defaultFileName(String? path, String mimeType) {
+    final trimmed = path?.trim() ?? '';
+    if (trimmed.isNotEmpty) {
+      final base = trimmed.split('/').last.trim();
+      if (base.isNotEmpty && base.contains('.')) return base;
+    }
+    final ext = switch (mimeType) {
+      'image/jpeg' => 'jpg',
+      'image/webp' => 'webp',
+      'image/gif' => 'gif',
+      _ => 'png',
+    };
+    return 'clawchat_${DateTime.now().millisecondsSinceEpoch}.$ext';
+  }
+
+  Future<void> _saveToGallery(
+    BuildContext context,
+    Uint8List bytes,
+    String fileName,
+    String mimeType,
+  ) async {
+    try {
+      final savedPath = await NativeBridge.saveImageToGallery(
+        bytes: bytes,
+        fileName: fileName,
+        mimeType: mimeType,
+      );
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('已保存到相册：$savedPath'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('保存失败：$e'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
     }
   }
 
@@ -649,29 +725,68 @@ class _ToolResultImage extends StatelessWidget {
     Widget child, {
     required Widget fullscreenChild,
     String? caption,
+    Uint8List? saveBytes,
+    String? mimeType,
+    String? fileName,
   }) =>
-      GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: () => _openFullscreen(context, fullscreenChild, caption),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(AppRadii.s),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(
-              minWidth: 48,
-              minHeight: 48,
-              maxHeight: 260,
-              maxWidth: 320,
+      Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _openFullscreen(
+              context,
+              fullscreenChild,
+              caption,
+              saveBytes: saveBytes,
+              mimeType: mimeType,
+              fileName: fileName,
             ),
-            child: child,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(AppRadii.s),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(
+                  minWidth: 48,
+                  minHeight: 48,
+                  maxHeight: 260,
+                  maxWidth: 320,
+                ),
+                child: child,
+              ),
+            ),
           ),
-        ),
+          if (saveBytes != null && mimeType != null && fileName != null)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: TextButton.icon(
+                key: const ValueKey('save-image-gallery-button'),
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 4,
+                  ),
+                  minimumSize: const Size(0, 28),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                icon: const Icon(Icons.download_rounded, size: 15),
+                label: const Text('保存到相册', style: TextStyle(fontSize: 12)),
+                onPressed: () =>
+                    _saveToGallery(context, saveBytes, fileName, mimeType),
+              ),
+            ),
+        ],
       );
 
   void _openFullscreen(
     BuildContext context,
     Widget child,
-    String? caption,
-  ) {
+    String? caption, {
+    Uint8List? saveBytes,
+    String? mimeType,
+    String? fileName,
+  }) {
     showDialog<void>(
       context: context,
       builder: (ctx) => Dialog.fullscreen(
@@ -689,10 +804,30 @@ class _ToolResultImage extends StatelessWidget {
               Positioned(
                 top: 8,
                 right: 8,
-                child: IconButton.filledTonal(
-                  tooltip: '关闭预览',
-                  icon: const Icon(Icons.close_rounded),
-                  onPressed: () => Navigator.of(ctx).pop(),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (saveBytes != null &&
+                        mimeType != null &&
+                        fileName != null) ...[
+                      IconButton.filledTonal(
+                        tooltip: '保存到相册',
+                        icon: const Icon(Icons.download_rounded),
+                        onPressed: () => _saveToGallery(
+                          ctx,
+                          saveBytes,
+                          fileName,
+                          mimeType,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                    ],
+                    IconButton.filledTonal(
+                      tooltip: '关闭预览',
+                      icon: const Icon(Icons.close_rounded),
+                      onPressed: () => Navigator.of(ctx).pop(),
+                    ),
+                  ],
                 ),
               ),
               if (caption != null && caption.isNotEmpty)

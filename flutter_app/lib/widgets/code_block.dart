@@ -4,7 +4,7 @@ import 'package:flutter/services.dart';
 import '../l10n/app_strings.dart';
 import '../screens/artifact_preview_screen.dart';
 
-class CodeBlock extends StatelessWidget {
+class CodeBlock extends StatefulWidget {
   final String code;
   final String language;
   final int maxLines;
@@ -15,6 +15,13 @@ class CodeBlock extends StatelessWidget {
     this.language = '',
     this.maxLines = 50,
   });
+
+  @override
+  State<CodeBlock> createState() => _CodeBlockState();
+}
+
+class _CodeBlockState extends State<CodeBlock> {
+  bool _wrapLines = false;
 
   static final _highlightPattern = RegExp(
     r'("(?:[^"\\]|\\.)*"|' // double-quoted strings
@@ -42,6 +49,11 @@ class CodeBlock extends StatelessWidget {
     'Noto Color Emoji',
   ];
 
+  bool get _isDiffLanguage {
+    final lang = widget.language.trim().toLowerCase();
+    return lang == 'diff' || lang == 'patch';
+  }
+
   _CodePalette _paletteFor(ThemeData theme) {
     final dark = theme.brightness == Brightness.dark;
     return _CodePalette(
@@ -57,18 +69,78 @@ class CodeBlock extends StatelessWidget {
       number: dark ? const Color(0xFFC4DFA6) : const Color(0xFF546F2F),
       keyword: dark ? const Color(0xFF8FC7FF) : theme.colorScheme.primary,
       function: dark ? const Color(0xFFE5D68A) : const Color(0xFF7A5C00),
+      diffAddText: dark ? const Color(0xFF86EFAC) : const Color(0xFF166534),
+      diffAddBg: dark ? const Color(0x2E16A34A) : const Color(0x2416A34A),
+      diffRemoveText: dark ? const Color(0xFFFCA5A5) : const Color(0xFF991B1B),
+      diffRemoveBg: dark ? const Color(0x2EDC2626) : const Color(0x22DC2626),
+      diffHunkText: dark ? const Color(0xFF93C5FD) : const Color(0xFF1D4ED8),
+      diffHunkBg: dark ? const Color(0x262563EB) : const Color(0x1C2563EB),
     );
   }
 
   List<TextSpan> _highlightCode(String code, _CodePalette palette) {
     final spans = <TextSpan>[];
     final lines = code.split('\n');
+    final isDiff = _isDiffLanguage;
 
     for (int i = 0; i < lines.length; i++) {
       if (i > 0) spans.add(const TextSpan(text: '\n'));
-      spans.addAll(_highlightLine(lines[i], palette));
+      spans.addAll(
+        isDiff
+            ? _highlightDiffLine(lines[i], palette)
+            : _highlightLine(lines[i], palette),
+      );
     }
     return spans;
+  }
+
+  List<TextSpan> _highlightDiffLine(String line, _CodePalette palette) {
+    if (line.startsWith('@@')) {
+      return [
+        TextSpan(
+          text: line,
+          style: TextStyle(
+            color: palette.diffHunkText,
+            backgroundColor: palette.diffHunkBg,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ];
+    }
+    if (line.startsWith('+++') || line.startsWith('---')) {
+      return [
+        TextSpan(
+          text: line,
+          style: TextStyle(
+            color: palette.defaultColor.withValues(alpha: 0.78),
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ];
+    }
+    if (line.startsWith('+')) {
+      return [
+        TextSpan(
+          text: line,
+          style: TextStyle(
+            color: palette.diffAddText,
+            backgroundColor: palette.diffAddBg,
+          ),
+        ),
+      ];
+    }
+    if (line.startsWith('-')) {
+      return [
+        TextSpan(
+          text: line,
+          style: TextStyle(
+            color: palette.diffRemoveText,
+            backgroundColor: palette.diffRemoveBg,
+          ),
+        ),
+      ];
+    }
+    return [TextSpan(text: line, style: TextStyle(color: palette.defaultColor))];
   }
 
   List<TextSpan> _highlightLine(String line, _CodePalette palette) {
@@ -118,14 +190,14 @@ class CodeBlock extends StatelessWidget {
   }
 
   bool get _isPreviewableHtml {
-    return isPreviewableHtml(code, language: language);
+    return isPreviewableHtml(widget.code, language: widget.language);
   }
 
   void _showPreview(BuildContext context) {
     Navigator.of(context).push(
       CupertinoPageRoute(
         builder: (_) => ArtifactPreviewScreen(
-          htmlContent: code,
+          htmlContent: widget.code,
           title: AppStrings.artifactsPreview,
         ),
       ),
@@ -137,14 +209,26 @@ class CodeBlock extends StatelessWidget {
     final theme = Theme.of(context);
     final palette = _paletteFor(theme);
 
-    final lines = code.split('\n');
-    final displayCode = lines.length > maxLines
-        ? '${lines.take(maxLines).join('\n')}\n\n... (${lines.length - maxLines} lines omitted)'
-        : code;
+    final lines = widget.code.split('\n');
+    final displayCode = lines.length > widget.maxLines
+        ? '${lines.take(widget.maxLines).join('\n')}\n\n... (${lines.length - widget.maxLines} lines omitted)'
+        : widget.code;
 
     final highlightedSpans = _highlightCode(displayCode, palette);
 
     final showPreview = _isPreviewableHtml;
+    final codeText = Text.rich(
+      TextSpan(
+        children: highlightedSpans,
+        style: const TextStyle(
+          fontFamily: _monoFamily,
+          fontFamilyFallback: _monoFallback,
+          fontSize: 12,
+          height: 1.5,
+        ),
+      ),
+      softWrap: _wrapLines,
+    );
 
     return Container(
       width: double.infinity,
@@ -156,9 +240,9 @@ class CodeBlock extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (language.isNotEmpty || code.isNotEmpty)
+          if (widget.language.isNotEmpty || widget.code.isNotEmpty)
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
               decoration: BoxDecoration(
                 color: palette.headerBackground,
                 border: Border(
@@ -170,11 +254,13 @@ class CodeBlock extends StatelessWidget {
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  if (language.isNotEmpty)
-                    Text(language,
+                  if (widget.language.isNotEmpty)
+                    Text(widget.language,
                         style: theme.textTheme.labelSmall?.copyWith(
                           color: theme.colorScheme.onSurfaceVariant,
-                        )),
+                        ))
+                  else
+                    const SizedBox.shrink(),
                   Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -186,15 +272,31 @@ class CodeBlock extends StatelessWidget {
                           onPressed: () => _showPreview(context),
                           padding: EdgeInsets.zero,
                           constraints:
-                              const BoxConstraints(minWidth: 40, minHeight: 40),
+                              const BoxConstraints(minWidth: 36, minHeight: 36),
                         ),
+                      IconButton(
+                        key: const ValueKey('code-block-wrap-toggle'),
+                        tooltip: _wrapLines ? '横向滚动' : '自动换行',
+                        icon: Icon(
+                          Icons.wrap_text_rounded,
+                          size: 18,
+                          color: _wrapLines
+                              ? theme.colorScheme.primary
+                              : theme.colorScheme.onSurfaceVariant,
+                        ),
+                        onPressed: () =>
+                            setState(() => _wrapLines = !_wrapLines),
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints(minWidth: 36, minHeight: 36),
+                      ),
                       IconButton(
                         tooltip: AppStrings.copy,
                         icon: Icon(Icons.copy,
                             size: 18,
                             color: theme.colorScheme.onSurfaceVariant),
                         onPressed: () {
-                          Clipboard.setData(ClipboardData(text: code));
+                          Clipboard.setData(ClipboardData(text: widget.code));
                           ScaffoldMessenger.of(context).showSnackBar(
                             const SnackBar(
                               content: Text(AppStrings.copied),
@@ -204,28 +306,24 @@ class CodeBlock extends StatelessWidget {
                         },
                         padding: EdgeInsets.zero,
                         constraints:
-                            const BoxConstraints(minWidth: 40, minHeight: 40),
+                            const BoxConstraints(minWidth: 36, minHeight: 36),
                       ),
                     ],
                   ),
                 ],
               ),
             ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.all(12),
-            child: Text.rich(
-              TextSpan(
-                children: highlightedSpans,
-                style: const TextStyle(
-                  fontFamily: _monoFamily,
-                  fontFamilyFallback: _monoFallback,
-                  fontSize: 12,
-                  height: 1.5,
-                ),
-              ),
+          if (_wrapLines)
+            Padding(
+              padding: const EdgeInsets.all(12),
+              child: codeText,
+            )
+          else
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.all(12),
+              child: codeText,
             ),
-          ),
         ],
       ),
     );
@@ -241,6 +339,12 @@ class _CodePalette {
   final Color number;
   final Color keyword;
   final Color function;
+  final Color diffAddText;
+  final Color diffAddBg;
+  final Color diffRemoveText;
+  final Color diffRemoveBg;
+  final Color diffHunkText;
+  final Color diffHunkBg;
 
   const _CodePalette({
     required this.background,
@@ -251,5 +355,11 @@ class _CodePalette {
     required this.number,
     required this.keyword,
     required this.function,
+    required this.diffAddText,
+    required this.diffAddBg,
+    required this.diffRemoveText,
+    required this.diffRemoveBg,
+    required this.diffHunkText,
+    required this.diffHunkBg,
   });
 }

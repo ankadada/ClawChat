@@ -87,6 +87,9 @@ class PreferencesService {
   static const _keyTemperature = 'temperature';
   static const _keyEnvVars = 'env_vars';
   static const _keyDarkMode = 'dark_mode';
+  static const _keyThemeAccent = 'theme_accent';
+  static const String themeAccentMistBlue = 'mist_blue';
+  static const String themeAccentGraphite = 'graphite';
   static const _keyFontSize = 'font_size';
   static const _keyNotifyOnComplete = 'notify_on_complete';
   static const _keyPrivacyMode = 'privacy_mode';
@@ -1104,6 +1107,18 @@ class PreferencesService {
   String get themeMode => _prefs.getString(_keyDarkMode) ?? 'system';
   set themeMode(String v) => _prefs.setString(_keyDarkMode, v);
 
+  // 'mist_blue' | 'graphite'
+  String get themeAccent {
+    final raw = _prefs.getString(_keyThemeAccent);
+    return raw == themeAccentGraphite ? themeAccentGraphite : themeAccentMistBlue;
+  }
+
+  set themeAccent(String v) {
+    final normalized =
+        v == themeAccentGraphite ? themeAccentGraphite : themeAccentMistBlue;
+    _prefs.setString(_keyThemeAccent, normalized);
+  }
+
   // 0.8 = small, 1.0 = default, 1.2 = large, 1.4 = extra large
   double get fontScale => _prefs.getDouble(_keyFontSize) ?? 1.0;
   set fontScale(double v) => _prefs.setDouble(_keyFontSize, v);
@@ -1557,6 +1572,7 @@ class PreferencesService {
       'modelGroups': modelGroups.map((group) => group.toJson()).toList(),
       'systemPrompt': _prefs.getString(_keySystemPrompt),
       'themeMode': themeMode,
+      'themeAccent': themeAccent,
       'fontScale': fontScale,
       'contextLength': contextLength,
       'contextTokenBudget': contextTokenBudget,
@@ -1588,6 +1604,9 @@ class PreferencesService {
     }
     if (settings['themeMode'] is String) {
       themeMode = settings['themeMode'] as String;
+    }
+    if (settings['themeAccent'] is String) {
+      themeAccent = settings['themeAccent'] as String;
     }
     final importedFontScale = _finiteDouble(settings['fontScale']);
     if (importedFontScale != null) fontScale = importedFontScale;
@@ -1702,6 +1721,7 @@ class PreferencesService {
     await Future.wait(<Future<void>>[
       _writeString(_keySystemPrompt, systemPrompt),
       _writeString(_keyDarkMode, themeMode),
+      _writeString(_keyThemeAccent, themeAccent),
       _writeDouble(_keyFontSize, fontScale),
       _writeInt(_keyContextLength, contextLength),
       _writeInt(_keyContextTokenBudget, contextTokenBudget),

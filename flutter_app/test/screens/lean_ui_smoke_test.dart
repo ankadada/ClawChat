@@ -15,6 +15,8 @@ import 'package:clawchat/services/draft_store.dart';
 import 'package:clawchat/services/preferences_service.dart';
 import 'package:clawchat/services/skill_service.dart';
 import 'package:clawchat/widgets/claw_brand_mark.dart';
+import 'package:clawchat/widgets/code_block.dart';
+import 'package:clawchat/widgets/tool_call_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -548,6 +550,124 @@ void main() {
       Theme.of(selCtx).textSelectionTheme.selectionColor,
       isNot(decoration.color),
     );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('CodeBlock toggles word wrap and renders diff syntax lines cleanly', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 340,
+            child: CodeBlock(
+              language: 'diff',
+              code: '@@ -1,2 +1,2 @@\n-old line value\n+new line value that is moderately long',
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byType(SingleChildScrollView), findsOneWidget);
+    final wrapToggle = find.byKey(const ValueKey('code-block-wrap-toggle'));
+    expect(wrapToggle, findsOneWidget);
+
+    await tester.tap(wrapToggle);
+    await tester.pumpAndSettle();
+
+    // Once wrapped, horizontal SingleChildScrollView is no longer used.
+    expect(find.byType(SingleChildScrollView), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ChatScreen auto-collapses completed multi-tool turns and expands on tap', (tester) async {
+    final provider = (await tester.runAsync(() async {
+      final p = await buildReadyProvider();
+      p.currentSession!.messages.addAll([
+        ChatMessage(role: 'user', content: [TextContent('帮我查下状态')]),
+        ChatMessage(
+          role: 'assistant',
+          content: [
+            ToolUseContent(id: 't1', name: 'bash', input: const {'command': 'ls'}),
+            ToolUseContent(id: 't2', name: 'read_file', input: const {'path': '/root/workspace/a.txt'}),
+            TextContent('已检查完毕'),
+          ],
+        ),
+        ChatMessage(
+          role: 'user',
+          content: [
+            ToolResultContent(toolUseId: 't1', output: 'a.txt'),
+            ToolResultContent(toolUseId: 't2', output: 'hello'),
+          ],
+        ),
+      ]);
+      return p;
+    }))!;
+    addTearDown(provider.dispose);
+
+    await tester.pumpWidget(wrapWithProviders(provider, const ChatScreen()));
+    await tester.pumpAndSettle();
+
+    final summaryBar = find.byKey(const ValueKey('collapsed-tool-steps'));
+    expect(summaryBar, findsOneWidget);
+    expect(find.textContaining('已完成 2 步操作'), findsOneWidget);
+    expect(find.byType(ToolCallCard), findsNothing);
+
+    await tester.tap(summaryBar);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(ToolCallCard), findsNWidgets(2));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('SettingsScreen switches between the 2 accent themes and opens diagnostics sheet', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    const nativeChannel = MethodChannel('com.anka.clawbot/native');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      if (call.method == 'readDiagLog') return 'codex_diag sample line';
+      return null;
+    });
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(nativeChannel, null);
+      themeAccentNotifier.value = PreferencesService.themeAccentMistBlue;
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      provider.dispose();
+    });
+
+    await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
+    await tester.pumpAndSettle();
+
+    final diagEntry = find.byKey(const ValueKey('settings-diagnostics-entry'));
+    await tester.scrollUntilVisible(diagEntry, 250);
+    await tester.ensureVisible(diagEntry);
+    await tester.pumpAndSettle();
+    await tester.tap(diagEntry);
+    await tester.pumpAndSettle();
+
+    expect(find.text('脱敏诊断快照'), findsOneWidget);
+    expect(find.textContaining('codex_diag sample line'), findsOneWidget);
+    expect(find.text('复制'), findsOneWidget);
+    Navigator.of(tester.element(find.text('脱敏诊断快照'))).pop();
+    await tester.pumpAndSettle();
+
+    final accentToggle = find.byKey(const ValueKey('settings-theme-accent-segmented'));
+    await tester.scrollUntilVisible(accentToggle, 250);
+    await tester.ensureVisible(accentToggle);
+    await tester.pumpAndSettle();
+
+    expect(find.text('雾蓝'), findsOneWidget);
+    expect(find.text('石墨'), findsOneWidget);
+
+    await tester.tap(find.text('石墨'));
+    await tester.pumpAndSettle();
+    expect(provider.prefs.themeAccent, PreferencesService.themeAccentGraphite);
+    expect(themeAccentNotifier.value, PreferencesService.themeAccentGraphite);
     expect(tester.takeException(), isNull);
   });
 }

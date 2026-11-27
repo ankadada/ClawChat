@@ -164,4 +164,56 @@ void main() {
 
     provider.dispose();
   });
+
+  test('parseDirectMediaSlashCommand parses /image and /video shortcuts and ignores plain prompts', () {
+    final img = ChatProvider.parseDirectMediaSlashCommand('/image 一只在雨夜霓虹下的黑猫');
+    expect(img, isNotNull);
+    expect(img!.kind, 'image');
+    expect(img.prompt, '一只在雨夜霓虹下的黑猫');
+
+    final imgCn = ChatProvider.parseDirectMediaSlashCommand('/画图 极简线条图标');
+    expect(imgCn, isNotNull);
+    expect(imgCn!.kind, 'image');
+    expect(imgCn.prompt, '极简线条图标');
+
+    final vid = ChatProvider.parseDirectMediaSlashCommand('/video 海边日落延时摄影');
+    expect(vid, isNotNull);
+    expect(vid!.kind, 'video');
+    expect(vid.prompt, '海边日落延时摄影');
+
+    final vidCn = ChatProvider.parseDirectMediaSlashCommand('/视频 无人机航拍雪山');
+    expect(vidCn, isNotNull);
+    expect(vidCn!.kind, 'video');
+
+    expect(ChatProvider.parseDirectMediaSlashCommand('/image   '), isNull);
+    expect(ChatProvider.parseDirectMediaSlashCommand('/video'), isNull);
+    expect(ChatProvider.parseDirectMediaSlashCommand('帮我画一张图'), isNull);
+    expect(ChatProvider.parseDirectMediaSlashCommand('/unknown foo'), isNull);
+  });
+
+  test('queues and clears a follow-up message per session', () async {
+    final provider = createProvider();
+    await provider.init();
+
+    expect(provider.currentQueuedMessage, isNull);
+    provider.queueMessage('顺便把结果总结成三点');
+    expect(provider.currentQueuedMessage, '顺便把结果总结成三点');
+
+    provider.clearQueuedMessage();
+    expect(provider.currentQueuedMessage, isNull);
+    provider.dispose();
+  });
+
+  test('PreferencesService persists only the two accent theme presets', () async {
+    final prefs = PreferencesService();
+    await prefs.init();
+
+    expect(prefs.themeAccent, PreferencesService.themeAccentMistBlue);
+    prefs.themeAccent = PreferencesService.themeAccentGraphite;
+    expect(prefs.themeAccent, PreferencesService.themeAccentGraphite);
+
+    // Unsupported value safely normalizes back to mist_blue.
+    prefs.themeAccent = 'neon_rainbow';
+    expect(prefs.themeAccent, PreferencesService.themeAccentMistBlue);
+  });
 }

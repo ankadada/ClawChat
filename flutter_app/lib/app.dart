@@ -12,6 +12,8 @@ import 'services/preferences_service.dart';
 import 'widgets/app_hardware_shortcuts.dart';
 
 final themeNotifier = ValueNotifier<ThemeMode>(ThemeMode.system);
+final themeAccentNotifier =
+    ValueNotifier<String>(PreferencesService.themeAccentMistBlue);
 final fontScaleNotifier = ValueNotifier<double>(1.0);
 
 TextScaler composeAppTextScaler(TextScaler platformScaler, double appScale) {
@@ -27,6 +29,7 @@ Future<void> initThemeFromPreferences() async {
     'dark' => ThemeMode.dark,
     _ => ThemeMode.system,
   };
+  themeAccentNotifier.value = prefs.themeAccent;
   fontScaleNotifier.value = prefs.fontScale;
 }
 
@@ -70,6 +73,94 @@ class AppRadii {
   static const double xl = 28.0;
 }
 
+/// Calm, high-contrast user bubble and selection tokens for the active accent
+/// preset (`mist_blue` or `graphite`).
+class AppBubblePalette extends ThemeExtension<AppBubblePalette> {
+  const AppBubblePalette({
+    required this.userBubble,
+    required this.userBubbleBorder,
+    required this.userBubbleText,
+    required this.selectionColor,
+    required this.selectionHandleColor,
+  });
+
+  final Color userBubble;
+  final Color userBubbleBorder;
+  final Color userBubbleText;
+  final Color selectionColor;
+  final Color selectionHandleColor;
+
+  static const mistBlueLight = AppBubblePalette(
+    userBubble: AppColors.lightUserBubble,
+    userBubbleBorder: AppColors.lightUserBubbleBorder,
+    userBubbleText: AppColors.lightUserBubbleText,
+    selectionColor: AppColors.lightSelection,
+    selectionHandleColor: AppColors.accent,
+  );
+
+  static const mistBlueDark = AppBubblePalette(
+    userBubble: AppColors.darkUserBubble,
+    userBubbleBorder: AppColors.darkUserBubbleBorder,
+    userBubbleText: AppColors.darkUserBubbleText,
+    selectionColor: AppColors.darkSelection,
+    selectionHandleColor: Color(0xFF38BDF8),
+  );
+
+  static const graphiteLight = AppBubblePalette(
+    userBubble: Color(0xFFEAECEF),
+    userBubbleBorder: Color(0xFFD4D8DF),
+    userBubbleText: Color(0xFF111827),
+    selectionColor: Color(0x55475569),
+    selectionHandleColor: Color(0xFF334155),
+  );
+
+  static const graphiteDark = AppBubblePalette(
+    userBubble: Color(0xFF242933),
+    userBubbleBorder: Color(0xFF363D4B),
+    userBubbleText: Color(0xFFF1F5F9),
+    selectionColor: Color(0x7394A3B8),
+    selectionHandleColor: Color(0xFFCBD5E1),
+  );
+
+  static AppBubblePalette of(BuildContext context) {
+    final ext = Theme.of(context).extension<AppBubblePalette>();
+    if (ext != null) return ext;
+    return Theme.of(context).brightness == Brightness.dark
+        ? mistBlueDark
+        : mistBlueLight;
+  }
+
+  @override
+  AppBubblePalette copyWith({
+    Color? userBubble,
+    Color? userBubbleBorder,
+    Color? userBubbleText,
+    Color? selectionColor,
+    Color? selectionHandleColor,
+  }) {
+    return AppBubblePalette(
+      userBubble: userBubble ?? this.userBubble,
+      userBubbleBorder: userBubbleBorder ?? this.userBubbleBorder,
+      userBubbleText: userBubbleText ?? this.userBubbleText,
+      selectionColor: selectionColor ?? this.selectionColor,
+      selectionHandleColor: selectionHandleColor ?? this.selectionHandleColor,
+    );
+  }
+
+  @override
+  AppBubblePalette lerp(ThemeExtension<AppBubblePalette>? other, double t) {
+    if (other is! AppBubblePalette) return this;
+    return AppBubblePalette(
+      userBubble: Color.lerp(userBubble, other.userBubble, t)!,
+      userBubbleBorder: Color.lerp(userBubbleBorder, other.userBubbleBorder, t)!,
+      userBubbleText: Color.lerp(userBubbleText, other.userBubbleText, t)!,
+      selectionColor: Color.lerp(selectionColor, other.selectionColor, t)!,
+      selectionHandleColor:
+          Color.lerp(selectionHandleColor, other.selectionHandleColor, t)!,
+    );
+  }
+}
+
 class ClawChatApp extends StatefulWidget {
   const ClawChatApp({
     super.key,
@@ -108,131 +199,161 @@ class _ClawChatAppState extends State<ClawChatApp> {
     super.dispose();
   }
 
-  ThemeData _buildLightTheme() {
+  ThemeData _buildLightTheme(String accentPreset) {
+    final isGraphite = accentPreset == PreferencesService.themeAccentGraphite;
+    final primary = isGraphite ? const Color(0xFF334155) : AppColors.accent;
+    final secondary =
+        isGraphite ? const Color(0xFF64748B) : AppColors.accentSky;
+    final bg = isGraphite ? const Color(0xFFF7F8F9) : AppColors.lightBg;
+    const surface = AppColors.lightSurface;
+    final surfaceAlt =
+        isGraphite ? const Color(0xFFEEF0F3) : AppColors.lightSurfaceAlt;
+    final border =
+        isGraphite ? const Color(0xFFE2E5EA) : AppColors.lightBorder;
+    final bubble =
+        isGraphite ? AppBubblePalette.graphiteLight : AppBubblePalette.mistBlueLight;
+
     final scheme = ColorScheme.fromSeed(
-      seedColor: AppColors.accent,
+      seedColor: primary,
       brightness: Brightness.light,
-      surface: AppColors.lightSurface,
+      surface: surface,
     ).copyWith(
-      primary: AppColors.accent,
-      secondary: AppColors.accentSky,
-      surfaceContainerLowest: AppColors.lightBg,
-      surfaceContainerLow: AppColors.lightSurface,
-      surfaceContainer: AppColors.lightSurfaceAlt,
-      outlineVariant: AppColors.lightBorder,
+      primary: primary,
+      secondary: secondary,
+      surfaceContainerLowest: bg,
+      surfaceContainerLow: surface,
+      surfaceContainer: surfaceAlt,
+      outlineVariant: border,
     );
 
     return ThemeData(
       useMaterial3: true,
       brightness: Brightness.light,
       colorScheme: scheme,
-      scaffoldBackgroundColor: AppColors.lightBg,
-      appBarTheme: const AppBarTheme(
-        backgroundColor: AppColors.lightBg,
-        foregroundColor: Color(0xFF0F172A),
+      extensions: [bubble],
+      scaffoldBackgroundColor: bg,
+      appBarTheme: AppBarTheme(
+        backgroundColor: bg,
+        foregroundColor: const Color(0xFF0F172A),
         elevation: 0,
         scrolledUnderElevation: 0,
         centerTitle: false,
       ),
       cardTheme: CardThemeData(
-        color: AppColors.lightSurface,
+        color: surface,
         elevation: 0,
         margin: EdgeInsets.zero,
         clipBehavior: Clip.antiAlias,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppRadii.m),
-          side: const BorderSide(color: AppColors.lightBorder),
+          side: BorderSide(color: border),
         ),
       ),
-      dividerTheme: const DividerThemeData(
-        color: AppColors.lightBorder,
+      dividerTheme: DividerThemeData(
+        color: border,
         thickness: 1,
         space: 1,
       ),
-      textSelectionTheme: const TextSelectionThemeData(
-        cursorColor: AppColors.accent,
-        selectionColor: AppColors.lightSelection,
-        selectionHandleColor: AppColors.accent,
+      textSelectionTheme: TextSelectionThemeData(
+        cursorColor: bubble.selectionHandleColor,
+        selectionColor: bubble.selectionColor,
+        selectionHandleColor: bubble.selectionHandleColor,
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: AppColors.lightSurface,
+        fillColor: surface,
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadii.m),
-          borderSide: const BorderSide(color: AppColors.lightBorder),
+          borderSide: BorderSide(color: border),
         ),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadii.m),
-          borderSide: const BorderSide(color: AppColors.lightBorder),
+          borderSide: BorderSide(color: border),
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadii.m),
-          borderSide: const BorderSide(color: AppColors.accent, width: 1.5),
+          borderSide: BorderSide(color: primary, width: 1.5),
         ),
       ),
     );
   }
 
-  ThemeData _buildDarkTheme() {
+  ThemeData _buildDarkTheme(String accentPreset) {
+    final isGraphite = accentPreset == PreferencesService.themeAccentGraphite;
+    final primary =
+        isGraphite ? const Color(0xFFCBD5E1) : const Color(0xFF60A5FA);
+    final secondary =
+        isGraphite ? const Color(0xFF94A3B8) : AppColors.accentSky;
+    final bg = isGraphite ? const Color(0xFF0F1115) : AppColors.darkBg;
+    final surface =
+        isGraphite ? const Color(0xFF171A20) : AppColors.darkSurface;
+    final surfaceAlt =
+        isGraphite ? const Color(0xFF20242D) : AppColors.darkSurfaceAlt;
+    final border = isGraphite ? const Color(0xFF2B313D) : AppColors.darkBorder;
+    final bubble =
+        isGraphite ? AppBubblePalette.graphiteDark : AppBubblePalette.mistBlueDark;
+
     final scheme = ColorScheme.fromSeed(
-      seedColor: AppColors.accent,
+      seedColor: isGraphite ? const Color(0xFF64748B) : AppColors.accent,
       brightness: Brightness.dark,
-      surface: AppColors.darkSurface,
+      surface: surface,
     ).copyWith(
-      primary: const Color(0xFF60A5FA),
-      secondary: AppColors.accentSky,
-      surfaceContainerLowest: AppColors.darkBg,
-      surfaceContainerLow: AppColors.darkSurface,
-      surfaceContainer: AppColors.darkSurfaceAlt,
-      outlineVariant: AppColors.darkBorder,
+      primary: primary,
+      onPrimary: isGraphite ? const Color(0xFF0F1115) : const Color(0xFF0B1220),
+      secondary: secondary,
+      surfaceContainerLowest: bg,
+      surfaceContainerLow: surface,
+      surfaceContainer: surfaceAlt,
+      outlineVariant: border,
     );
 
     return ThemeData(
       useMaterial3: true,
       brightness: Brightness.dark,
       colorScheme: scheme,
-      scaffoldBackgroundColor: AppColors.darkBg,
-      appBarTheme: const AppBarTheme(
-        backgroundColor: AppColors.darkBg,
-        foregroundColor: Color(0xFFF8FAFC),
+      extensions: [bubble],
+      scaffoldBackgroundColor: bg,
+      appBarTheme: AppBarTheme(
+        backgroundColor: bg,
+        foregroundColor: const Color(0xFFF8FAFC),
         elevation: 0,
         scrolledUnderElevation: 0,
         centerTitle: false,
       ),
       cardTheme: CardThemeData(
-        color: AppColors.darkSurface,
+        color: surface,
         elevation: 0,
         margin: EdgeInsets.zero,
         clipBehavior: Clip.antiAlias,
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppRadii.m),
-          side: const BorderSide(color: AppColors.darkBorder),
+          side: BorderSide(color: border),
         ),
       ),
-      dividerTheme: const DividerThemeData(
-        color: AppColors.darkBorder,
+      dividerTheme: DividerThemeData(
+        color: border,
         thickness: 1,
         space: 1,
       ),
-      textSelectionTheme: const TextSelectionThemeData(
-        cursorColor: Color(0xFF38BDF8),
-        selectionColor: AppColors.darkSelection,
-        selectionHandleColor: Color(0xFF38BDF8),
+      textSelectionTheme: TextSelectionThemeData(
+        cursorColor: bubble.selectionHandleColor,
+        selectionColor: bubble.selectionColor,
+        selectionHandleColor: bubble.selectionHandleColor,
       ),
       inputDecorationTheme: InputDecorationTheme(
         filled: true,
-        fillColor: AppColors.darkSurface,
+        fillColor: surface,
         border: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadii.m),
-          borderSide: const BorderSide(color: AppColors.darkBorder),
+          borderSide: BorderSide(color: border),
         ),
         enabledBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadii.m),
-          borderSide: const BorderSide(color: AppColors.darkBorder),
+          borderSide: BorderSide(color: border),
         ),
         focusedBorder: OutlineInputBorder(
           borderRadius: BorderRadius.circular(AppRadii.m),
-          borderSide: const BorderSide(color: Color(0xFF60A5FA), width: 1.5),
+          borderSide: BorderSide(color: primary, width: 1.5),
         ),
       ),
     );
@@ -250,15 +371,18 @@ class _ClawChatAppState extends State<ClawChatApp> {
       child: ValueListenableBuilder<ThemeMode>(
         valueListenable: themeNotifier,
         builder: (context, mode, _) {
-          return ValueListenableBuilder<double>(
-            valueListenable: fontScaleNotifier,
-            builder: (context, scale, _) {
-              return MaterialApp(
-                title: 'ClawChat',
-                debugShowCheckedModeBanner: false,
-                themeMode: mode,
-                theme: _buildLightTheme(),
-                darkTheme: _buildDarkTheme(),
+          return ValueListenableBuilder<String>(
+            valueListenable: themeAccentNotifier,
+            builder: (context, accentPreset, _) {
+              return ValueListenableBuilder<double>(
+                valueListenable: fontScaleNotifier,
+                builder: (context, scale, _) {
+                  return MaterialApp(
+                    title: 'ClawChat',
+                    debugShowCheckedModeBanner: false,
+                    themeMode: mode,
+                    theme: _buildLightTheme(accentPreset),
+                    darkTheme: _buildDarkTheme(accentPreset),
                 builder: (context, child) {
                   final mq = MediaQuery.of(context);
                   return MediaQuery(
@@ -268,7 +392,9 @@ class _ClawChatAppState extends State<ClawChatApp> {
                     child: child ?? const SizedBox.shrink(),
                   );
                 },
-                home: widget.homeForTesting ?? const SplashScreen(),
+                    home: widget.homeForTesting ?? const SplashScreen(),
+                  );
+                },
               );
             },
           );

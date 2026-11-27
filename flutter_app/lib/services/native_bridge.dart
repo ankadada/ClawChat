@@ -885,6 +885,48 @@ class NativeBridge {
     } catch (_) {}
   }
 
+  /// Reads the redacted diagnostic log written by [logDiagnostic].
+  static Future<String> readDiagnosticLog() async {
+    try {
+      return await _channel.invokeMethod<String>('readDiagLog') ?? '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  /// Saves image bytes into Android system gallery (`Pictures/ClawChat/`).
+  /// Returns the saved display path on success, or throws on failure.
+  static Future<String> saveImageToGallery({
+    required Uint8List bytes,
+    required String fileName,
+    String mimeType = 'image/png',
+  }) async {
+    final res = await _channel.invokeMethod<Map>('saveImageToGallery', {
+      'bytes': bytes,
+      'fileName': fileName,
+      'mimeType': mimeType,
+    });
+    if (res == null || res['saved'] != true) {
+      throw StateError('无法保存图片到系统相册');
+    }
+    return res['path']?.toString() ?? 'Pictures/ClawChat/$fileName';
+  }
+
+  static Future<String?> startRecording(String operationId) async {
+    final res = await _channel.invokeMethod<Map>('startRecording', {
+      'operationId': operationId,
+    });
+    return res?['path']?.toString();
+  }
+
+  static Future<String?> stopRecording(String operationId) async {
+    final res = await _channel.invokeMethod<Map>('stopRecording', {
+      'operationId': operationId,
+    });
+    if (res?['stopped'] != true) return null;
+    return res?['path']?.toString();
+  }
+
   static Future<String?> readRootfsFile(
     String path, {
     Iterable<String>? allowedRoots,

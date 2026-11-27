@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
@@ -24,6 +25,7 @@ import '../services/session_storage.dart';
 import '../services/shared_content.dart';
 import '../services/skill_service.dart';
 import '../services/stream_flush_scheduler.dart';
+import '../services/tools/media_tools.dart';
 import '../services/tools/tool_policy.dart';
 import '../services/tools/tool_registry.dart';
 
@@ -73,12 +75,14 @@ class ChatProvider extends ChangeNotifier {
   AgentService? _activeAgent;
   LlmService? _activeLlm;
   CodexCliRunner? _activeCodexRunner;
+  ToolCancellationSignal? _activeDirectMediaSignal;
   int _activeRunToken = 0;
   String? _activeRunSessionId;
 
   PendingToolApproval? _pendingApproval;
   final Set<String> _sessionApprovedTools = {};
   Map<String, String> _drafts = {};
+  final Map<String, String> _queuedMessages = {};
   List<PreparedAttachment> _pendingAttachments = [];
   bool _accessibilityServiceEnabled = false;
 
@@ -620,6 +624,89 @@ class ChatProvider extends ChangeNotifier {
 
   // ── Send & Agent Execution ──────────────────────────────────────
 
+  /// Currently queued follow-up text waiting for the active run in this session.
+  String? get currentQueuedMessage =>
+      _currentSessionId == null ? null : _queuedMessages[_currentSessionId!];
+
+  /// Queues a follow-up message to be sent automatically once the active run
+  /// finishes (or immediately if the user taps "立即插话").
+  void queueMessage(String text) {
+    final trimmed = text.trim();
+    final sid = _currentSessionId;
+    if (trimmed.isEmpty || sid == null) return;
+    _queuedMessages[sid] = trimmed;
+    _safeNotify();
+  }
+
+  void clearQueuedMessage([String? sessionId]) {
+    final sid = sessionId ?? _currentSessionId;
+    if (sid == null) return;
+    if (_queuedMessages.remove(sid) != null) {
+      _safeNotify();
+    }
+  }
+
+  /// Interrupts the current in-flight run and immediately sends the queued
+  /// message for the active session.
+  Future<void> steerWithQueuedMessage() async {
+    final sid = _currentSessionId;
+    if (sid == null) return;
+    final queued = _queuedMessages.remove(sid);
+    if (queued == null || queued.trim().isEmpty) return;
+    if (isRunning) {
+      cancelAgent();
+      await Future<void>.delayed(Duration.zero);
+    }
+    if (_disposed) return;
+    await sendMessage(queued);
+  }
+
+  /// Parses direct slash commands `/image <prompt>` or `/video <prompt>` that
+  /// invoke multimodal generation directly without spending chat-model tokens.
+  @visibleForTesting
+  static ({String kind, String prompt})? parseDirectMediaSlashCommand(
+    String raw,
+  ) {
+    final trimmed = raw.trim();
+    final imgMatch = RegExp(
+      r'^/(?:image|img|画图)\s+(.+)$',
+      caseSensitive: false,
+      dotAll: true,
+    ).firstMatch(trimmed);
+    if (imgMatch != null) {
+      final prompt = imgMatch.group(1)!.trim();
+      if (prompt.isNotEmpty) return (kind: 'image', prompt: prompt);
+    }
+    final vidMatch = RegExp(
+      r'^/(?:video|vid|视频)\s+(.+)$',
+      caseSensitive: false,
+      dotAll: true,
+    ).firstMatch(trimmed);
+    if (vidMatch != null) {
+      final prompt = vidMatch.group(1)!.trim();
+      if (prompt.isNotEmpty) return (kind: 'video', prompt: prompt);
+    }
+    return null;
+  }
+
+  /// Transcribes a recorded host audio file via the user's configured STT
+  /// models and removes the temporary cache file afterwards.
+  Future<({String text, String usedModel})> transcribeRecordedAudioFile(
+    String hostPath,
+  ) async {
+    final file = File(hostPath);
+    try {
+      return await TranscribeAudioTool.transcribeHostAudioFile(
+        prefs: _prefs,
+        hostFile: file,
+      );
+    } finally {
+      try {
+        if (file.existsSync()) file.deleteSync();
+      } catch (_) {}
+    }
+  }
+
   Future<void> sendMessage(
     String text, {
     List<PreparedAttachment>? attachments,
@@ -627,9 +714,41 @@ class ChatProvider extends ChangeNotifier {
     final trimmed = text.trim();
     final files = attachments ?? _pendingAttachments;
     if (trimmed.isEmpty && files.isEmpty) return;
-    if (isRunning) return;
+    if (isRunning) {
+      if (trimmed.isNotEmpty) {
+        queueMessage(trimmed);
+        final sid = _currentSessionId;
+        if (sid != null) {
+          await saveDraft(sid, '');
+        }
+      }
+      return;
+    }
 
     final session = currentSession ?? await createNewSession();
+    final directMedia = files.isEmpty
+        ? parseDirectMediaSlashCommand(trimmed)
+        : null;
+    if (directMedia != null) {
+      session.messages.add(ChatMessage(
+        role: 'user',
+        content: [TextContent(trimmed)],
+      ));
+      if (session.messages.where((m) => m.role == 'user').length == 1) {
+        session.autoTitle();
+      }
+      session.updatedAt = DateTime.now();
+      await saveDraft(session.id, '');
+      await _storage.saveSession(session);
+      _safeNotify();
+      await _runDirectMediaCommand(
+        session,
+        kind: directMedia.kind,
+        prompt: directMedia.prompt,
+      );
+      return;
+    }
+
     final profile = _prefs.activeProfile;
     final needsApiKey = profile.apiFormat != ProviderProfile.codexCliFormat ||
         profile.baseUrl.trim().isNotEmpty;
@@ -673,6 +792,106 @@ class ChatProvider extends ChangeNotifier {
     await _runAgentForSession(session);
   }
 
+  Future<void> _runDirectMediaCommand(
+    ChatSession session, {
+    required String kind,
+    required String prompt,
+  }) async {
+    final runToken = ++_activeRunToken;
+    final toolName = kind == 'video' ? 'generate_video' : 'generate_image';
+    final toolUseId = _uuid.v4();
+    final signal = ToolCancellationSignal();
+    _activeDirectMediaSignal = signal;
+    _activeRunSessionId = session.id;
+    _agentStatus = AgentStatus.tooling;
+    _activeToolName = toolName;
+    _errorMessage = null;
+    _streamingText = '';
+    _streamingReasoning = '';
+    _safeNotify();
+
+    final toolInput = <String, dynamic>{'prompt': prompt};
+    final tool = kind == 'video'
+        ? VideoGenTool(_prefs)
+        : ImageGenTool(_prefs);
+
+    var completedNormally = false;
+    try {
+      final resultPayload = await tool.executeResultWithOperationAndCancellation(
+        toolInput,
+        sessionId: session.id,
+        operationId: toolUseId,
+        cancellationSignal: signal,
+      );
+      if (_disposed || runToken != _activeRunToken) return;
+      final output = resultPayload.forUser;
+      final isErr = output.startsWith('Error:') ||
+          resultPayload.metadata['status'] == 'error';
+      session.messages.add(ChatMessage(
+        role: 'assistant',
+        content: [
+          ToolUseContent(id: toolUseId, name: toolName, input: toolInput),
+        ],
+      ));
+      session.messages.add(ChatMessage(
+        role: 'user',
+        content: [
+          ToolResultContent(
+            toolUseId: toolUseId,
+            output: output,
+            isError: isErr,
+          ),
+        ],
+      ));
+      session.messages.add(ChatMessage(
+        role: 'assistant',
+        content: [
+          TextContent(
+            isErr
+                ? '⚠️ $output'
+                : (kind == 'video'
+                    ? '直出视频已完成：\n$output'
+                    : '直出图像已完成（未消耗对话模型 Token）：\n$output'),
+          ),
+        ],
+      ));
+      session.updatedAt = DateTime.now();
+      await _storage.saveSession(session);
+      completedNormally = true;
+    } on ToolExecutionCancelledException {
+      // User cancelled directly.
+    } catch (e) {
+      if (!_disposed && runToken == _activeRunToken) {
+        _errorMessage = '$e';
+        _agentStatus = AgentStatus.error;
+        session.messages.add(ChatMessage(
+          role: 'assistant',
+          content: [TextContent('⚠️ $e')],
+          isSystemNotice: true,
+        ));
+        await _storage.saveSession(session);
+      }
+    } finally {
+      if (identical(_activeDirectMediaSignal, signal)) {
+        _activeDirectMediaSignal = null;
+      }
+      if (runToken == _activeRunToken) {
+        _activeRunSessionId = null;
+        _activeToolName = null;
+        if (_agentStatus != AgentStatus.error) {
+          _agentStatus = AgentStatus.idle;
+        }
+        _safeNotify();
+      }
+      if (completedNormally && !_disposed) {
+        final nextQueued = _queuedMessages.remove(session.id);
+        if (nextQueued != null && nextQueued.trim().isNotEmpty) {
+          unawaited(sendMessage(nextQueued));
+        }
+      }
+    }
+  }
+
   Future<void> regenerateLastResponse() async {
     final session = currentSession;
     if (session == null || isRunning) return;
@@ -701,6 +920,8 @@ class ChatProvider extends ChangeNotifier {
     _activeLlm?.dispose();
     _activeCodexRunner?.cancel();
     _activeCodexRunner = null;
+    _activeDirectMediaSignal?.cancel();
+    _activeDirectMediaSignal = null;
     if (_pendingApproval != null && !_pendingApproval!.completer.isCompleted) {
       _pendingApproval!.completer.complete(false);
     }
@@ -904,6 +1125,7 @@ class ChatProvider extends ChangeNotifier {
       await _storage.saveSession(session);
     }
 
+    var completedNormally = false;
     try {
       await for (final event in eventStream) {
         if (_disposed || runToken != _activeRunToken) break;
@@ -977,6 +1199,7 @@ class ChatProvider extends ChangeNotifier {
           _streamingText = '';
           _streamingReasoning = '';
           _activeToolName = null;
+          completedNormally = true;
           _safeNotify();
         } else if (event is AgentError) {
           await flushAssistantAndTools();
@@ -1038,6 +1261,15 @@ class ChatProvider extends ChangeNotifier {
       } catch (_) {}
       await codexBridge?.close();
       await tools.dispose();
+      if (completedNormally &&
+          !_disposed &&
+          runToken == _activeRunToken &&
+          _currentSessionId == session.id) {
+        final nextQueued = _queuedMessages.remove(session.id);
+        if (nextQueued != null && nextQueued.trim().isNotEmpty) {
+          unawaited(sendMessage(nextQueued));
+        }
+      }
     }
   }
 

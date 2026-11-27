@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -714,10 +715,113 @@ class _SettingsScreenState extends State<SettingsScreen>
                 value: prefs.memoryEnabled,
                 onChanged: (v) => setState(() => prefs.memoryEnabled = v),
               ),
+              const Divider(),
+              ListTile(
+                key: const ValueKey('settings-diagnostics-entry'),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 2,
+                ),
+                leading: const Icon(Icons.bug_report_outlined, size: 20),
+                title: const Text('脱敏诊断日志'),
+                subtitle: const Text('查看 Codex / MCP 握手与运行状态，不含任何密钥或聊天内容'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _showDiagnosticsSheet(context, provider),
+              ),
             ],
           ),
         ),
       ],
+    );
+  }
+
+  Future<void> _showDiagnosticsSheet(
+    BuildContext context,
+    ChatProvider provider,
+  ) async {
+    final diagLog = await NativeBridge.readDiagnosticLog();
+    if (!context.mounted) return;
+    final profile = provider.activeProfile;
+    final snapshot = StringBuffer()
+      ..writeln('ClawChat ${AppConstants.version}')
+      ..writeln('Active Format: ${profile.apiFormat}')
+      ..writeln('Active Model: ${profile.effectiveModel}')
+      ..writeln(
+        'Media Models: img=${provider.prefs.imageGenModels.length} '
+        'tts=${provider.prefs.ttsModels.length} '
+        'stt=${provider.prefs.sttModels.length} '
+        'vid=${provider.prefs.videoGenModels.length}',
+      )
+      ..writeln('Sandbox Health: ${_healthSummary()}')
+      ..writeln('--- Codex / MCP Diagnostic Log ---')
+      ..writeln(diagLog.trim().isEmpty ? '(暂无记录)' : diagLog.trim());
+    final text = snapshot.toString();
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (ctx) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.65,
+        maxChildSize: 0.92,
+        builder: (_, scrollController) => Padding(
+          padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '脱敏诊断快照',
+                      style: Theme.of(ctx)
+                          .textTheme
+                          .titleMedium
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                  FilledButton.tonalIcon(
+                    onPressed: () {
+                      Clipboard.setData(ClipboardData(text: text));
+                      ScaffoldMessenger.of(ctx).showSnackBar(
+                        const SnackBar(
+                          content: Text('已复制脱敏诊断日志'),
+                          duration: Duration(seconds: 1),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.copy_rounded, size: 16),
+                    label: const Text('复制'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Expanded(
+                child: Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: Theme.of(ctx).colorScheme.surfaceContainer,
+                    borderRadius: BorderRadius.circular(AppRadii.s),
+                  ),
+                  child: SingleChildScrollView(
+                    controller: scrollController,
+                    child: SelectableText(
+                      text,
+                      style: const TextStyle(
+                        fontFamily: 'DejaVuSansMono',
+                        fontSize: 11.5,
+                        height: 1.45,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -795,6 +899,46 @@ class _SettingsScreenState extends State<SettingsScreen>
                             'dark' => ThemeMode.dark,
                             _ => ThemeMode.system,
                           };
+                        },
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(
+                      '配色方案',
+                      style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                            fontWeight: FontWeight.w500,
+                            color: cs.onSurfaceVariant,
+                          ),
+                    ),
+                    const SizedBox(height: 8),
+                    SizedBox(
+                      width: double.infinity,
+                      child: SegmentedButton<String>(
+                        key: const ValueKey('settings-theme-accent-segmented'),
+                        showSelectedIcon: false,
+                        style: SegmentedButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 8,
+                          ),
+                          textStyle: const TextStyle(fontSize: 13),
+                        ),
+                        segments: const [
+                          ButtonSegment(
+                            value: PreferencesService.themeAccentMistBlue,
+                            label: Text('雾蓝'),
+                          ),
+                          ButtonSegment(
+                            value: PreferencesService.themeAccentGraphite,
+                            label: Text('石墨'),
+                          ),
+                        ],
+                        selected: {prefs.themeAccent},
+                        onSelectionChanged: (selection) {
+                          final accent = selection.first;
+                          setState(() => prefs.themeAccent = accent);
+                          themeAccentNotifier.value = accent;
                         },
                       ),
                     ),

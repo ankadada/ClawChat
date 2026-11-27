@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ContentValues
 import android.content.Intent
 import android.content.IntentFilter
 import android.net.Uri
@@ -12,6 +13,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.BatteryManager
 import android.os.PowerManager
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
@@ -308,6 +310,81 @@ class MainActivity : FlutterActivity() {
                         } catch (_: Throwable) {}
                     }
                     result.success(true)
+                }
+                "readDiagLog" -> {
+                    try {
+                        val extDir = getExternalFilesDir(null)
+                        val diagFile = if (extDir != null) File(extDir, "codex_diag.log") else null
+                        if (diagFile != null && diagFile.exists() && diagFile.isFile) {
+                            val raw = diagFile.readText(Charsets.UTF_8)
+                            result.success(if (raw.length > 32768) raw.takeLast(32768) else raw)
+                        } else {
+                            result.success("")
+                        }
+                    } catch (_: Throwable) {
+                        result.success("")
+                    }
+                }
+                "saveImageToGallery" -> {
+                    val bytes = call.argument<ByteArray>("bytes")
+                    val rawName = call.argument<String>("fileName")?.trim().orEmpty()
+                    val mimeType = call.argument<String>("mimeType")?.trim().orEmpty()
+                        .ifEmpty { "image/png" }
+                    if (bytes == null || bytes.isEmpty() || bytes.size > 20 * 1024 * 1024) {
+                        result.error("INVALID_ARGS", "Valid image bytes required", null)
+                    } else {
+                        val safeName = rawName
+                            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+                            .ifEmpty { "clawchat_${System.currentTimeMillis()}.png" }
+                        secureImportExecutor.execute {
+                            try {
+                                val values = ContentValues().apply {
+                                    put(MediaStore.Images.Media.DISPLAY_NAME, safeName)
+                                    put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        put(
+                                            MediaStore.Images.Media.RELATIVE_PATH,
+                                            "${Environment.DIRECTORY_PICTURES}/ClawChat"
+                                        )
+                                        put(MediaStore.Images.Media.IS_PENDING, 1)
+                                    }
+                                }
+                                val resolver = contentResolver
+                                val uri = resolver.insert(
+                                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                                    values
+                                ) ?: throw IllegalStateException("MediaStore insert returned null")
+                                try {
+                                    resolver.openOutputStream(uri)?.use { out ->
+                                        out.write(bytes)
+                                        out.flush()
+                                    } ?: throw IllegalStateException("Failed to open gallery stream")
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                        val done = ContentValues().apply {
+                                            put(MediaStore.Images.Media.IS_PENDING, 0)
+                                        }
+                                        resolver.update(uri, done, null, null)
+                                    }
+                                } catch (e: Throwable) {
+                                    try { resolver.delete(uri, null, null) } catch (_: Throwable) {}
+                                    throw e
+                                }
+                                safeRunOnUiThread {
+                                    result.success(
+                                        mapOf(
+                                            "saved" to true,
+                                            "displayName" to safeName,
+                                            "path" to "Pictures/ClawChat/$safeName"
+                                        )
+                                    )
+                                }
+                            } catch (e: Throwable) {
+                                safeRunOnUiThread {
+                                    result.error("GALLERY_SAVE_FAILED", e.message ?: "Save failed", null)
+                                }
+                            }
+                        }
+                    }
                 }
                 "stagePickedContentUri" -> {
                     val uri = call.argument<String>("uri")

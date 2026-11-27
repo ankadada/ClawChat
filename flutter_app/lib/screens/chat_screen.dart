@@ -3,12 +3,14 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
+import 'package:uuid/uuid.dart';
 
 import '../app.dart';
 import '../models/chat_models.dart';
 import '../providers/chat_provider.dart';
 import '../services/browser_service.dart';
 import '../services/file_attachment_service.dart';
+import '../services/native_bridge.dart';
 import '../services/tools/tool_policy.dart';
 import '../widgets/agent_status_bar.dart';
 import '../widgets/claw_brand_mark.dart';
@@ -38,17 +40,117 @@ class ChatScreen extends StatefulWidget {
 }
 
 class _ChatScreenState extends State<ChatScreen> {
+  static const _uuid = Uuid();
   final _inputController = TextEditingController();
   final _scrollController = ScrollController();
   final _inputFocus = FocusNode();
   String? _loadedDraftSessionId;
+  bool _recordingVoice = false;
+  bool _transcribingVoice = false;
+  String? _voiceOperationId;
+
+  @override
+  void initState() {
+    super.initState();
+    _inputController.addListener(_onInputChanged);
+  }
+
+  void _onInputChanged() {
+    if (mounted) setState(() {});
+  }
 
   @override
   void dispose() {
+    _inputController.removeListener(_onInputChanged);
+    final activeVoiceOp = _voiceOperationId;
+    if (activeVoiceOp != null) {
+      NativeBridge.stopRecording(activeVoiceOp).catchError((_) => null);
+    }
     _inputController.dispose();
     _scrollController.dispose();
     _inputFocus.dispose();
     super.dispose();
+  }
+
+  Future<void> _toggleVoiceInput(ChatProvider provider) async {
+    if (_transcribingVoice) return;
+    if (_recordingVoice) {
+      final opId = _voiceOperationId;
+      _voiceOperationId = null;
+      setState(() {
+        _recordingVoice = false;
+        _transcribingVoice = true;
+      });
+      try {
+        final path = opId == null ? null : await NativeBridge.stopRecording(opId);
+        if (path == null || path.isEmpty) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('未获取到有效录音，请重试')),
+            );
+          }
+          return;
+        }
+        final result = await provider.transcribeRecordedAudioFile(path);
+        if (!mounted) return;
+        final text = result.text.trim();
+        if (text.isEmpty) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(content: Text('未识别到语音内容')),
+          );
+          return;
+        }
+        final existing = _inputController.text;
+        final next = existing.trim().isEmpty ? text : '$existing $text';
+        _inputController.text = next;
+        _inputController.selection = TextSelection.collapsed(offset: next.length);
+        final sid = provider.currentSessionId;
+        if (sid != null) {
+          provider.saveDraft(sid, next);
+        }
+        _inputFocus.requestFocus();
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('语音转写失败：$e')),
+        );
+      } finally {
+        if (mounted) setState(() => _transcribingVoice = false);
+      }
+      return;
+    }
+
+    if (provider.prefs.sttModel.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('请先在「设置 → 模型与 API → 多模态模型」选择语音转写模型'),
+        ),
+      );
+      return;
+    }
+    final granted = await NativeBridge.hasAudioPermission();
+    if (!granted) {
+      await NativeBridge.requestAudioPermission();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('请允许麦克风权限后再次点击开始录音')),
+      );
+      return;
+    }
+    final opId = _uuid.v4();
+    try {
+      await NativeBridge.startRecording(opId);
+      if (!mounted) return;
+      setState(() {
+        _recordingVoice = true;
+        _voiceOperationId = opId;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('无法启动录音：$e')),
+      );
+    }
   }
 
   void _syncDraftForSession(ChatProvider provider) {
@@ -715,10 +817,19 @@ class _ChatScreenState extends State<ChatScreen> {
     ColorScheme cs,
   ) {
     final attachments = provider.pendingAttachments;
+    final queuedText = provider.currentQueuedMessage;
+    final currentText = _inputController.text;
+    final trimmedInput = currentText.trim();
+    final showSlashHints = trimmedInput.startsWith('/') &&
+        !trimmedInput.contains(' ') &&
+        (provider.prefs.imageGenModel.isNotEmpty ||
+            provider.prefs.videoGenModel.isNotEmpty);
+    final hasStt = provider.prefs.sttModel.isNotEmpty;
+
     return SafeArea(
       top: false,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
         decoration: BoxDecoration(
           color: cs.surfaceContainerLowest,
           border: Border(top: BorderSide(color: cs.outlineVariant)),
@@ -727,6 +838,91 @@ class _ChatScreenState extends State<ChatScreen> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (queuedText != null && queuedText.isNotEmpty)
+              Container(
+                key: const ValueKey('queued-message-banner'),
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.fromLTRB(10, 6, 4, 6),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainer,
+                  borderRadius: BorderRadius.circular(AppRadii.s),
+                  border: Border.all(color: cs.outlineVariant),
+                ),
+                child: Row(
+                  children: [
+                    Icon(
+                      Icons.schedule_rounded,
+                      size: 15,
+                      color: cs.primary,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '排队中：$queuedText',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
+                    ),
+                    TextButton(
+                      key: const ValueKey('queued-steer-button'),
+                      style: TextButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        minimumSize: const Size(0, 30),
+                      ),
+                      onPressed: () => provider.steerWithQueuedMessage(),
+                      child: const Text('立即插话'),
+                    ),
+                    IconButton(
+                      tooltip: '取消排队',
+                      visualDensity: VisualDensity.compact,
+                      constraints:
+                          const BoxConstraints(minWidth: 30, minHeight: 30),
+                      padding: EdgeInsets.zero,
+                      icon: const Icon(Icons.close_rounded, size: 16),
+                      onPressed: () => provider.clearQueuedMessage(),
+                    ),
+                  ],
+                ),
+              ),
+            if (showSlashHints)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    if (provider.prefs.imageGenModel.isNotEmpty)
+                      ActionChip(
+                        avatar: const Icon(Icons.image_outlined, size: 15),
+                        label: const Text('/image 直出图片'),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () {
+                          _inputController.text = '/image ';
+                          _inputController.selection =
+                              const TextSelection.collapsed(offset: 7);
+                          _inputFocus.requestFocus();
+                        },
+                      ),
+                    if (provider.prefs.videoGenModel.isNotEmpty)
+                      ActionChip(
+                        avatar: const Icon(
+                          Icons.movie_creation_outlined,
+                          size: 15,
+                        ),
+                        label: const Text('/video 直出视频'),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () {
+                          _inputController.text = '/video ';
+                          _inputController.selection =
+                              const TextSelection.collapsed(offset: 7);
+                          _inputFocus.requestFocus();
+                        },
+                      ),
+                  ],
+                ),
+              ),
             if (attachments.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
@@ -759,10 +955,37 @@ class _ChatScreenState extends State<ChatScreen> {
               children: [
                 IconButton(
                   tooltip: '添加附件',
+                  visualDensity: VisualDensity.compact,
                   icon: const Icon(Icons.attach_file_rounded),
                   onPressed:
                       provider.isRunning ? null : () => _pickAttachment(provider),
                 ),
+                if (hasStt || _recordingVoice || _transcribingVoice)
+                  IconButton(
+                    key: const ValueKey('composer-voice-button'),
+                    tooltip: _recordingVoice
+                        ? '停止录音并转写'
+                        : (_transcribingVoice ? '正在转写...' : '语音输入'),
+                    visualDensity: VisualDensity.compact,
+                    icon: _transcribingVoice
+                        ? SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: cs.primary,
+                            ),
+                          )
+                        : Icon(
+                            _recordingVoice
+                                ? Icons.stop_circle_rounded
+                                : Icons.mic_none_rounded,
+                            color: _recordingVoice ? AppColors.statusRed : null,
+                          ),
+                    onPressed: _transcribingVoice
+                        ? null
+                        : () => _toggleVoiceInput(provider),
+                  ),
                 Expanded(
                   child: ComposerFieldMarker(
                     child: TextField(
@@ -778,7 +1001,11 @@ class _ChatScreenState extends State<ChatScreen> {
                         }
                       },
                       decoration: InputDecoration(
-                        hintText: '给 Agent 下达任务...',
+                        hintText: _recordingVoice
+                            ? '正在录音，点击麦克风停止并转写...'
+                            : (provider.isRunning
+                                ? '生成中，可输入下一条排队或插话...'
+                                : '给 Agent 下达任务（/image 直出生图）...'),
                         contentPadding: const EdgeInsets.symmetric(
                           horizontal: 14,
                           vertical: 11,
@@ -795,7 +1022,16 @@ class _ChatScreenState extends State<ChatScreen> {
                     ),
                   ),
                 ),
-                const SizedBox(width: 8),
+                const SizedBox(width: 6),
+                if (provider.isRunning && trimmedInput.isNotEmpty) ...[
+                  IconButton.filledTonal(
+                    key: const ValueKey('composer-queue-send-button'),
+                    tooltip: '排队发送',
+                    icon: const Icon(Icons.schedule_send_rounded, size: 20),
+                    onPressed: () => _send(provider),
+                  ),
+                  const SizedBox(width: 6),
+                ],
                 provider.isRunning
                     ? IconButton.filled(
                         tooltip: '停止',
@@ -838,21 +1074,10 @@ class _MessageBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    final isDark = theme.brightness == Brightness.dark;
     final isUser = message.role == 'user';
 
     if (isUser) {
-      final bubbleBg =
-          isDark ? AppColors.darkUserBubble : AppColors.lightUserBubble;
-      final bubbleBorder = isDark
-          ? AppColors.darkUserBubbleBorder
-          : AppColors.lightUserBubbleBorder;
-      final bubbleText =
-          isDark ? AppColors.darkUserBubbleText : AppColors.lightUserBubbleText;
-      final selectionColor =
-          isDark ? AppColors.darkSelection : AppColors.lightSelection;
-      final handleColor =
-          isDark ? const Color(0xFF38BDF8) : AppColors.accent;
+      final bubblePalette = AppBubblePalette.of(context);
 
       return LayoutBuilder(
         builder: (context, constraints) {
@@ -867,8 +1092,8 @@ class _MessageBubble extends StatelessWidget {
               margin: const EdgeInsets.symmetric(vertical: 6),
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
               decoration: BoxDecoration(
-                color: bubbleBg,
-                border: Border.all(color: bubbleBorder),
+                color: bubblePalette.userBubble,
+                border: Border.all(color: bubblePalette.userBubbleBorder),
                 borderRadius: const BorderRadius.only(
                   topLeft: Radius.circular(18),
                   topRight: Radius.circular(18),
@@ -879,14 +1104,17 @@ class _MessageBubble extends StatelessWidget {
               child: Theme(
                 data: theme.copyWith(
                   textSelectionTheme: TextSelectionThemeData(
-                    cursorColor: handleColor,
-                    selectionColor: selectionColor,
-                    selectionHandleColor: handleColor,
+                    cursorColor: bubblePalette.selectionHandleColor,
+                    selectionColor: bubblePalette.selectionColor,
+                    selectionHandleColor: bubblePalette.selectionHandleColor,
                   ),
                 ),
                 child: SelectableText(
                   message.textContent,
-                  style: TextStyle(color: bubbleText, height: 1.45),
+                  style: TextStyle(
+                    color: bubblePalette.userBubbleText,
+                    height: 1.45,
+                  ),
                 ),
               ),
             ),
@@ -902,6 +1130,8 @@ class _MessageBubble extends StatelessWidget {
         .where((s) => s.isNotEmpty)
         .join('\n\n');
     final bodyText = textBlocks.map((t) => t.text).join('\n\n').trim();
+    final collapseTools = toolBlocks.length >= 2 &&
+        toolBlocks.every((t) => toolOutputs.containsKey(t.id));
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -913,31 +1143,41 @@ class _MessageBubble extends StatelessWidget {
               padding: const EdgeInsets.only(bottom: 8),
               child: ReasoningTextPanel(text: reasoning),
             ),
-          for (final toolUse in toolBlocks)
+          if (collapseTools)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  ToolCallCard(
-                    toolUse: toolUse,
-                    toolOutput: toolOutputs[toolUse.id],
-                  ),
-                  if (toolUse.name == 'browser')
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: TextButton.icon(
-                        onPressed: onOpenBrowser,
-                        icon: const Icon(Icons.open_in_new_rounded, size: 15),
-                        label: const Text('查看实时浏览器'),
-                        style: TextButton.styleFrom(
-                          visualDensity: VisualDensity.compact,
+              child: _ToolStepGroup(
+                toolBlocks: toolBlocks,
+                toolOutputs: toolOutputs,
+                onOpenBrowser: onOpenBrowser,
+              ),
+            )
+          else
+            for (final toolUse in toolBlocks)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    ToolCallCard(
+                      toolUse: toolUse,
+                      toolOutput: toolOutputs[toolUse.id],
+                    ),
+                    if (toolUse.name == 'browser')
+                      Align(
+                        alignment: Alignment.centerLeft,
+                        child: TextButton.icon(
+                          onPressed: onOpenBrowser,
+                          icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                          label: const Text('查看实时浏览器'),
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                          ),
                         ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
-            ),
           if (bodyText.isNotEmpty)
             SelectionArea(
               child: StreamingText(
@@ -994,6 +1234,190 @@ class _MessageBubble extends StatelessWidget {
             ),
         ],
       ),
+    );
+  }
+}
+
+/// Auto-collapsed summary for completed multi-tool turns (>= 2 finished tools).
+/// Keeps any generated images immediately visible even while collapsed.
+class _ToolStepGroup extends StatefulWidget {
+  const _ToolStepGroup({
+    required this.toolBlocks,
+    required this.toolOutputs,
+    required this.onOpenBrowser,
+  });
+
+  final List<ToolUseContent> toolBlocks;
+  final Map<String, String> toolOutputs;
+  final VoidCallback onOpenBrowser;
+
+  @override
+  State<_ToolStepGroup> createState() => _ToolStepGroupState();
+}
+
+class _ToolStepGroupState extends State<_ToolStepGroup> {
+  bool _expanded = false;
+
+  static String _shortToolName(String name) {
+    return switch (name) {
+      'codex_bash' => 'bash',
+      'codex_file_change' => 'file_change',
+      'codex_web_search' => 'web_search',
+      _ => name,
+    };
+  }
+
+  bool get _hasError {
+    for (final tool in widget.toolBlocks) {
+      final out = (widget.toolOutputs[tool.id] ?? '').trimLeft();
+      if (out.startsWith('Error:') ||
+          out.startsWith('error:') ||
+          out.contains('"error":')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  List<ToolResultImage> get _inlineGeneratedImages {
+    final seen = <String>{};
+    final result = <ToolResultImage>[];
+    for (final tool in widget.toolBlocks) {
+      if (tool.name != 'generate_image') continue;
+      final out = widget.toolOutputs[tool.id];
+      if (out == null || out.isEmpty) continue;
+      for (final img in extractToolResultImages(out)) {
+        if (seen.add(img.value)) {
+          result.add(img);
+        }
+      }
+    }
+    return result;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final isDark = theme.brightness == Brightness.dark;
+    final uniqueNames = <String>[];
+    for (final tool in widget.toolBlocks) {
+      final label = _shortToolName(tool.name);
+      if (!uniqueNames.contains(label)) {
+        uniqueNames.add(label);
+      }
+    }
+    final summaryTools = uniqueNames.length <= 3
+        ? uniqueNames.join(' · ')
+        : '${uniqueNames.take(3).join(' · ')} 等';
+    final hasError = _hasError;
+    final inlineImages = _inlineGeneratedImages;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Material(
+          color: isDark
+              ? theme.colorScheme.surfaceContainerHigh
+              : theme.colorScheme.surfaceContainerLow,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(10),
+            side: BorderSide(
+              color: theme.colorScheme.outlineVariant.withValues(alpha: 0.7),
+            ),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            key: const ValueKey('collapsed-tool-steps'),
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  Icon(
+                    hasError
+                        ? Icons.error_outline_rounded
+                        : Icons.check_circle_outline_rounded,
+                    size: 16,
+                    color: hasError
+                        ? theme.colorScheme.error
+                        : AppColors.statusGreen,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      '已完成 ${widget.toolBlocks.length} 步操作 · $summaryTools',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  Icon(
+                    _expanded
+                        ? Icons.expand_less_rounded
+                        : Icons.expand_more_rounded,
+                    size: 18,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+        if (!_expanded && inlineImages.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final image in inlineImages)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: WorkspaceImagePreview(image: image),
+                  ),
+              ],
+            ),
+          ),
+        if (_expanded)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                for (final toolUse in widget.toolBlocks)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        ToolCallCard(
+                          toolUse: toolUse,
+                          toolOutput: widget.toolOutputs[toolUse.id],
+                        ),
+                        if (toolUse.name == 'browser')
+                          Align(
+                            alignment: Alignment.centerLeft,
+                            child: TextButton.icon(
+                              onPressed: widget.onOpenBrowser,
+                              icon: const Icon(
+                                Icons.open_in_new_rounded,
+                                size: 15,
+                              ),
+                              label: const Text('查看实时浏览器'),
+                              style: TextButton.styleFrom(
+                                visualDensity: VisualDensity.compact,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+              ],
+            ),
+          ),
+      ],
     );
   }
 }
