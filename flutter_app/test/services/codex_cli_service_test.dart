@@ -526,6 +526,14 @@ void main() {
       final configFile =
           File('${tempRootfs.path}/root/.clawchat-codex/config.toml');
       final configText = configFile.readAsStringSync();
+      expect(configText, contains('unified_exec_tty = false'));
+      expect(configText, contains('image_generation = false'));
+      expect(
+        configText,
+        contains('path = "/root/.clawchat-codex/skills/.system/imagegen/SKILL.md"'),
+      );
+      expect(configText, contains('enabled = false'));
+      expect(configText, contains('developer_instructions = '));
       expect(configText, contains('[mcp_servers.clawchat]'));
       expect(configText, contains('url = "${bridge.endpointUrl}"'));
       expect(configText, contains('bearer_token_env_var = "CLAWCHAT_MCP_TOKEN"'));
@@ -533,6 +541,7 @@ void main() {
       // Security invariant: bearer token NEVER written to disk or CLI argv.
       expect(configText, isNot(contains(bridge.bearerToken)));
       expect(capturedArgs!.join(' '), isNot(contains(bridge.bearerToken)));
+      expect(capturedArgs!.join(' '), contains('SHELL=/bin/bash'));
       expect(capturedEnv?[CodexToolBridge.mcpEnvVarName], bridge.bearerToken);
 
       final agentsMd =

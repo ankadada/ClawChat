@@ -473,9 +473,11 @@ class CodexToolBridge {
     int statusCode = HttpStatus.ok,
     required Map<String, dynamic> payload,
   }) async {
+    final bytes = utf8.encode(jsonEncode(payload));
     response.statusCode = statusCode;
     response.headers.contentType = ContentType.json;
-    response.write(jsonEncode(payload));
+    response.headers.contentLength = bytes.length;
+    response.add(bytes);
     await response.close();
   }
 }
