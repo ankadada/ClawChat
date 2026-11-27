@@ -102,7 +102,13 @@ class SkillService {
 
   Future<List<SkillInfo>> loadSkills({bool forceReload = false}) async {
     if (_loaded && !forceReload) return skills;
-    final disabled = _prefs.disabledSkills;
+    Set<String> disabled;
+    try {
+      disabled = _prefs.disabledSkills;
+    } catch (e) {
+      debugPrint('SkillService: disabledSkills read failed ($e)');
+      disabled = const <String>{};
+    }
     final byId = <String, SkillInfo>{};
 
     // 1. Bundled SKILL.md assets.
@@ -205,20 +211,27 @@ class SkillService {
   }
 
   /// Imports a `SKILL.md` into the user skills directory and reloads.
+  ///
+  /// When [id] is blank, attempts to infer a valid ID from the YAML frontmatter
+  /// `name:` field before rejecting.
   Future<SkillInfo> importSkill({
     required String id,
     required String markdownContent,
   }) async {
-    final cleanId = sanitizeId(id);
-    if (cleanId == null) {
-      throw ArgumentError('Invalid skill ID: use letters, digits, - or _.');
-    }
     final trimmed = markdownContent.trim();
     if (trimmed.isEmpty) {
-      throw ArgumentError('SKILL.md content is empty.');
+      throw ArgumentError('SKILL.md 内容不能为空。');
     }
     if (trimmed.length > maxSkillBytes) {
-      throw ArgumentError('SKILL.md exceeds ${maxSkillBytes ~/ 1024} KB limit.');
+      throw ArgumentError('SKILL.md 超过 ${maxSkillBytes ~/ 1024} KB 大小限制。');
+    }
+    final rawId =
+        id.trim().isNotEmpty ? id : (inferIdFromMarkdown(trimmed) ?? '');
+    final cleanId = sanitizeId(rawId);
+    if (cleanId == null) {
+      throw ArgumentError(
+        '请填写有效的 Skill ID（仅支持字母、数字、-、_、.），或在 SKILL.md 头部填写英文 name。',
+      );
     }
 
     final userDir = await _resolveUserSkillsDir();
@@ -282,6 +295,28 @@ class SkillService {
     final cleaned = raw.trim().replaceAll(RegExp(r'\s+'), '-');
     if (cleaned.contains('..')) return null;
     return _validIdPattern.hasMatch(cleaned) ? cleaned : null;
+  }
+
+  /// Extracts a valid skill ID from YAML frontmatter `name:` when present.
+  static String? inferIdFromMarkdown(String raw) {
+    final normalized = raw.replaceAll('\r\n', '\n').trim();
+    if (!normalized.startsWith('---\n')) return null;
+    final endIdx = normalized.indexOf('\n---', 4);
+    if (endIdx <= 4) return null;
+    final header = normalized.substring(4, endIdx);
+    for (final line in header.split('\n')) {
+      final colon = line.indexOf(':');
+      if (colon <= 0) continue;
+      final key = line.substring(0, colon).trim().toLowerCase();
+      if (key != 'name') continue;
+      var val = line.substring(colon + 1).trim();
+      if ((val.startsWith('"') && val.endsWith('"')) ||
+          (val.startsWith("'") && val.endsWith("'"))) {
+        if (val.length >= 2) val = val.substring(1, val.length - 1);
+      }
+      return sanitizeId(val);
+    }
+    return null;
   }
 
   static SkillInfo parseSkillMarkdown(

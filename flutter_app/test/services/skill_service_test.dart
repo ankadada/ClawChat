@@ -212,4 +212,64 @@ description: Summarize top stories from Hacker News
     expect(usage.workspaceBytes, 256);
     expect(usage.freeBytes, 999999);
   });
+
+  test('migrates legacy v2 JSON-string disabled_skills without breaking skill discovery', () async {
+    SharedPreferences.setMockInitialValues({
+      'disabled_skills': '["web-search","legacy-disabled"]',
+    });
+    PreferencesService.resetForTesting();
+    final migratedPrefs = PreferencesService();
+    await migratedPrefs.init();
+
+    expect(
+      migratedPrefs.disabledSkills,
+      equals({'web-search', 'legacy-disabled'}),
+    );
+    // Underlying SharedPreferences entry should now be migrated to List<String>.
+    final sp = await SharedPreferences.getInstance();
+    expect(sp.getStringList('disabled_skills'), ['legacy-disabled', 'web-search']);
+
+    final userDir = Directory('${tempDir.path}/migrated_user')..createSync();
+    final service = SkillService(
+      prefs: migratedPrefs,
+      userSkillsDirProvider: () async => userDir,
+      extraScanDirsProvider: () async => const [],
+      assetLoader: (path) async => '''---
+name: ${path.split('/')[2]}
+description: Bundled test skill
+---
+Body
+''',
+    );
+    final loaded = await service.loadSkills();
+    expect(loaded, isNotEmpty);
+    final webSearch = loaded.firstWhere((s) => s.id == 'web-search');
+    final fileMgr = loaded.firstWhere((s) => s.id == 'file-manager');
+    expect(webSearch.enabled, isFalse);
+    expect(fileMgr.enabled, isTrue);
+  });
+
+  test('importSkill auto-infers valid Skill ID from YAML frontmatter name when ID is blank', () async {
+    final userDir = Directory('${tempDir.path}/infer_user')..createSync();
+    final service = SkillService(
+      prefs: prefs,
+      userSkillsDirProvider: () async => userDir,
+      extraScanDirsProvider: () async => const [],
+      assetLoader: (_) async => throw StateError('skip bundled'),
+    );
+
+    final imported = await service.importSkill(
+      id: '   ',
+      markdownContent: '''---
+name: daily-brief
+description: Morning summary skill
+---
+## Steps
+1. Summarize calendar.
+''',
+    );
+    expect(imported.id, 'daily-brief');
+    expect(imported.name, 'daily-brief');
+    expect(File('${userDir.path}/daily-brief/SKILL.md').existsSync(), isTrue);
+  });
 }

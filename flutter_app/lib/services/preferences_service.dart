@@ -170,6 +170,7 @@ class PreferencesService {
     _prefs = await SharedPreferences.getInstance();
     await _migrateApiKeyToSecureStorage();
     await _migrateEnvVarsToSecureStorage();
+    await _migrateLegacyDisabledSkills();
     await _loadProviderProfiles();
     await _loadModelGroups();
     _cachedEnvVars =
@@ -179,6 +180,38 @@ class PreferencesService {
       _prefs.getBool(_keyAnthropicPromptCacheEnabled) ?? true,
     );
     _initialized = true;
+  }
+
+  /// v2.x stored `disabled_skills` as a JSON-encoded String (`["id1", ...]`),
+  /// while v3.x uses SharedPreferences `List<String>`. Calling `getStringList`
+  /// on a legacy String throws a `TypeError` and breaks all skill loading, so
+  /// we read untyped `get()` and transparently migrate in place.
+  Future<void> _migrateLegacyDisabledSkills() async {
+    final raw = _prefs.get(_keyDisabledSkills);
+    if (raw is! String) return;
+    final parsed = _parseLegacyDisabledSkillsString(raw);
+    await _prefs.setStringList(_keyDisabledSkills, parsed);
+  }
+
+  List<String> _parseLegacyDisabledSkillsString(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return const [];
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is List) {
+        final ids = decoded
+            .whereType<String>()
+            .map((s) => s.trim())
+            .where((s) => s.isNotEmpty)
+            .toSet()
+            .toList()
+          ..sort();
+        return ids;
+      }
+    } catch (_) {
+      // Recover cleanly from corrupt legacy preference values.
+    }
+    return const [];
   }
 
   /// Migrates API key from plaintext SharedPreferences to secure storage.
@@ -1275,7 +1308,18 @@ class PreferencesService {
   /// once discovered in bundled or workspace SKILL.md directories.
   Set<String> get disabledSkills {
     if (!_initialized) return const {};
-    return (_prefs.getStringList(_keyDisabledSkills) ?? const []).toSet();
+    final raw = _prefs.get(_keyDisabledSkills);
+    if (raw is List) {
+      return raw
+          .whereType<String>()
+          .map((s) => s.trim())
+          .where((s) => s.isNotEmpty)
+          .toSet();
+    }
+    if (raw is String) {
+      return _parseLegacyDisabledSkillsString(raw).toSet();
+    }
+    return const {};
   }
 
   set disabledSkills(Set<String> ids) {

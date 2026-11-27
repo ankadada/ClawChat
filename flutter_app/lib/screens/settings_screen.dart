@@ -1,5 +1,8 @@
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -158,71 +161,13 @@ class _SettingsScreenState extends State<SettingsScreen>
   }
 
   Future<void> _showImportSkillDialog(ChatProvider provider) async {
-    final idController = TextEditingController();
-    final contentController = TextEditingController(
-      text: '---\nname: my-skill\ndescription: 简短描述何时使用此技能\n---\n\n## 步骤\n1. ...\n',
-    );
-    final saved = await showDialog<bool>(
+    final savedId = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('导入本地 SKILL.md'),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: idController,
-                decoration: const InputDecoration(
-                  labelText: 'Skill ID（字母/数字/-/_）',
-                  hintText: 'daily-brief',
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: contentController,
-                maxLines: 10,
-                style: const TextStyle(
-                  fontFamily: 'DejaVuSansMono',
-                  fontSize: 12,
-                ),
-                decoration: const InputDecoration(
-                  labelText: 'SKILL.md 内容',
-                  alignLabelWithHint: true,
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              try {
-                await provider.importSkill(
-                  id: idController.text,
-                  markdownContent: contentController.text,
-                );
-                if (ctx.mounted) Navigator.pop(ctx, true);
-              } catch (e) {
-                if (!ctx.mounted) return;
-                ScaffoldMessenger.of(ctx).showSnackBar(
-                  SnackBar(content: Text('$e')),
-                );
-              }
-            },
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+      builder: (_) => _ImportSkillDialog(provider: provider),
     );
-    idController.dispose();
-    contentController.dispose();
-    if (saved == true && mounted) {
+    if (savedId != null && savedId.isNotEmpty && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已导入技能')),
+        SnackBar(content: Text('已导入技能：$savedId')),
       );
     }
   }
@@ -1599,6 +1544,175 @@ class _SectionHeader extends StatelessWidget {
               fontWeight: FontWeight.w600,
             ),
       ),
+    );
+  }
+}
+
+class _ImportSkillDialog extends StatefulWidget {
+  const _ImportSkillDialog({required this.provider});
+
+  final ChatProvider provider;
+
+  @override
+  State<_ImportSkillDialog> createState() => _ImportSkillDialogState();
+}
+
+class _ImportSkillDialogState extends State<_ImportSkillDialog> {
+  final TextEditingController _idController = TextEditingController();
+  final TextEditingController _contentController = TextEditingController(
+    text:
+        '---\nname: my-skill\ndescription: 简短描述何时使用此技能\n---\n\n## 步骤\n1. ...\n',
+  );
+  String? _errorText;
+  bool _saving = false;
+
+  @override
+  void dispose() {
+    _idController.dispose();
+    _contentController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickMarkdownFile() async {
+    try {
+      final result = await FilePicker.pickFiles(
+        type: FileType.any,
+        withData: true,
+      );
+      if (result == null || result.files.isEmpty || !mounted) return;
+      final picked = result.files.first;
+      String? content;
+      if (picked.bytes != null && picked.bytes!.isNotEmpty) {
+        content = utf8.decode(picked.bytes!, allowMalformed: true);
+      } else if (picked.path != null && picked.path!.isNotEmpty) {
+        final file = File(picked.path!);
+        if (await file.exists()) {
+          final bytes = await file.readAsBytes();
+          content = utf8.decode(bytes, allowMalformed: true);
+        }
+      }
+      if (!mounted) return;
+      if (content == null || content.trim().isEmpty) {
+        setState(() => _errorText = '所选文件为空或无法读取，请改用粘贴 SKILL.md 内容。');
+        return;
+      }
+      _contentController.text = content;
+      if (_idController.text.trim().isEmpty) {
+        final inferred = SkillService.inferIdFromMarkdown(content);
+        if (inferred != null) {
+          _idController.text = inferred;
+        } else {
+          final base = picked.name.replaceFirst(RegExp(r'\.[^.]+$'), '');
+          final fromName = SkillService.sanitizeId(base);
+          if (fromName != null && fromName.toLowerCase() != 'skill') {
+            _idController.text = fromName;
+          }
+        }
+      }
+      setState(() => _errorText = null);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _errorText = '读取文件失败，可直接粘贴 SKILL.md 内容。');
+    }
+  }
+
+  Future<void> _save() async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _errorText = null;
+    });
+    try {
+      final imported = await widget.provider.importSkill(
+        id: _idController.text,
+        markdownContent: _contentController.text,
+      );
+      if (mounted) Navigator.pop(context, imported.id);
+    } on ArgumentError catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorText = e.message?.toString() ?? '技能 ID 或内容无效';
+        _saving = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorText = '导入失败：$e';
+        _saving = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return AlertDialog(
+      title: const Text('导入本地 SKILL.md'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                key: const ValueKey('import-skill-pick-file-button'),
+                onPressed: _saving ? null : _pickMarkdownFile,
+                icon: const Icon(Icons.upload_file_outlined, size: 18),
+                label: const Text('从本地文件读取 .md'),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const ValueKey('import-skill-id-field'),
+              controller: _idController,
+              decoration: const InputDecoration(
+                labelText: 'Skill ID（可留空，默认取头部 name）',
+                hintText: 'daily-brief',
+              ),
+              onChanged: (_) {
+                if (_errorText != null) setState(() => _errorText = null);
+              },
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const ValueKey('import-skill-content-field'),
+              controller: _contentController,
+              maxLines: 9,
+              style: const TextStyle(
+                fontFamily: 'DejaVuSansMono',
+                fontSize: 12,
+              ),
+              decoration: const InputDecoration(
+                labelText: 'SKILL.md 内容',
+                alignLabelWithHint: true,
+              ),
+              onChanged: (_) {
+                if (_errorText != null) setState(() => _errorText = null);
+              },
+            ),
+            if (_errorText != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _errorText!,
+                key: const ValueKey('import-skill-error-text'),
+                style: TextStyle(fontSize: 12, color: cs.error),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const ValueKey('import-skill-save-button'),
+          onPressed: _saving ? null : _save,
+          child: const Text('保存'),
+        ),
+      ],
     );
   }
 }

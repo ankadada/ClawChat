@@ -765,4 +765,49 @@ void main() {
     expect(find.textContaining('已设为无限制'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('SettingsScreen import skill dialog validates inline and infers Skill ID from frontmatter on 353dp screen', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      provider.dispose();
+    });
+
+    await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
+    await tester.pumpAndSettle();
+
+    final importBtn = find.text('导入');
+    await tester.scrollUntilVisible(importBtn, 250);
+    await tester.ensureVisible(importBtn);
+    await tester.pumpAndSettle();
+    await tester.tap(importBtn);
+    await tester.pumpAndSettle();
+
+    // Entering an invalid ID shows a Chinese inline error inside the dialog.
+    await tester.enterText(
+      find.byKey(const ValueKey('import-skill-id-field')),
+      '中文非法!!',
+    );
+    await tester.tap(find.byKey(const ValueKey('import-skill-save-button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('import-skill-error-text')), findsOneWidget);
+
+    // Clearing the ID field falls back to frontmatter `name: my-skill` and saves cleanly.
+    await tester.enterText(
+      find.byKey(const ValueKey('import-skill-id-field')),
+      '',
+    );
+    await tester.tap(find.byKey(const ValueKey('import-skill-save-button')));
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 80)),
+    );
+    await tester.pumpAndSettle();
+
+    expect(provider.skills.any((s) => s.id == 'my-skill'), isTrue);
+    expect(find.byKey(const ValueKey('import-skill-save-button')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 }
