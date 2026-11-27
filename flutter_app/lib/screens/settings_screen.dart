@@ -41,6 +41,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   MachineDnsStatus? _dnsStatus;
   bool _loadingHealth = false;
   bool _scheduledPostTransitionRefresh = false;
+  bool _showAllSkills = false;
 
   @override
   void initState() {
@@ -599,8 +600,13 @@ class _SettingsScreenState extends State<SettingsScreen>
                     '可将 SKILL.md 放入 /root/workspace/.skills/<id>/ 或点击右上角导入',
                   ),
                 )
-              else
-                for (var i = 0; i < provider.skills.length; i++) ...[
+              else ...[
+                for (var i = 0;
+                    i <
+                        (_showAllSkills
+                            ? provider.skills.length
+                            : math.min(provider.skills.length, 8));
+                    i++) ...[
                   if (i > 0) const Divider(),
                   InkWell(
                     onTap: () => _previewSkill(
@@ -670,6 +676,44 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                   ),
                 ],
+                if (provider.skills.length > 8) ...[
+                  const Divider(),
+                  InkWell(
+                    key: const ValueKey('settings-skills-expand-toggle'),
+                    onTap: () =>
+                        setState(() => _showAllSkills = !_showAllSkills),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 10,
+                      ),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            _showAllSkills
+                                ? '收起技能列表'
+                                : '展开全部 ${provider.skills.length} 个技能',
+                            style: TextStyle(
+                              fontSize: 13,
+                              fontWeight: FontWeight.w500,
+                              color: cs.primary,
+                            ),
+                          ),
+                          const SizedBox(width: 4),
+                          Icon(
+                            _showAllSkills
+                                ? Icons.expand_less_rounded
+                                : Icons.expand_more_rounded,
+                            size: 18,
+                            color: cs.primary,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ],
           ),
         ),

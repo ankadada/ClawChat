@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
@@ -136,21 +137,57 @@ class SkillService {
 
     // 3. Alpine workspace, legacy v2.x, xd-skill CLI, and Codex skills dirs.
     final rootfsPath = await _resolveRootfsPath();
-    for (final dir in await _resolveExtraScanDirs(rootfsPath: rootfsPath)) {
+    final homeDirPath = await _resolveHomeDirPath();
+    final extraDirs = await _resolveExtraScanDirs(
+      rootfsPath: rootfsPath,
+      homeDirPath: homeDirPath,
+    );
+    final hitDirs = <String>[];
+    for (final dir in extraDirs) {
       try {
-        await _scanDirectory(
+        final beforeCount = byId.length;
+        final existed = await _scanDirectory(
           dir,
           source: SkillSource.workspace,
           disabled: disabled,
           into: byId,
           rootfsPath: rootfsPath,
+          homeDirPath: homeDirPath,
         );
-      } catch (_) {}
+        if (existed) {
+          final added = byId.length - beforeCount;
+          final label = _toGuestPath(dir.path, rootfsPath) ?? dir.path.split('/').last;
+          hitDirs.add('$label(+$added)');
+        }
+      } catch (e) {
+        debugPrint('SkillService: skip ${dir.path} ($e)');
+      }
     }
 
+    // Sort user & workspace skills ahead of bundled presets so installed skills
+    // are immediately visible at the top of Settings.
     _skills = byId.values.toList()
-      ..sort((a, b) => a.id.toLowerCase().compareTo(b.id.toLowerCase()));
+      ..sort((a, b) {
+        final aBundled = a.source == SkillSource.bundled ? 1 : 0;
+        final bBundled = b.source == SkillSource.bundled ? 1 : 0;
+        if (aBundled != bBundled) return aBundled.compareTo(bBundled);
+        return a.id.toLowerCase().compareTo(b.id.toLowerCase());
+      });
     _loaded = true;
+
+    if (_extraScanDirsProvider == null) {
+      final wsCount =
+          _skills.where((s) => s.source == SkillSource.workspace).length;
+      final usrCount =
+          _skills.where((s) => s.source == SkillSource.user).length;
+      final bndCount =
+          _skills.where((s) => s.source == SkillSource.bundled).length;
+      NativeBridge.logDiagnostic(
+        'skill_scan total=${_skills.length} ws=$wsCount user=$usrCount '
+        'bundled=$bndCount rootfs=${rootfsPath != null} '
+        'dirs=[${hitDirs.join(',')}]',
+      );
+    }
     return skills;
   }
 
@@ -339,6 +376,18 @@ class SkillService {
     }
   }
 
+  Future<String?> _resolveHomeDirPath() async {
+    if (_extraScanDirsProvider != null) return null;
+    try {
+      final filesDir = await NativeBridge.getFilesDir();
+      final cleaned =
+          filesDir.endsWith('/') ? filesDir.substring(0, filesDir.length - 1) : filesDir;
+      return '$cleaned/home';
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// Standard Alpine rootfs skill directories covering v2.x installed skills
   /// (`/root/workspace/skills`, `/root/workspace/.agents/skills`), v3.x
   /// workspace skills (`/root/workspace/.skills`), user home skills, and Codex
@@ -355,60 +404,85 @@ class SkillService {
       Directory('$base/root/.agents/skills'),
       Directory('$base/root/.clawchat/skills'),
       Directory('$base/root/.codex/skills'),
-      Directory('$base/root/.clawchat/codex_home/skills'),
+      Directory('$base/root/.clawchat-codex/skills'),
     ];
   }
 
-  Future<List<Directory>> _resolveExtraScanDirs({String? rootfsPath}) async {
+  Future<List<Directory>> _resolveExtraScanDirs({
+    String? rootfsPath,
+    String? homeDirPath,
+  }) async {
     if (_extraScanDirsProvider != null) {
       return _extraScanDirsProvider();
     }
-    if (rootfsPath == null || rootfsPath.isEmpty) return const [];
-    final dirs = <Directory>[...defaultRootfsSkillDirs(rootfsPath)];
+    final dirs = <Directory>[];
+    if (rootfsPath != null && rootfsPath.isNotEmpty) {
+      dirs.addAll(defaultRootfsSkillDirs(rootfsPath));
 
-    // Also discover skills stored in secondary workspaces under /root/workspaces/<id>/.
-    final workspacesRoot = Directory('$rootfsPath/root/workspaces');
-    try {
-      if (await workspacesRoot.exists()) {
-        await for (final ws in workspacesRoot.list(followLinks: false)) {
-          if (ws is! Directory) continue;
-          dirs.add(Directory('${ws.path}/skills'));
-          dirs.add(Directory('${ws.path}/.agents/skills'));
-          dirs.add(Directory('${ws.path}/.skills'));
+      // Also discover skills stored in secondary workspaces under /root/workspaces/<id>/.
+      final workspacesRoot = Directory('$rootfsPath/root/workspaces');
+      try {
+        if (await workspacesRoot.exists()) {
+          await for (final ws in workspacesRoot.list(followLinks: false)) {
+            if (ws is! Directory) continue;
+            dirs.add(Directory('${ws.path}/skills'));
+            dirs.add(Directory('${ws.path}/.agents/skills'));
+            dirs.add(Directory('${ws.path}/.skills'));
+          }
         }
-      }
-    } catch (_) {}
-
+      } catch (_) {}
+    }
+    if (homeDirPath != null && homeDirPath.isNotEmpty) {
+      dirs.add(Directory('$homeDirPath/skills'));
+      dirs.add(Directory('$homeDirPath/.agents/skills'));
+    }
     return dirs;
   }
 
-  Future<void> _scanDirectory(
+  Future<bool> _scanDirectory(
     Directory root, {
     required SkillSource source,
     required Set<String> disabled,
     required Map<String, SkillInfo> into,
     String? rootfsPath,
+    String? homeDirPath,
   }) async {
-    if (!await root.exists()) return;
-    String? canonicalBoundary;
-    try {
-      canonicalBoundary = rootfsPath != null && rootfsPath.isNotEmpty
-          ? await Directory(rootfsPath).resolveSymbolicLinks()
-          : await root.resolveSymbolicLinks();
-    } catch (_) {
-      canonicalBoundary = rootfsPath ?? root.path;
-    }
+    final boundaries = <String>{
+      if (rootfsPath != null && rootfsPath.isNotEmpty) ...[
+        _normalizePosixPath(rootfsPath),
+        await _safeCanonicalPath(rootfsPath),
+      ],
+      if (homeDirPath != null && homeDirPath.isNotEmpty) ...[
+        _normalizePosixPath(homeDirPath),
+        await _safeCanonicalPath(homeDirPath),
+      ],
+      _normalizePosixPath(root.path),
+      await _safeCanonicalPath(root.path),
+    }.toList(growable: false);
+
+    final resolvedRootPath = await _resolveGuestPath(
+      root.path,
+      rootfsPath: rootfsPath,
+      homeDirPath: homeDirPath,
+      boundaries: boundaries,
+    );
+    if (resolvedRootPath == null) return false;
+    final resolvedRoot = Directory(resolvedRootPath);
+    if (!await resolvedRoot.exists()) return false;
+
     final visited = <String>{};
     await _scanDirRecursive(
-      root,
+      resolvedRoot,
       depth: 0,
       source: source,
       disabled: disabled,
       into: into,
       rootfsPath: rootfsPath,
-      canonicalBoundary: canonicalBoundary,
+      homeDirPath: homeDirPath,
+      boundaries: boundaries,
       visited: visited,
     );
+    return true;
   }
 
   Future<void> _scanDirRecursive(
@@ -418,32 +492,42 @@ class SkillService {
     required Set<String> disabled,
     required Map<String, SkillInfo> into,
     required String? rootfsPath,
-    required String canonicalBoundary,
+    required String? homeDirPath,
+    required List<String> boundaries,
     required Set<String> visited,
     String? overrideId,
+    String? originalGuestDirPath,
   }) async {
     if (depth > _maxScanDepth) return;
-    String canonicalDir;
-    try {
-      canonicalDir = await dir.resolveSymbolicLinks();
-    } catch (_) {
-      return;
-    }
+    // IMPORTANT: On Android SELinux (e.g. Honor MagicOS), resolveSymbolicLinks()
+    // can fail with EACCES when lstat'ing /data or /data/user. Always fall back
+    // to lexical path normalization instead of aborting the scan!
+    final canonicalDir = await _safeCanonicalPath(dir.path);
     if (!visited.add(canonicalDir)) return;
 
-    // If this directory itself (depth >= 1) contains SKILL.md, register it.
+    // If this directory itself (depth >= 1) contains SKILL.md (or skill.md),
+    // including symlinked SKILL.md files, register it.
     if (depth >= 1) {
-      final skillFile = File('${dir.path}/SKILL.md');
-      if (await skillFile.exists()) {
+      final skillFilePath = await _findSkillMarkdownFile(
+        dir.path,
+        rootfsPath: rootfsPath,
+        homeDirPath: homeDirPath,
+        boundaries: boundaries,
+      );
+      if (skillFilePath != null) {
         try {
+          final skillFile = File(skillFilePath);
           final stat = await skillFile.stat();
           if (stat.size <= maxSkillBytes) {
             final dirName =
                 overrideId ?? dir.path.split(Platform.pathSeparator).last;
             final id = sanitizeId(dirName);
             if (id != null) {
-              final raw = await skillFile.readAsString();
-              final guestPath = _toGuestPath(skillFile.path, rootfsPath);
+              final bytes = await skillFile.readAsBytes();
+              final raw = utf8.decode(bytes, allowMalformed: true);
+              final guestPath = originalGuestDirPath != null
+                  ? '$originalGuestDirPath/SKILL.md'
+                  : _toGuestPath(skillFile.path, rootfsPath);
               into[id] = parseSkillMarkdown(
                 raw,
                 fallbackId: id,
@@ -455,7 +539,8 @@ class SkillService {
               return;
             }
           }
-        } catch (_) {
+        } catch (e) {
+          debugPrint('SkillService: failed reading $skillFilePath ($e)');
           return;
         }
       }
@@ -478,57 +563,160 @@ class SkillService {
           disabled: disabled,
           into: into,
           rootfsPath: rootfsPath,
-          canonicalBoundary: canonicalBoundary,
+          homeDirPath: homeDirPath,
+          boundaries: boundaries,
           visited: visited,
         );
       } else if (entity is Link) {
-        // Handle both relative symlinks and PRoot guest-absolute symlinks
-        // (e.g. /root/workspace/.xd-skills/foo created inside Linux).
-        try {
-          final target = await entity.target();
-          Directory? resolvedDir;
-          if (target.startsWith('/root/') &&
-              rootfsPath != null &&
-              rootfsPath.isNotEmpty) {
-            resolvedDir = Directory('$rootfsPath$target');
-          } else if (!target.startsWith('/')) {
-            resolvedDir = Directory('${entity.parent.path}/$target');
+        final resolvedPath = await _resolveGuestPath(
+          entity.path,
+          rootfsPath: rootfsPath,
+          homeDirPath: homeDirPath,
+          boundaries: boundaries,
+        );
+        if (resolvedPath != null) {
+          final resolvedDir = Directory(resolvedPath);
+          if (await resolvedDir.exists()) {
+            await _scanDirRecursive(
+              resolvedDir,
+              depth: depth + 1,
+              source: source,
+              disabled: disabled,
+              into: into,
+              rootfsPath: rootfsPath,
+              homeDirPath: homeDirPath,
+              boundaries: boundaries,
+              visited: visited,
+              overrideId: entryName,
+              originalGuestDirPath: _toGuestPath(entity.path, rootfsPath),
+            );
           }
-          if (resolvedDir != null && await resolvedDir.exists()) {
-            final canonicalTarget = await resolvedDir.resolveSymbolicLinks();
-            if (_isWithinBoundary(canonicalTarget, canonicalBoundary)) {
-              await _scanDirRecursive(
-                resolvedDir,
-                depth: depth + 1,
-                source: source,
-                disabled: disabled,
-                into: into,
-                rootfsPath: rootfsPath,
-                canonicalBoundary: canonicalBoundary,
-                visited: visited,
-                overrideId: entryName,
-              );
-            }
-          }
-        } catch (_) {}
+        }
       }
     }
   }
 
+  Future<String?> _findSkillMarkdownFile(
+    String dirPath, {
+    required String? rootfsPath,
+    required String? homeDirPath,
+    required List<String> boundaries,
+  }) async {
+    for (final fileName in const ['SKILL.md', 'skill.md']) {
+      final candidate = '$dirPath/$fileName';
+      final resolved = await _resolveGuestPath(
+        candidate,
+        rootfsPath: rootfsPath,
+        homeDirPath: homeDirPath,
+        boundaries: boundaries,
+      );
+      if (resolved != null && await File(resolved).exists()) {
+        return resolved;
+      }
+    }
+    return null;
+  }
+
+  /// Resolves regular paths, relative symlinks, and PRoot guest-absolute
+  /// symlinks (`/root/...`, `/usr/...`, `/root/home/...`) up to 8 hops while
+  /// enforcing that every resolved path stays inside [boundaries].
+  Future<String?> _resolveGuestPath(
+    String initialPath, {
+    required String? rootfsPath,
+    required String? homeDirPath,
+    required List<String> boundaries,
+  }) async {
+    var current = _normalizePosixPath(initialPath);
+    for (var hop = 0; hop < 8; hop++) {
+      final type = await FileSystemEntity.type(current, followLinks: false);
+      if (type == FileSystemEntityType.notFound) return null;
+      if (type != FileSystemEntityType.link) {
+        final canonical = await _safeCanonicalPath(current);
+        return _isWithinAnyBoundary(canonical, boundaries) ? current : null;
+      }
+      String target;
+      try {
+        target = await Link(current).target();
+      } catch (_) {
+        return null;
+      }
+      if (target.isEmpty) return null;
+      if (target.startsWith('/')) {
+        if (homeDirPath != null &&
+            homeDirPath.isNotEmpty &&
+            (target == '/root/home' || target.startsWith('/root/home/'))) {
+          final suffix = target.substring('/root/home'.length);
+          current = _normalizePosixPath('$homeDirPath$suffix');
+        } else if (rootfsPath != null && rootfsPath.isNotEmpty) {
+          // If the symlink target is already a host path inside rootfsPath,
+          // keep it; otherwise treat it as a PRoot guest-absolute path.
+          if (target.startsWith('$rootfsPath/') || target == rootfsPath) {
+            current = _normalizePosixPath(target);
+          } else {
+            current = _normalizePosixPath('$rootfsPath$target');
+          }
+        } else {
+          current = _normalizePosixPath(target);
+        }
+      } else {
+        final parent = File(current).parent.path;
+        current = _normalizePosixPath('$parent/$target');
+      }
+    }
+    return null;
+  }
+
+  static Future<String> _safeCanonicalPath(String path) async {
+    try {
+      final entityType = await FileSystemEntity.type(path, followLinks: false);
+      if (entityType == FileSystemEntityType.directory) {
+        return _normalizePosixPath(await Directory(path).resolveSymbolicLinks());
+      }
+      if (entityType == FileSystemEntityType.file) {
+        return _normalizePosixPath(await File(path).resolveSymbolicLinks());
+      }
+    } catch (_) {
+      // Android SELinux can block lstat on ancestor dirs like /data; fall back
+      // to deterministic lexical normalization.
+    }
+    return _normalizePosixPath(path);
+  }
+
+  static String _normalizePosixPath(String raw) {
+    final isAbs = raw.startsWith('/');
+    final stack = <String>[];
+    for (final part in raw.split('/')) {
+      if (part.isEmpty || part == '.') continue;
+      if (part == '..') {
+        if (stack.isNotEmpty) stack.removeLast();
+      } else {
+        stack.add(part);
+      }
+    }
+    final joined = stack.join('/');
+    return isAbs ? '/$joined' : joined;
+  }
+
+  static bool _isWithinAnyBoundary(String candidate, List<String> boundaries) {
+    for (final b in boundaries) {
+      if (_isWithinBoundary(candidate, b)) return true;
+    }
+    return false;
+  }
+
   static bool _isWithinBoundary(String candidate, String boundary) {
-    final normBoundary = boundary.endsWith('/')
-        ? boundary.substring(0, boundary.length - 1)
-        : boundary;
-    return candidate == normBoundary || candidate.startsWith('$normBoundary/');
+    final normCandidate = _normalizePosixPath(candidate);
+    final normBoundary = _normalizePosixPath(boundary);
+    return normCandidate == normBoundary ||
+        normCandidate.startsWith('$normBoundary/');
   }
 
   static String? _toGuestPath(String hostPath, String? rootfsPath) {
     if (rootfsPath == null || rootfsPath.isEmpty) return null;
-    final prefix = rootfsPath.endsWith('/')
-        ? rootfsPath.substring(0, rootfsPath.length - 1)
-        : rootfsPath;
-    if (hostPath.startsWith('$prefix/')) {
-      return hostPath.substring(prefix.length);
+    final normHost = _normalizePosixPath(hostPath);
+    final normRootfs = _normalizePosixPath(rootfsPath);
+    if (normHost.startsWith('$normRootfs/')) {
+      return normHost.substring(normRootfs.length);
     }
     return null;
   }

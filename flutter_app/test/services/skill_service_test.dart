@@ -152,10 +152,24 @@ description: Summarize top stories from Hacker News
     );
 
     // 4. Codex built-in .system skill must be ignored.
-    final sysImgGen = Directory('${rootfs.path}/root/.clawchat/codex_home/skills/.system/imagegen')
+    final sysImgGen = Directory('${rootfs.path}/root/.clawchat-codex/skills/.system/imagegen')
       ..createSync(recursive: true);
     File('${sysImgGen.path}/SKILL.md').writeAsStringSync(
       '---\nname: imagegen\ndescription: Internal codex imagegen\n---\nIgnore me.\n',
+    );
+
+    // 5. Guest-absolute /usr/... symlink (e.g. lark-cli / npm global skills)
+    //    and symlinked SKILL.md inside /root/.agents/skills/
+    final npmLarkDir = Directory(
+      '${rootfs.path}/usr/local/lib/node_modules/@larksuite/cli/skills/lark-approval',
+    )..createSync(recursive: true);
+    File('${npmLarkDir.path}/SKILL.md').writeAsStringSync(
+      '---\nname: lark-approval\ndescription: Feishu approval workflow\n---\nRun lark-cli.\n',
+    );
+    final rootAgentsSkills = Directory('${rootfs.path}/root/.agents/skills')
+      ..createSync(recursive: true);
+    Link('${rootAgentsSkills.path}/lark-approval').createSync(
+      '/usr/local/lib/node_modules/@larksuite/cli/skills/lark-approval',
     );
 
     final userDir = Directory('${tempDir.path}/user')..createSync();
@@ -167,12 +181,19 @@ description: Summarize top stories from Hacker News
 
     final loaded = await service.loadSkills();
     final ids = loaded.map((s) => s.id).toSet();
-    expect(ids, containsAll(['jira-helper', 'xds-query', 'ops-runbook']));
+    expect(
+      ids,
+      containsAll(['jira-helper', 'xds-query', 'ops-runbook', 'lark-approval']),
+    );
     expect(ids, isNot(contains('imagegen')));
 
     final jiraBody = await service.loadSkillContent('jira-helper');
     expect(jiraBody, contains('Skill directory: /root/workspace/skills/jira-helper'));
     expect(jiraBody, contains('Use JIRA_API_TOKEN.'));
+
+    final larkBody = await service.loadSkillContent('lark-approval');
+    expect(larkBody, contains('Skill directory: /root/.agents/skills/lark-approval'));
+    expect(larkBody, contains('Run lark-cli.'));
   });
 
   test('MachineHealthProbe measures rootfs and workspace off UI thread via isolate', () async {
