@@ -503,10 +503,11 @@ class AgentTaskService : Service() {
             val manager = context.getSystemService(NotificationManager::class.java)
             val launchIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                putExtra("navigateToSession", sessionId)
             }
             val pendingIntent = PendingIntent.getActivity(
                 context,
-                3002,
+                completionNotificationIdFor(sessionId),
                 launchIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
@@ -1325,6 +1326,7 @@ class AgentTaskService : Service() {
     private fun buildNotification(state: AgentSessionNotification): Notification {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+            putExtra("navigateToSession", state.sessionId)
         }
         val openPendingIntent = PendingIntent.getActivity(
             this,

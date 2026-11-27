@@ -39,6 +39,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     with WidgetsBindingObserver {
   MachineDiskUsage? _diskUsage;
   MachineDnsStatus? _dnsStatus;
+  bool? _batteryOptimized;
   bool _loadingHealth = false;
   bool _scheduledPostTransitionRefresh = false;
   bool _showAllSkills = false;
@@ -82,6 +83,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     final provider = context.read<ChatProvider>();
     provider.refreshAccessibilityStatus();
     provider.reloadSkills();
+    _refreshBatteryOptimization();
     _loadHealth();
   }
 
@@ -95,7 +97,37 @@ class _SettingsScreenState extends State<SettingsScreen>
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
       context.read<ChatProvider>().refreshAccessibilityStatus();
+      _refreshBatteryOptimization();
     }
+  }
+
+  Future<void> _refreshBatteryOptimization() async {
+    try {
+      final optimized = await NativeBridge.isBatteryOptimized();
+      if (!mounted || optimized == _batteryOptimized) return;
+      setState(() => _batteryOptimized = optimized);
+    } catch (_) {
+      // Host tests or platforms without Android battery optimization API.
+    }
+  }
+
+  Future<void> _handleBatteryOptimizationTap() async {
+    if (_batteryOptimized == false) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('已允许后台无限制运行，切后台或锁屏任务不中断'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    try {
+      await NativeBridge.requestBatteryOptimization();
+    } catch (_) {
+      // Safe on host tests or ROMs rejecting the direct intent.
+    }
+    await _refreshBatteryOptimization();
   }
 
   Future<void> _loadHealth({bool force = false}) async {
@@ -493,6 +525,46 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                   ),
                 ),
+              ),
+              const Divider(),
+              ListTile(
+                key: const ValueKey('settings-battery-optimization-entry'),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 4,
+                ),
+                leading: Icon(
+                  _batteryOptimized == false
+                      ? Icons.battery_charging_full_rounded
+                      : (_batteryOptimized == true
+                          ? Icons.battery_alert_rounded
+                          : Icons.battery_std_rounded),
+                  size: 20,
+                  color: _batteryOptimized == false
+                      ? AppColors.statusGreen
+                      : (_batteryOptimized == true
+                          ? AppColors.statusAmber
+                          : null),
+                ),
+                title: const Text('后台运行保活（忽略电池优化）'),
+                subtitle: Text(
+                  _batteryOptimized == false
+                      ? '已设为无限制 · 切后台或锁屏任务持续运行，完成后通知提醒'
+                      : (_batteryOptimized == true
+                          ? '受系统省电限制，长任务切后台可能断连 · 点此一键设为无限制'
+                          : '允许切后台或锁屏时保持长任务与网络连接不断开'),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: Icon(
+                  _batteryOptimized == false
+                      ? Icons.check_circle_outline_rounded
+                      : Icons.chevron_right_rounded,
+                  color: _batteryOptimized == false
+                      ? AppColors.statusGreen
+                      : null,
+                ),
+                onTap: _handleBatteryOptimizationTap,
               ),
               const Divider(),
               SwitchListTile(

@@ -20,6 +20,7 @@ import '../services/file_attachment_service.dart';
 import '../services/llm_service.dart';
 import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
+import '../services/privacy_filter.dart';
 import '../services/provider_error_classifier.dart';
 import '../services/session_storage.dart';
 import '../services/shared_content.dart';
@@ -28,6 +29,7 @@ import '../services/stream_flush_scheduler.dart';
 import '../services/tools/media_tools.dart';
 import '../services/tools/tool_policy.dart';
 import '../services/tools/tool_registry.dart';
+import '../services/tools/untrusted_data_policy.dart';
 
 export '../models/agent_state.dart' show AgentStatus, QueuedMessage;
 
@@ -35,11 +37,21 @@ export '../models/agent_state.dart' show AgentStatus, QueuedMessage;
 class PendingToolApproval {
   final ToolApprovalRequest request;
   final Completer<bool> completer;
+  final String sessionId;
+  final String sessionTitle;
+  final String approvalId;
+  bool notificationShown;
 
   PendingToolApproval({
     required this.request,
     required this.completer,
-  });
+    this.sessionId = '',
+    this.sessionTitle = '',
+    String? approvalId,
+    this.notificationShown = false,
+  }) : approvalId = (approvalId != null && approvalId.isNotEmpty)
+            ? approvalId
+            : request.operationId;
 
   String get toolName => request.toolName;
   Map<String, dynamic> get arguments => request.arguments;
@@ -85,6 +97,9 @@ class ChatProvider extends ChangeNotifier {
   final Map<String, String> _queuedMessages = {};
   List<PreparedAttachment> _pendingAttachments = [];
   bool _accessibilityServiceEnabled = false;
+  bool _isAppInBackground = false;
+  DateTime? _lastNotificationProgressAt;
+  String? _lastNotificationStatusKey;
 
   final StreamFlushScheduler _streamFlusher = StreamFlushScheduler();
 
@@ -141,6 +156,21 @@ class ChatProvider extends ChangeNotifier {
       List.unmodifiable(_pendingAttachments);
 
   bool get isAccessibilityServiceEnabled => _accessibilityServiceEnabled;
+  bool get isAppInBackground => _isAppInBackground;
+
+  /// Updates whether the Flutter app is currently backgrounded/hidden.
+  ///
+  /// Used to surface Android notifications for pending tool approvals and
+  /// completed background agent/media tasks without spamming the user while
+  /// they are actively viewing the chat.
+  void setAppInBackground(bool inBackground) {
+    if (_isAppInBackground == inBackground) return;
+    _isAppInBackground = inBackground;
+    final pending = _pendingApproval;
+    if (inBackground && pending != null && !pending.completer.isCompleted) {
+      unawaited(_showPendingApprovalNotification(pending));
+    }
+  }
 
   // ── Providers & Models ──────────────────────────────────────────
 
@@ -299,11 +329,25 @@ class ChatProvider extends ChangeNotifier {
   void _bindNativeCallbacks() {
     try {
       NativeBridge.setAgentStopRequestedHandler(({String? sessionId}) {
+        if (_disposed) return;
         if (sessionId == null || sessionId == _activeRunSessionId) {
           cancelAgent();
         }
       });
+      NativeBridge.setToolApprovalDecisionHandler(({
+        required String sessionId,
+        required String approvalId,
+        required bool approved,
+      }) async {
+        if (_disposed) return false;
+        return handleNativeToolApprovalDecision(
+          sessionId: sessionId,
+          approvalId: approvalId,
+          approved: approved,
+        );
+      });
       NativeBridge.setNavigateToSessionHandler((sessionId) {
+        if (_disposed) return;
         selectSession(sessionId);
       });
       NativeBridge.setShareIntentHandler(_handleIncomingShare);
@@ -597,12 +641,27 @@ class ChatProvider extends ChangeNotifier {
 
   // ── Tool Approval ───────────────────────────────────────────────
 
-  void respondToToolApproval(bool approved, {bool allowForSession = false}) {
+  void respondToToolApproval(
+    bool approved, {
+    bool allowForSession = false,
+    bool fromNative = false,
+  }) {
     final pending = _pendingApproval;
     if (pending == null) return;
     _pendingApproval = null;
     if (approved && allowForSession) {
       _sessionApprovedTools.add(pending.toolName);
+    }
+    if (!fromNative &&
+        pending.notificationShown &&
+        pending.sessionId.isNotEmpty &&
+        pending.approvalId.isNotEmpty) {
+      unawaited(
+        NativeBridge.clearToolApprovalNotification(
+          sessionId: pending.sessionId,
+          approvalId: pending.approvalId,
+        ).catchError((_) => false),
+      );
     }
     if (!pending.completer.isCompleted) {
       pending.completer.complete(approved);
@@ -610,7 +669,29 @@ class ChatProvider extends ChangeNotifier {
     _safeNotify();
   }
 
-  Future<bool> _requestToolApproval(ToolApprovalRequest request) async {
+  /// Resolves a pending tool approval triggered from an Android notification
+  /// action button. Verifies both [sessionId] and [approvalId] before
+  /// acknowledging back to native so stale notification actions cannot approve
+  /// an unrelated request.
+  bool handleNativeToolApprovalDecision({
+    required String sessionId,
+    required String approvalId,
+    required bool approved,
+  }) {
+    final pending = _pendingApproval;
+    if (pending == null) return false;
+    if (pending.sessionId != sessionId || pending.approvalId != approvalId) {
+      return false;
+    }
+    respondToToolApproval(approved, fromNative: true);
+    return true;
+  }
+
+  Future<bool> _requestToolApproval(
+    ToolApprovalRequest request, {
+    String? sessionId,
+    String? sessionTitle,
+  }) async {
     final policyMode = _prefs.toolApprovalPolicy;
     if (policyMode == PreferencesService.toolApprovalAuto &&
         request.risk != ToolRisk.dangerous) {
@@ -622,13 +703,216 @@ class ChatProvider extends ChangeNotifier {
       return true;
     }
 
+    final resolvedSessionId =
+        sessionId ?? _activeRunSessionId ?? _currentSessionId ?? 'default';
+    final resolvedSessionTitle = sessionTitle ??
+        _sessions
+            .where((s) => s.id == resolvedSessionId)
+            .firstOrNull
+            ?.title ??
+        'ClawChat';
+    final approvalId =
+        request.operationId.isNotEmpty ? request.operationId : _uuid.v4();
+
     final completer = Completer<bool>();
-    _pendingApproval = PendingToolApproval(
+    final pending = PendingToolApproval(
       request: request,
       completer: completer,
+      sessionId: resolvedSessionId,
+      sessionTitle: resolvedSessionTitle,
+      approvalId: approvalId,
     );
+    _pendingApproval = pending;
     _safeNotify();
+    if (_isAppInBackground) {
+      unawaited(_showPendingApprovalNotification(pending));
+    }
     return completer.future;
+  }
+
+  @visibleForTesting
+  Future<bool> requestToolApprovalForTesting(
+    ToolApprovalRequest request, {
+    String? sessionId,
+    String? sessionTitle,
+  }) =>
+      _requestToolApproval(
+        request,
+        sessionId: sessionId,
+        sessionTitle: sessionTitle,
+      );
+
+  Future<void> _showPendingApprovalNotification(
+    PendingToolApproval pending,
+  ) async {
+    if (_disposed ||
+        pending.completer.isCompleted ||
+        pending.notificationShown) {
+      return;
+    }
+    if (pending.sessionId.isEmpty || pending.approvalId.isEmpty) return;
+    pending.notificationShown = true;
+    final detail = formatApprovalNotificationDetail(
+      pending.request,
+      _secretValuesForRedaction(),
+    );
+    try {
+      final shown = await NativeBridge.showToolApprovalNotification(
+        sessionId: pending.sessionId,
+        sessionTitle: pending.sessionTitle,
+        approvalId: pending.approvalId,
+        toolName: pending.toolName,
+        risk: pending.risk.name,
+        detail: detail,
+      );
+      if (!shown) {
+        pending.notificationShown = false;
+      }
+    } catch (_) {
+      pending.notificationShown = false;
+    }
+  }
+
+  Map<String, String> _secretValuesForRedaction() {
+    final secrets = <String, String>{..._prefs.envVars};
+    final activeKey = _prefs.activeProfile.apiKey.trim();
+    if (activeKey.isNotEmpty) {
+      secrets['_active_api_key'] = activeKey;
+    }
+    return secrets;
+  }
+
+  static String _redactNotificationText(
+    String raw,
+    Map<String, String> secretValues, {
+    int maxLength = 140,
+  }) {
+    final masked = PrivacyFilter.maskEnvVarValues(raw, secretValues);
+    final compact = masked.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (compact.length <= maxLength) return compact;
+    return '${compact.substring(0, maxLength - 1)}…';
+  }
+
+  /// Formats a redacted, single-line summary for Android tool approval
+  /// notifications. Preserves exact web URLs/queries via
+  /// [UntrustedDataPolicy.approvalDetailFor] while masking configured secrets.
+  @visibleForTesting
+  static String? formatApprovalNotificationDetail(
+    ToolApprovalRequest request,
+    Map<String, String> secretValues,
+  ) {
+    final webDetail = UntrustedDataPolicy.approvalDetailFor(request);
+    if (webDetail != null && webDetail.isNotEmpty) {
+      return _redactNotificationText(webDetail, secretValues, maxLength: 180);
+    }
+    final args = request.arguments;
+    for (final key in const ['command', 'path', 'file_path', 'url']) {
+      final value = args[key];
+      if (value is String && value.trim().isNotEmpty) {
+        return _redactNotificationText(value, secretValues, maxLength: 140);
+      }
+    }
+    final action = args['action'];
+    if (action is String && action.trim().isNotEmpty) {
+      final target = args['package'] ?? args['app'] ?? args['label'];
+      final summary = target is String && target.trim().isNotEmpty
+          ? '$action ($target)'
+          : action;
+      return _redactNotificationText(summary, secretValues, maxLength: 140);
+    }
+    return null;
+  }
+
+  String _formatToolProgressPreview(
+    String toolName,
+    Map<String, dynamic> input,
+  ) {
+    final secrets = _secretValuesForRedaction();
+    for (final key in const ['command', 'path', 'file_path', 'url', 'query']) {
+      final value = input[key];
+      if (value is String && value.trim().isNotEmpty) {
+        return _redactNotificationText(
+          '$toolName: $value',
+          secrets,
+          maxLength: 100,
+        );
+      }
+    }
+    return '正在执行工具：$toolName';
+  }
+
+  void _pushAgentNotificationProgress(
+    ChatSession session, {
+    required int runToken,
+    required String status,
+    String previewText = '',
+    String? toolName,
+    bool throttle = false,
+  }) {
+    if (_disposed ||
+        runToken != _activeRunToken ||
+        _activeRunSessionId != session.id) {
+      return;
+    }
+    final now = DateTime.now();
+    final statusKey = '$status:${toolName ?? ''}';
+    if (throttle &&
+        _lastNotificationStatusKey == statusKey &&
+        _lastNotificationProgressAt != null &&
+        now.difference(_lastNotificationProgressAt!) <
+            const Duration(milliseconds: 1200)) {
+      return;
+    }
+    _lastNotificationStatusKey = statusKey;
+    _lastNotificationProgressAt = now;
+    final safePreview = previewText.trim().isEmpty
+        ? ''
+        : _redactNotificationText(
+            previewText,
+            _secretValuesForRedaction(),
+            maxLength: 120,
+          );
+    unawaited(
+      NativeBridge.updateAgentNotification(
+        sessionId: session.id,
+        sessionTitle: session.title,
+        status: status,
+        previewText: safePreview,
+        toolName: toolName,
+      ).catchError((_) => false),
+    );
+  }
+
+  String _latestAssistantCompletionPreview(ChatSession session) {
+    final secrets = _secretValuesForRedaction();
+    for (var i = session.messages.length - 1; i >= 0; i--) {
+      final msg = session.messages[i];
+      if (msg.role != 'assistant') continue;
+      final text = msg.textContent.trim();
+      if (text.isNotEmpty) {
+        return _redactNotificationText(text, secrets, maxLength: 140);
+      }
+    }
+    return '回复已生成，点击查看';
+  }
+
+  Future<void> _notifyBackgroundTaskFinished(
+    ChatSession session, {
+    required String preview,
+  }) async {
+    if (_disposed || !_isAppInBackground) return;
+    final safePreview = _redactNotificationText(
+      preview,
+      _secretValuesForRedaction(),
+      maxLength: 140,
+    );
+    try {
+      await NativeBridge.showAgentCompleteNotification(
+        sessionId: session.id,
+        sessionTitle: session.title,
+        preview: safePreview.isEmpty ? '任务已完成，点击查看' : safePreview,
+      );
+    } catch (_) {}
   }
 
   // ── Send & Agent Execution ──────────────────────────────────────
@@ -823,8 +1107,31 @@ class ChatProvider extends ChangeNotifier {
     final tool = kind == 'video'
         ? VideoGenTool(_prefs)
         : ImageGenTool(_prefs);
+    final mediaStatusText = kind == 'video' ? '正在生成视频...' : '正在生成图片...';
+    _lastNotificationStatusKey = null;
+    _lastNotificationProgressAt = null;
+
+    // Protect long-running /image and /video generation with Android
+    // ForegroundService + WakeLock so backgrounding won't freeze network I/O.
+    try {
+      await NativeBridge.startAgentService(
+        sessionId: session.id,
+        sessionTitle: session.title,
+        text: mediaStatusText,
+      );
+      if (!_disposed && runToken == _activeRunToken) {
+        await NativeBridge.updateAgentNotification(
+          sessionId: session.id,
+          sessionTitle: session.title,
+          status: 'tooling',
+          toolName: toolName,
+          previewText: mediaStatusText,
+        );
+      }
+    } catch (_) {}
 
     var completedNormally = false;
+    String? completionPreview;
     try {
       final resultPayload = await tool.executeResultWithOperationAndCancellation(
         toolInput,
@@ -867,12 +1174,16 @@ class ChatProvider extends ChangeNotifier {
       session.updatedAt = DateTime.now();
       await _storage.saveSession(session);
       completedNormally = true;
+      completionPreview = isErr
+          ? '生成失败：$output'
+          : (kind == 'video' ? '视频已生成，点击查看' : '图片已生成，点击查看');
     } on ToolExecutionCancelledException {
       // User cancelled directly.
     } catch (e) {
       if (!_disposed && runToken == _activeRunToken) {
         _errorMessage = '$e';
         _agentStatus = AgentStatus.error;
+        completionPreview = '任务出错：$e';
         session.messages.add(ChatMessage(
           role: 'assistant',
           content: [TextContent('⚠️ $e')],
@@ -884,15 +1195,34 @@ class ChatProvider extends ChangeNotifier {
       if (identical(_activeDirectMediaSignal, signal)) {
         _activeDirectMediaSignal = null;
       }
-      if (runToken == _activeRunToken) {
+      final isCurrentRun = runToken == _activeRunToken;
+      if (isCurrentRun) {
         _activeRunSessionId = null;
         _activeToolName = null;
+        _lastNotificationStatusKey = null;
+        _lastNotificationProgressAt = null;
         if (_agentStatus != AgentStatus.error) {
           _agentStatus = AgentStatus.idle;
         }
         _safeNotify();
       }
-      if (completedNormally && !_disposed) {
+      try {
+        await NativeBridge.stopAgentServiceForSession(session.id);
+      } catch (_) {}
+      final willRunQueuedFollowUp = completedNormally &&
+          !_disposed &&
+          isCurrentRun &&
+          (_queuedMessages[session.id]?.trim().isNotEmpty ?? false);
+      if (!willRunQueuedFollowUp &&
+          !_disposed &&
+          isCurrentRun &&
+          completionPreview != null) {
+        await _notifyBackgroundTaskFinished(
+          session,
+          preview: completionPreview,
+        );
+      }
+      if (willRunQueuedFollowUp) {
         final nextQueued = _queuedMessages.remove(session.id);
         if (nextQueued != null && nextQueued.trim().isNotEmpty) {
           unawaited(sendMessage(nextQueued));
@@ -931,14 +1261,29 @@ class ChatProvider extends ChangeNotifier {
     _activeCodexRunner = null;
     _activeDirectMediaSignal?.cancel();
     _activeDirectMediaSignal = null;
-    if (_pendingApproval != null && !_pendingApproval!.completer.isCompleted) {
-      _pendingApproval!.completer.complete(false);
+    final pending = _pendingApproval;
+    if (pending != null) {
+      if (pending.notificationShown &&
+          pending.sessionId.isNotEmpty &&
+          pending.approvalId.isNotEmpty) {
+        unawaited(
+          NativeBridge.clearToolApprovalNotification(
+            sessionId: pending.sessionId,
+            approvalId: pending.approvalId,
+          ).catchError((_) => false),
+        );
+      }
+      if (!pending.completer.isCompleted) {
+        pending.completer.complete(false);
+      }
     }
     _pendingApproval = null;
     _agentStatus = AgentStatus.idle;
     _activeToolName = null;
     _streamingText = '';
     _streamingReasoning = '';
+    _lastNotificationStatusKey = null;
+    _lastNotificationProgressAt = null;
     final sid = _activeRunSessionId;
     _activeRunSessionId = null;
     if (sid != null) {
@@ -961,6 +1306,8 @@ class ChatProvider extends ChangeNotifier {
     _streamingText = '';
     _streamingReasoning = '';
     _activeToolName = null;
+    _lastNotificationStatusKey = null;
+    _lastNotificationProgressAt = null;
 
     final now = DateTime.now();
     session.inFlightAgentRun = AgentRunRecoveryMarker(
@@ -1008,7 +1355,11 @@ class ChatProvider extends ChangeNotifier {
         PreferencesService.toolApprovalAuto => const {ToolRisk.dangerous},
         _ => const {ToolRisk.moderate, ToolRisk.dangerous},
       },
-      onApprovalRequired: _requestToolApproval,
+      onApprovalRequired: (request) => _requestToolApproval(
+        request,
+        sessionId: session.id,
+        sessionTitle: session.title,
+      ),
       deniedToolNames: _prefs.deniedToolNames,
       bashCommandDenyPatterns: _prefs.bashCommandDenyPatterns,
     );
@@ -1135,6 +1486,7 @@ class ChatProvider extends ChangeNotifier {
     }
 
     var completedNormally = false;
+    var hadError = false;
     try {
       await for (final event in eventStream) {
         if (_disposed || runToken != _activeRunToken) break;
@@ -1142,6 +1494,12 @@ class ChatProvider extends ChangeNotifier {
         if (event is AgentThinking) {
           _agentStatus = AgentStatus.thinking;
           _activeToolName = null;
+          _pushAgentNotificationProgress(
+            session,
+            runToken: runToken,
+            status: 'thinking',
+            previewText: '正在思考…',
+          );
           _safeNotify();
         } else if (event is AgentStreamReset) {
           currentTurnText.clear();
@@ -1158,6 +1516,13 @@ class ChatProvider extends ChangeNotifier {
           currentTurnText.write(event.text);
           _streamingText = currentTurnText.toString();
           _agentStatus = AgentStatus.streaming;
+          _pushAgentNotificationProgress(
+            session,
+            runToken: runToken,
+            status: 'streaming',
+            previewText: _streamingText,
+            throttle: true,
+          );
           _streamFlusher.schedule(delta: event.text, flush: _safeNotify);
         } else if (event is AgentToolStart) {
           _agentStatus = AgentStatus.tooling;
@@ -1173,6 +1538,13 @@ class ChatProvider extends ChangeNotifier {
             startedAt: startTime,
             updatedAt: DateTime.now(),
             phase: AgentRunRecoveryPhase.toolInFlight,
+          );
+          _pushAgentNotificationProgress(
+            session,
+            runToken: runToken,
+            status: 'tooling',
+            toolName: event.toolName,
+            previewText: _formatToolProgressPreview(event.toolName, event.input),
           );
           _safeNotify();
         } else if (event is AgentToolDone) {
@@ -1230,6 +1602,7 @@ class ChatProvider extends ChangeNotifier {
                   : classified.message);
           _errorMessage = friendly;
           _agentStatus = AgentStatus.error;
+          hadError = true;
           session.messages.add(ChatMessage(
             role: 'assistant',
             content: [TextContent('⚠️ $friendly')],
@@ -1249,17 +1622,21 @@ class ChatProvider extends ChangeNotifier {
             ? '${classified.message}（$hint）'
             : classified.message;
         _agentStatus = AgentStatus.error;
+        hadError = true;
         _safeNotify();
       }
     } finally {
       _streamFlusher.cancel();
-      if (runToken == _activeRunToken) {
+      final isCurrentRun = runToken == _activeRunToken;
+      if (isCurrentRun) {
         session.inFlightAgentRun = null;
         await _storage.saveSession(session);
         _activeAgent = null;
         _activeLlm = null;
         _activeCodexRunner = null;
         _activeRunSessionId = null;
+        _lastNotificationStatusKey = null;
+        _lastNotificationProgressAt = null;
         if (_agentStatus != AgentStatus.error) {
           _agentStatus = AgentStatus.idle;
         }
@@ -1270,10 +1647,21 @@ class ChatProvider extends ChangeNotifier {
       } catch (_) {}
       await codexBridge?.close();
       await tools.dispose();
-      if (completedNormally &&
+      final willRunQueuedFollowUp = completedNormally &&
           !_disposed &&
-          runToken == _activeRunToken &&
-          _currentSessionId == session.id) {
+          isCurrentRun &&
+          _currentSessionId == session.id &&
+          (_queuedMessages[session.id]?.trim().isNotEmpty ?? false);
+      if (!willRunQueuedFollowUp &&
+          !_disposed &&
+          isCurrentRun &&
+          (completedNormally || hadError)) {
+        final preview = hadError
+            ? '任务出错：${_errorMessage ?? '请打开应用查看详情'}'
+            : _latestAssistantCompletionPreview(session);
+        await _notifyBackgroundTaskFinished(session, preview: preview);
+      }
+      if (willRunQueuedFollowUp) {
         final nextQueued = _queuedMessages.remove(session.id);
         if (nextQueued != null && nextQueued.trim().isNotEmpty) {
           unawaited(sendMessage(nextQueued));

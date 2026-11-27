@@ -1399,8 +1399,13 @@ class MainActivity : FlutterActivity() {
                         }
                         startActivity(intent)
                         result.success(true)
-                    } catch (e: Exception) {
-                        result.error("BATTERY_ERROR", e.message, null)
+                    } catch (_: Exception) {
+                        try {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("BATTERY_ERROR", e.message, null)
+                        }
                     }
                 }
                 "isBatteryOptimized" -> {

@@ -720,4 +720,49 @@ void main() {
     expect(provider.prefs.envVars.containsKey('JIRA_API_TOKEN'), isFalse);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('SettingsScreen displays battery optimization status and requests exemption on 353dp screen', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    const nativeChannel = MethodChannel('com.anka.clawbot/native');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var isOptimized = true;
+    var requestCount = 0;
+    messenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      if (call.method == 'isBatteryOptimized') return isOptimized;
+      if (call.method == 'requestBatteryOptimization') {
+        requestCount++;
+        isOptimized = false;
+        return true;
+      }
+      return null;
+    });
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(nativeChannel, null);
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      provider.dispose();
+    });
+
+    await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
+    await tester.pumpAndSettle();
+
+    final batteryEntry =
+        find.byKey(const ValueKey('settings-battery-optimization-entry'));
+    await tester.scrollUntilVisible(batteryEntry, 250);
+    await tester.ensureVisible(batteryEntry);
+    await tester.pumpAndSettle();
+
+    expect(find.text('后台运行保活（忽略电池优化）'), findsOneWidget);
+    expect(find.textContaining('受系统省电限制'), findsOneWidget);
+
+    await tester.tap(batteryEntry);
+    await tester.pumpAndSettle();
+
+    expect(requestCount, 1);
+    expect(find.textContaining('已设为无限制'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }

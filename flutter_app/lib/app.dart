@@ -179,7 +179,7 @@ class ClawChatApp extends StatefulWidget {
   State<ClawChatApp> createState() => _ClawChatAppState();
 }
 
-class _ClawChatAppState extends State<ClawChatApp> {
+class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
   late final ChatProvider _chatProvider;
   late final bool _ownsProvider;
   final Map<String, ThemeData> _lightThemeCache = {};
@@ -194,13 +194,31 @@ class _ClawChatAppState extends State<ClawChatApp> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final injected = widget.chatProviderForTesting;
     _ownsProvider = injected == null;
     _chatProvider = injected ?? ChatProvider();
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.resumed:
+        _chatProvider.setAppInBackground(false);
+        break;
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _chatProvider.setAppInBackground(true);
+        break;
+      case AppLifecycleState.inactive:
+        break;
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (_ownsProvider) {
       _chatProvider.dispose();
     }
