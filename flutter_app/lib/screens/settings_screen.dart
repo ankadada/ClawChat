@@ -253,7 +253,9 @@ class _SettingsScreenState extends State<SettingsScreen>
             ),
             subtitle: Text(
               hasKey
-                  ? '$formatLabel · ${profile.model}'
+                  ? (profile.selectableModels.length > 1
+                      ? '$formatLabel · ${profile.selectableModels.length} 个模型 · ${profile.model}'
+                      : '$formatLabel · ${profile.model}')
                   : '尚未填写 API Key · ${profile.model}',
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
@@ -265,7 +267,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                 MaterialPageRoute(
                   builder: (_) => const ModelApiSettingsScreen(),
                 ),
-              );
+              ).then((_) => provider.notifyProfilesChanged());
             },
           ),
         ),

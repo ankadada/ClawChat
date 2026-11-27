@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:clawchat/app.dart';
+import 'package:clawchat/models/provider_profile.dart';
 import 'package:clawchat/providers/chat_provider.dart';
 import 'package:clawchat/screens/browser_screen.dart';
 import 'package:clawchat/screens/chat_screen.dart';
@@ -327,6 +328,90 @@ void main() {
 
     expect(find.byKey(const ValueKey('codex-cli-status-panel')), findsOneWidget);
     expect(find.byKey(const ValueKey('codex-cli-install-button')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('One proxy profile supports configuring and switching multiple models in settings and chat picker', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    const mClaude = 'corp-proxy/claude-sonnet-4';
+    const mGemini = 'corp-proxy/gemini-2.5-pro';
+    const mDeepSeek = 'corp-proxy/deepseek-r1';
+
+    final provider = (await tester.runAsync(() async {
+      final p = await buildReadyProvider();
+      await p.prefs.updateActiveProfile(
+        p.activeProfile.copyWith(
+          name: '公司统一代理',
+          apiFormat: ProviderProfile.openaiFormat,
+          apiKey: 'sk-corp-key',
+          baseUrl: 'https://proxy.corp.internal/v1',
+          model: mClaude,
+          savedModels: const [mClaude],
+        ),
+      );
+      return p;
+    }))!;
+    addTearDown(provider.dispose);
+
+    // 1) Open ModelApiSettingsScreen and attach multiple models under one proxy.
+    await tester.pumpWidget(
+      wrapWithProviders(
+        provider,
+        ModelApiSettingsScreen(
+          modelFetcher: ({
+            required String apiFormat,
+            required String apiKey,
+            String? baseUrl,
+          }) async =>
+              const [mClaude, mGemini, mDeepSeek],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final manageBtn = find.byKey(const ValueKey('manage-profile-models-button'));
+    await tester.ensureVisible(manageBtn);
+    await tester.tap(manageBtn);
+    await tester.pumpAndSettle();
+
+    // Select Gemini & DeepSeek in the searchable dialog.
+    await tester.tap(find.text(mGemini));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(mDeepSeek));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byKey(const ValueKey('multi-model-confirm-button')));
+    await tester.pumpAndSettle();
+
+    expect(
+      provider.activeProfile.selectableModels,
+      containsAll(<String>[mClaude, mGemini, mDeepSeek]),
+    );
+    expect(tester.takeException(), isNull);
+
+    // 2) Switch models under the same proxy directly from ChatScreen's picker.
+    provider.currentSession!.codexThreadId = 'thr_old';
+    await tester.pumpWidget(wrapWithProviders(provider, const ChatScreen()));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.text(mClaude));
+    await tester.pumpAndSettle();
+
+    expect(find.text(mGemini), findsOneWidget);
+    expect(find.text(mDeepSeek), findsOneWidget);
+
+    await tester.tap(find.text(mGemini));
+    await tester.pumpAndSettle();
+
+    expect(provider.currentModelLabel, mGemini);
+    expect(provider.activeProfile.model, mGemini);
+    expect(provider.currentSession!.codexThreadId, isNull);
     expect(tester.takeException(), isNull);
   });
 }

@@ -143,6 +143,9 @@ class ProviderProfile {
   String apiKey;
   String baseUrl;
   String model;
+  /// Additional models configured under the same proxy/provider so users can
+  /// switch models without duplicating Base URL and API Key.
+  final List<String> savedModels;
   int maxTokens;
   int thinkingBudget;
   double temperature;
@@ -156,12 +159,37 @@ class ProviderProfile {
     required this.apiKey,
     required this.baseUrl,
     required this.model,
+    List<String> savedModels = const [],
     required this.maxTokens,
     required this.thinkingBudget,
     required this.temperature,
     this.capabilityOverride,
     this.fallbackTargets = const [],
-  }) : id = id ?? const Uuid().v4();
+  })  : id = id ?? const Uuid().v4(),
+        savedModels = List.unmodifiable(normalizeSavedModels(savedModels));
+
+  static List<String> normalizeSavedModels(
+    Iterable<String> raw, {
+    String? ensureModel,
+  }) {
+    final seen = <String>{};
+    final result = <String>[];
+    for (final item in raw) {
+      final trimmed = item.trim();
+      if (trimmed.isNotEmpty && seen.add(trimmed)) {
+        result.add(trimmed);
+      }
+    }
+    final ensured = ensureModel?.trim();
+    if (ensured != null && ensured.isNotEmpty && seen.add(ensured)) {
+      result.insert(0, ensured);
+    }
+    return result;
+  }
+
+  /// All models selectable under this provider (always includes [effectiveModel]).
+  List<String> get selectableModels =>
+      normalizeSavedModels(savedModels, ensureModel: effectiveModel);
 
   factory ProviderProfile.defaults({String name = '默认配置'}) {
     return ProviderProfile(
@@ -191,6 +219,7 @@ class ProviderProfile {
     String? apiKey,
     String? baseUrl,
     String? model,
+    List<String>? savedModels,
     int? maxTokens,
     int? thinkingBudget,
     double? temperature,
@@ -205,6 +234,7 @@ class ProviderProfile {
       apiKey: apiKey ?? this.apiKey,
       baseUrl: baseUrl ?? this.baseUrl,
       model: model ?? this.model,
+      savedModels: savedModels ?? this.savedModels,
       maxTokens: maxTokens ?? this.maxTokens,
       thinkingBudget: thinkingBudget ?? this.thinkingBudget,
       temperature: temperature ?? this.temperature,
@@ -222,6 +252,7 @@ class ProviderProfile {
         'apiKey': apiKey,
         'baseUrl': baseUrl,
         'model': model,
+        if (savedModels.isNotEmpty) 'savedModels': savedModels,
         'maxTokens': maxTokens,
         'thinkingBudget': thinkingBudget,
         'temperature': temperature,
@@ -233,6 +264,10 @@ class ProviderProfile {
       };
 
   factory ProviderProfile.fromJson(Map<String, dynamic> json) {
+    final rawSaved = json['savedModels'];
+    final parsedSaved = rawSaved is List
+        ? rawSaved.map((e) => e?.toString() ?? '').toList()
+        : const <String>[];
     return ProviderProfile(
       id: _stringValue(json['id'], fallback: const Uuid().v4()),
       name: _stringValue(json['name'], fallback: '默认配置'),
@@ -243,6 +278,7 @@ class ProviderProfile {
         json['model'],
         fallback: AppConstants.defaultModel,
       ),
+      savedModels: parsedSaved,
       maxTokens: _intValue(
         json['maxTokens'],
         fallback: AppConstants.defaultMaxTokens,

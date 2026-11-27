@@ -105,76 +105,178 @@ class _ChatScreenState extends State<ChatScreen> {
   void _openModelPicker(ChatProvider provider) {
     showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       showDragHandle: true,
       builder: (ctx) {
         final profiles = provider.profiles;
-        final activeId = provider.activeProfile.id;
+        final activeProfileId = provider.activeProfile.id;
+        final activeModel = provider.currentModelLabel.trim();
+        final cs = Theme.of(ctx).colorScheme;
+        final maxSheetHeight = MediaQuery.of(ctx).size.height * 0.72;
+
+        String formatTag(String format) => switch (format) {
+              'codex_cli' => 'Codex CLI',
+              'openai' => 'OpenAI',
+              _ => 'Anthropic',
+            };
+
         return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Text(
-                      '切换模型配置',
-                      style: Theme.of(ctx)
-                          .textTheme
-                          .titleMedium
-                          ?.copyWith(fontWeight: FontWeight.w700),
-                    ),
-                    const Spacer(),
-                    TextButton.icon(
-                      onPressed: () {
-                        Navigator.pop(ctx);
-                        Navigator.push(
-                          context,
-                          MaterialPageRoute(
-                            builder: (_) => const ModelApiSettingsScreen(),
-                          ),
-                        );
-                      },
-                      icon: const Icon(Icons.settings_outlined, size: 16),
-                      label: const Text('管理'),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                for (final p in profiles)
-                  ListTile(
-                    dense: true,
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(AppRadii.s),
-                    ),
-                    leading: Icon(
-                      p.id == activeId
-                          ? Icons.radio_button_checked
-                          : Icons.radio_button_off,
-                      size: 20,
-                      color: p.id == activeId
-                          ? Theme.of(ctx).colorScheme.primary
-                          : null,
-                    ),
-                    title: Text(p.name),
-                    subtitle: Text(
-                      p.model,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    trailing: p.apiKey.trim().isEmpty
-                        ? const Chip(
-                            label: Text('未填 Key', style: TextStyle(fontSize: 11)),
-                            visualDensity: VisualDensity.compact,
-                          )
-                        : null,
-                    onTap: () async {
-                      Navigator.pop(ctx);
-                      await provider.switchProfile(p.id);
-                    },
+          child: ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: maxSheetHeight),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Text(
+                        '切换模型',
+                        style: Theme.of(ctx)
+                            .textTheme
+                            .titleMedium
+                            ?.copyWith(fontWeight: FontWeight.w700),
+                      ),
+                      const Spacer(),
+                      TextButton.icon(
+                        onPressed: () {
+                          Navigator.pop(ctx);
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) => const ModelApiSettingsScreen(),
+                            ),
+                          ).then((_) => provider.notifyProfilesChanged());
+                        },
+                        icon: const Icon(Icons.settings_outlined, size: 16),
+                        label: const Text('管理代理与模型'),
+                      ),
+                    ],
                   ),
-              ],
+                  const SizedBox(height: 6),
+                  Flexible(
+                    child: ListView(
+                      shrinkWrap: true,
+                      children: [
+                        for (var idx = 0; idx < profiles.length; idx++) ...[
+                          if (idx > 0) const SizedBox(height: 10),
+                          Builder(builder: (_) {
+                            final p = profiles[idx];
+                            final models = p.selectableModels;
+                            final missingKey = p.apiKey.trim().isEmpty;
+                            return Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Padding(
+                                  padding:
+                                      const EdgeInsets.fromLTRB(4, 4, 4, 4),
+                                  child: Row(
+                                    children: [
+                                      Expanded(
+                                        child: Text(
+                                          p.displayName,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: Theme.of(ctx)
+                                              .textTheme
+                                              .labelLarge
+                                              ?.copyWith(
+                                                fontWeight: FontWeight.w700,
+                                                color: AppColors.mutedText,
+                                              ),
+                                        ),
+                                      ),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 7,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: cs.primary
+                                              .withValues(alpha: 0.10),
+                                          borderRadius:
+                                              BorderRadius.circular(999),
+                                        ),
+                                        child: Text(
+                                          formatTag(p.apiFormat),
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            fontWeight: FontWeight.w600,
+                                            color: cs.primary,
+                                          ),
+                                        ),
+                                      ),
+                                      if (missingKey) ...[
+                                        const SizedBox(width: 6),
+                                        const Text(
+                                          '未填 Key',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: AppColors.statusAmber,
+                                          ),
+                                        ),
+                                      ],
+                                    ],
+                                  ),
+                                ),
+                                for (final modelId in models)
+                                  Builder(builder: (_) {
+                                    final isSelected = p.id == activeProfileId &&
+                                        modelId == activeModel;
+                                    return Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        vertical: 1.5,
+                                      ),
+                                      child: ListTile(
+                                        dense: true,
+                                        selected: isSelected,
+                                        selectedTileColor:
+                                            cs.primary.withValues(alpha: 0.10),
+                                        shape: RoundedRectangleBorder(
+                                          borderRadius: BorderRadius.circular(
+                                            AppRadii.s,
+                                          ),
+                                        ),
+                                        leading: Icon(
+                                          isSelected
+                                              ? Icons.check_circle_rounded
+                                              : Icons.radio_button_unchecked,
+                                          size: 19,
+                                          color: isSelected
+                                              ? cs.primary
+                                              : AppColors.mutedText,
+                                        ),
+                                        title: Text(
+                                          modelId,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: isSelected
+                                                ? FontWeight.w600
+                                                : FontWeight.w400,
+                                          ),
+                                        ),
+                                        onTap: () async {
+                                          Navigator.pop(ctx);
+                                          await provider.selectProfileAndModel(
+                                            p.id,
+                                            modelId,
+                                          );
+                                        },
+                                      ),
+                                    );
+                                  }),
+                              ],
+                            );
+                          }),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
         );

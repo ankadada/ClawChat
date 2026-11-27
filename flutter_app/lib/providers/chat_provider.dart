@@ -333,8 +333,63 @@ class ChatProvider extends ChangeNotifier {
 
   // ── Profile Switching ───────────────────────────────────────────
 
+  void notifyProfilesChanged() {
+    _safeNotify();
+  }
+
   Future<void> switchProfile(String profileId) async {
+    await _prefs.init();
+    final previousId = _prefs.activeProfileId;
     await _prefs.setActiveProfileId(profileId);
+    final session = currentSession;
+    if (session != null && previousId != profileId) {
+      session.modelOverride = null;
+      session.baseUrlOverride = null;
+      session.apiFormatOverride = null;
+      session.codexThreadId = null;
+      await _storage.saveSession(session);
+    }
+    _safeNotify();
+  }
+
+  /// Switches both the active provider profile and its active model in one
+  /// step, allowing a single proxy/provider to host multiple models seamlessly.
+  Future<void> selectProfileAndModel(String profileId, String modelId) async {
+    await _prefs.init();
+    final trimmedModel = modelId.trim();
+    if (trimmedModel.isEmpty) {
+      await switchProfile(profileId);
+      return;
+    }
+
+    final previousProfileId = _prefs.activeProfileId;
+    final previousModel = _prefs.activeProfile.effectiveModel;
+
+    final profiles = List<ProviderProfile>.from(_prefs.profiles);
+    final idx = profiles.indexWhere((p) => p.id == profileId);
+    if (idx >= 0) {
+      final target = profiles[idx];
+      final updatedSaved = ProviderProfile.normalizeSavedModels(
+        target.selectableModels,
+        ensureModel: trimmedModel,
+      );
+      profiles[idx] = target.copyWith(
+        model: trimmedModel,
+        savedModels: updatedSaved,
+      );
+      await _prefs.setProfiles(profiles);
+    }
+    await _prefs.setActiveProfileId(profileId);
+
+    final session = currentSession;
+    if (session != null &&
+        (previousProfileId != profileId || previousModel != trimmedModel)) {
+      session.modelOverride = null;
+      session.baseUrlOverride = null;
+      session.apiFormatOverride = null;
+      session.codexThreadId = null;
+      await _storage.saveSession(session);
+    }
     _safeNotify();
   }
 
