@@ -1,0 +1,257 @@
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+
+import '../app.dart';
+import '../services/browser_service.dart';
+
+/// Interactive live WebView surface shared with [BrowserTool].
+///
+/// Users can watch the agent browse in real time, manually sign in or complete
+/// verification flows, and return directly to Chat with the session intact.
+class BrowserScreen extends StatefulWidget {
+  const BrowserScreen({
+    super.key,
+    this.initialUrl,
+  });
+
+  final String? initialUrl;
+
+  @override
+  State<BrowserScreen> createState() => _BrowserScreenState();
+}
+
+class _BrowserScreenState extends State<BrowserScreen> {
+  late final TextEditingController _urlController;
+  bool _editingUrl = false;
+
+  @override
+  void initState() {
+    super.initState();
+    final browser = context.read<BrowserService>();
+    _urlController = TextEditingController(
+      text: widget.initialUrl ?? browser.currentUrl,
+    );
+    if (widget.initialUrl != null &&
+        widget.initialUrl!.isNotEmpty &&
+        browser.currentUrl != widget.initialUrl) {
+      browser.open(widget.initialUrl!);
+    }
+  }
+
+  @override
+  void dispose() {
+    _urlController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _navigateToInput() async {
+    var raw = _urlController.text.trim();
+    if (raw.isEmpty) return;
+    if (!raw.contains('://')) {
+      if (raw.contains('.') && !raw.contains(' ')) {
+        raw = 'https://$raw';
+      } else {
+        raw = 'https://duckduckgo.com/?q=${Uri.encodeQueryComponent(raw)}';
+      }
+    }
+    setState(() => _editingUrl = false);
+    FocusScope.of(context).unfocus();
+    final res = await context.read<BrowserService>().open(raw);
+    if (!mounted) return;
+    if (res['ok'] != true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(res['error']?.toString() ?? '无法打开链接')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Consumer<BrowserService>(
+      builder: (context, browser, _) {
+        if (!_editingUrl &&
+            browser.currentUrl.isNotEmpty &&
+            _urlController.text != browser.currentUrl) {
+          _urlController.text = browser.currentUrl;
+        }
+
+        return Scaffold(
+          appBar: AppBar(
+            titleSpacing: 4,
+            title: SizedBox(
+              height: 40,
+              child: TextField(
+                controller: _urlController,
+                keyboardType: TextInputType.url,
+                textInputAction: TextInputAction.go,
+                style: const TextStyle(fontSize: 13.5),
+                onTap: () => setState(() => _editingUrl = true),
+                onSubmitted: (_) => _navigateToInput(),
+                decoration: InputDecoration(
+                  hintText: '输入网址或搜索...',
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 8,
+                  ),
+                  prefixIcon: Icon(
+                    browser.currentUrl.startsWith('https://')
+                        ? Icons.lock_outline_rounded
+                        : Icons.public_rounded,
+                    size: 16,
+                  ),
+                  suffixIcon: browser.isLoading
+                      ? const Padding(
+                          padding: EdgeInsets.all(10),
+                          child: SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          ),
+                        )
+                      : IconButton(
+                          icon: const Icon(Icons.arrow_forward_rounded, size: 18),
+                          onPressed: _navigateToInput,
+                        ),
+                ),
+              ),
+            ),
+            actions: [
+              IconButton(
+                tooltip: '后退',
+                icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 18),
+                onPressed: () => browser.navigate('back'),
+              ),
+              IconButton(
+                tooltip: '刷新',
+                icon: const Icon(Icons.refresh_rounded, size: 20),
+                onPressed: () => browser.navigate('reload'),
+              ),
+            ],
+          ),
+          body: Column(
+            children: [
+              if (browser.lastAction.isNotEmpty)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 7,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.primary.withValues(alpha: 0.08),
+                    border: Border(
+                      bottom: BorderSide(color: cs.outlineVariant),
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.auto_awesome_rounded,
+                        size: 14,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          'Agent 最近动作：${browser.lastAction} · 你可以随时手动接管登录或操作',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: cs.onSurface.withValues(alpha: 0.8),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              if (browser.lastError != null && browser.lastError!.isNotEmpty)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 6,
+                  ),
+                  color: AppColors.statusRed.withValues(alpha: 0.12),
+                  child: Text(
+                    browser.lastError!,
+                    style: const TextStyle(
+                      fontSize: 12,
+                      color: AppColors.statusRed,
+                    ),
+                  ),
+                ),
+              Expanded(
+                child: browser.hasSession
+                    ? RepaintBoundary(
+                        key: browser.repaintBoundaryKey,
+                        child: WebViewWidget(
+                          controller: browser.webViewController,
+                        ),
+                      )
+                    : Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(28),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(
+                                Icons.travel_explore_rounded,
+                                size: 48,
+                                color: cs.primary.withValues(alpha: 0.7),
+                              ),
+                              const SizedBox(height: 14),
+                              Text(
+                                '内置 Agent 浏览器',
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .titleMedium
+                                    ?.copyWith(fontWeight: FontWeight.w600),
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                '在聊天里让 Agent 打开网页、填表或抓信息，或直接在上方地址栏输入网址。\n需要登录或验证时可随时在此手动操作。',
+                                textAlign: TextAlign.center,
+                                style: Theme.of(context)
+                                    .textTheme
+                                    .bodySmall
+                                    ?.copyWith(color: AppColors.mutedText),
+                              ),
+                              const SizedBox(height: 16),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 8,
+                                alignment: WrapAlignment.center,
+                                children: [
+                                  ActionChip(
+                                    label: const Text('DuckDuckGo'),
+                                    onPressed: () =>
+                                        browser.open('https://duckduckgo.com'),
+                                  ),
+                                  ActionChip(
+                                    label: const Text('Hacker News'),
+                                    onPressed: () => browser.open(
+                                      'https://news.ycombinator.com',
+                                    ),
+                                  ),
+                                  ActionChip(
+                                    label: const Text('GitHub'),
+                                    onPressed: () =>
+                                        browser.open('https://github.com'),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}

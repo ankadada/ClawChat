@@ -107,11 +107,6 @@ class ToolPolicy {
       final command = request.arguments['command'];
       return command is String ? command : null;
     }
-    if (!request.toolName.startsWith('mcp_')) return null;
-    for (final key in const ['command', 'cmd', 'script']) {
-      final value = request.arguments[key];
-      if (value is String && value.trim().isNotEmpty) return value;
-    }
     return null;
   }
 }

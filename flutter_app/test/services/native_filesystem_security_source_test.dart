@@ -5,16 +5,6 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
-  test('skill filesystem capability fails closed before pathname native I/O',
-      () {
-    final source =
-        File('lib/services/skill_capability_policy.dart').readAsStringSync();
-
-    expect(source, contains("'read_file' || 'write_file'"));
-    expect(source, contains("'skill_filesystem_unenforceable'"));
-    expect(source, contains('concurrent proot filesystem mutation'));
-  });
-
   test('native normal file broker rejects symlinks and hard-link aliases', () {
     final source = File(
       'android/app/src/main/kotlin/com/anka/clawbot/BootstrapManager.kt',

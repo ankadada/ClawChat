@@ -65,7 +65,7 @@ void main() {
   test('a session can be bound to a workspace that is not the active one',
       () async {
     final provider = ChatProvider();
-    await provider.initialized;
+    await provider.init();
     await provider.createWorkspace(
       name: 'Docs',
       rootPath: '/root/workspace/docs',
@@ -77,10 +77,10 @@ void main() {
     await provider.setActiveWorkspace(WorkspaceMetadata.defaultWorkspaceId);
     expect(provider.activeWorkspace.isDefault, isTrue);
 
-    final session = await provider.createSession(workspaceId: docs.id);
+    final session = await provider.createNewSession(workspaceId: docs.id);
 
     expect(session.workspaceId, docs.id);
-    expect(provider.workspaceForSession(session.workspaceId).rootPath,
+    expect(provider.workspaceForSession(session).rootPath,
         '/root/workspace/docs');
     // The active workspace did not change behind the caller's back.
     expect(provider.activeWorkspace.isDefault, isTrue);
@@ -90,12 +90,12 @@ void main() {
   test('a session without an explicit workspace follows the active one',
       () async {
     final provider = ChatProvider();
-    await provider.initialized;
+    await provider.init();
 
-    final session = await provider.createSession();
+    final session = await provider.createNewSession();
 
     expect(session.workspaceId, WorkspaceMetadata.defaultWorkspaceId);
-    expect(provider.workspaceForSession(session.workspaceId).isDefault, isTrue);
+    expect(provider.workspaceForSession(session).isDefault, isTrue);
     provider.dispose();
   });
 }

@@ -3,23 +3,32 @@ package com.anka.clawbot
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
 import android.provider.Telephony
-import android.os.Build
 import android.telephony.SmsManager
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.Calendar
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import java.util.Calendar
-import java.util.TimeZone
 
 class PhoneIntentManager(
     private val activity: Activity,
@@ -42,6 +51,11 @@ class PhoneIntentManager(
                 "listContacts" -> listContacts(params)
                 "listSms" -> listSms(params)
                 "getSms" -> getSms(params)
+                "readClipboard" -> readClipboard()
+                "writeClipboard" -> writeClipboard(params)
+                "listInstalledApps" -> listInstalledApps(params)
+                "launchApp" -> launchApp(params)
+                "getDeviceInfo" -> getDeviceInfo()
                 "callPhone" -> callPhone(params)
                 "sendSms" -> sendSms(params)
                 else -> error("Unknown action: $action")
@@ -530,6 +544,148 @@ class PhoneIntentManager(
     private fun canShowConfirmationDialog(): Boolean {
         if (activity.isFinishing || activity.isDestroyed) return false
         return isActivityResumed()
+    }
+
+    // ── Expanded Android Native Actions (clipboard / apps / device) ──
+
+    private fun readClipboard(): Map<String, Any?> {
+        var text = ""
+        val latch = CountDownLatch(1)
+        activity.runOnUiThread {
+            try {
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                val clip = cm?.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    text = clip.getItemAt(0).coerceToText(activity)?.toString() ?: ""
+                }
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(3, TimeUnit.SECONDS)
+        val bounded = if (text.length > 4000) text.take(4000) else text
+        return mapOf(
+            "ok" to true,
+            "text" to bounded,
+            "truncated" to (text.length > 4000),
+        )
+    }
+
+    private fun writeClipboard(p: Map<String, Any?>): Map<String, Any?> {
+        val text = (p["text"] as? String) ?: error("text required")
+        val latch = CountDownLatch(1)
+        activity.runOnUiThread {
+            try {
+                val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("ClawChat", text))
+            } finally {
+                latch.countDown()
+            }
+        }
+        latch.await(3, TimeUnit.SECONDS)
+        return mapOf("ok" to true, "length" to text.length)
+    }
+
+    private fun listInstalledApps(p: Map<String, Any?>): Map<String, Any?> {
+        val query = (p["query"] as? String)?.trim()?.lowercase() ?: ""
+        val limit = ((p["limit"] as? Number)?.toInt() ?: 40).coerceIn(1, 100)
+        val pm = activity.packageManager
+        val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val resolved = pm.queryIntentActivities(mainIntent, 0)
+        val seen = HashSet<String>()
+        val apps = mutableListOf<Map<String, String>>()
+        for (info in resolved) {
+            val pkg = info.activityInfo?.packageName ?: continue
+            if (!seen.add(pkg)) continue
+            val label = info.loadLabel(pm)?.toString()?.trim() ?: pkg
+            if (query.isNotEmpty() &&
+                !label.lowercase().contains(query) &&
+                !pkg.lowercase().contains(query)
+            ) {
+                continue
+            }
+            apps.add(mapOf("name" to label, "packageName" to pkg))
+        }
+        apps.sortBy { it["name"]?.lowercase() }
+        val sliced = apps.take(limit)
+        return mapOf(
+            "ok" to true,
+            "count" to sliced.size,
+            "totalMatches" to apps.size,
+            "apps" to sliced,
+        )
+    }
+
+    private fun launchApp(p: Map<String, Any?>): Map<String, Any?> {
+        val pm = activity.packageManager
+        var pkg = (p["packageName"] as? String)?.trim()
+        val appName = (p["appName"] as? String)?.trim()
+        if (pkg.isNullOrEmpty() && !appName.isNullOrEmpty()) {
+            val needle = appName.lowercase()
+            val mainIntent = Intent(Intent.ACTION_MAIN, null).apply {
+                addCategory(Intent.CATEGORY_LAUNCHER)
+            }
+            val resolved = pm.queryIntentActivities(mainIntent, 0)
+            pkg = resolved.firstOrNull {
+                it.loadLabel(pm)?.toString()?.trim()?.equals(needle, ignoreCase = true) == true
+            }?.activityInfo?.packageName
+                ?: resolved.firstOrNull {
+                    it.loadLabel(pm)?.toString()?.lowercase()?.contains(needle) == true
+                }?.activityInfo?.packageName
+        }
+        if (pkg.isNullOrEmpty()) {
+            return mapOf(
+                "ok" to false,
+                "error" to "not_found",
+                "message" to "App not found. Use phone_read listInstalledApps to find the exact packageName.",
+            )
+        }
+        val launchIntent = pm.getLaunchIntentForPackage(pkg)
+            ?: return mapOf(
+                "ok" to false,
+                "error" to "no_launcher",
+                "message" to "Package $pkg has no launchable activity.",
+            )
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        activity.startActivity(launchIntent)
+        return mapOf("ok" to true, "packageName" to pkg)
+    }
+
+    private fun getDeviceInfo(): Map<String, Any?> {
+        val bm = activity.getSystemService(Context.BATTERY_SERVICE) as? BatteryManager
+        val batteryPct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
+        val charging = bm?.isCharging ?: false
+
+        val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val netType = try {
+            val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+            when {
+                caps == null -> "none"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ethernet"
+                else -> "other"
+            }
+        } catch (_: Exception) {
+            "unknown"
+        }
+
+        val now = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(Date())
+        return mapOf(
+            "ok" to true,
+            "manufacturer" to Build.MANUFACTURER,
+            "model" to Build.MODEL,
+            "androidVersion" to Build.VERSION.RELEASE,
+            "sdkInt" to Build.VERSION.SDK_INT,
+            "batteryPercent" to batteryPct,
+            "charging" to charging,
+            "network" to netType,
+            "timezone" to TimeZone.getDefault().id,
+            "localTime" to now,
+            "accessibilityEnabled" to ClawAccessibilityService.isRunning(),
+        )
     }
 
     companion object {

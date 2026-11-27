@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="accessibility_service_label">ClawChat UI 自动化</string>
+    <string name="accessibility_service_description">仅在你主动授权后，允许 ClawChat Agent 读取当前屏幕元素并执行点击、输入或滑动等操作。</string>
+</resources>

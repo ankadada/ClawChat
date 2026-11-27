@@ -5,7 +5,6 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../constants.dart';
-import '../models/mcp_server_config.dart';
 import '../models/provider_profile.dart';
 import '../models/workspace.dart';
 import 'prompt_cache_settings.dart';
@@ -106,14 +105,13 @@ class PreferencesService {
   static const _keyBashCommandDenyPatterns = 'bash_command_deny_patterns';
   static const _keyDualPaneSidebarWidth = 'dual_pane_sidebar_width';
   static const _keyTerminalFontSize = 'terminal_font_size';
-  static const _keyWhisperModel = 'whisper_model';
-  static const _keyTtsModel = 'tts_model';
+  static const _keyAllowAccessibilityUi = 'allow_accessibility_ui';
+  static const _keyDisabledSkills = 'disabled_skills';
   static const _keyProviderProfiles = 'provider_profiles';
   static const _keyActiveProfileId = 'active_provider_profile_id';
   static const _keyModelGroups = 'model_groups';
   static const _keyActiveModelGroupId = 'active_model_group_id';
   static const _keyPromptProfiles = 'prompt_profiles';
-  static const _keyMcpServers = 'mcp_servers';
   static const _keyWorkspaces = 'workspaces';
   static const _keyActiveWorkspaceId = 'active_workspace_id';
 
@@ -136,7 +134,6 @@ class PreferencesService {
   Map<String, String> _cachedEnvVars = {};
   List<ProviderProfile> _cachedProfiles = [];
   List<ModelGroup> _cachedModelGroups = [];
-  List<McpServerConfig> _cachedMcpServers = [];
   List<WorkspaceMetadata> _cachedWorkspaces = [];
   String? _cachedActiveWorkspaceId;
   String? _cachedActiveProfileId;
@@ -165,7 +162,6 @@ class PreferencesService {
     await _loadModelGroups();
     _cachedEnvVars =
         _decodeEnvVars(await _secureStorage.read(key: _keyEnvVars));
-    await _loadMcpServers();
     await _loadWorkspaces();
     PromptCacheSettings.setAnthropicPromptCacheEnabledForProcess(
       _prefs.getBool(_keyAnthropicPromptCacheEnabled) ?? true,
@@ -845,8 +841,6 @@ class PreferencesService {
     );
   }
 
-  List<McpServerConfig> get mcpServers => List.unmodifiable(_cachedMcpServers);
-
   // ── Workspaces ───────────────────────────────────────────────────────
   //
   // A workspace is a named view of the agent's local tree. The default one is
@@ -867,7 +861,9 @@ class PreferencesService {
     for (final workspace in _cachedWorkspaces) {
       if (workspace.isDefault) return workspace;
     }
-    return _cachedWorkspaces.first;
+    return _cachedWorkspaces.isNotEmpty
+        ? _cachedWorkspaces.first
+        : WorkspaceMetadata.defaultWorkspace();
   }
 
   String? get activeWorkspaceId => activeWorkspace.id;
@@ -1004,147 +1000,6 @@ class PreferencesService {
     if (active != storedActive) {
       await _prefs.setString(_keyActiveWorkspaceId, active!);
     }
-  }
-
-  Future<McpServerConfig> saveMcpServer({
-    String? id,
-    required String displayName,
-    required bool enabled,
-    required String command,
-    List<String> args = const [],
-    Map<String, String> env = const {},
-  }) async {
-    final trimmedName = displayName.trim();
-    final trimmedCommand = command.trim();
-    if (trimmedName.isEmpty) {
-      throw ArgumentError.value(
-        displayName,
-        'displayName',
-        'MCP server name is empty',
-      );
-    }
-    if (trimmedCommand.isEmpty) {
-      throw ArgumentError.value(
-        command,
-        'command',
-        'MCP server command is empty',
-      );
-    }
-
-    final existing = mcpServers;
-    final nextId =
-        id?.trim().isNotEmpty == true ? id!.trim() : const Uuid().v4();
-    final index = existing.indexWhere((server) => server.id == nextId);
-    final config = McpServerConfig(
-      id: nextId,
-      displayName: trimmedName,
-      enabled: enabled,
-      command: trimmedCommand,
-      args: args
-          .map((arg) => arg.trim())
-          .where((arg) => arg.isNotEmpty)
-          .toList(growable: false),
-      env: _normalizeMcpEnv(env),
-    );
-    final next = List<McpServerConfig>.from(existing);
-    if (index >= 0) {
-      next[index] = config;
-    } else {
-      next.add(config);
-    }
-    await setMcpServers(next);
-    return config;
-  }
-
-  Future<void> deleteMcpServer(String id) async {
-    await setMcpServers(
-      _cachedMcpServers.where((server) => server.id != id).toList(),
-    );
-  }
-
-  Future<void> setMcpServers(List<McpServerConfig> servers) async {
-    _cachedMcpServers = List.unmodifiable(servers);
-    await _persistMcpServers();
-  }
-
-  Future<({int imported, int skipped})> importMcpServers(
-    List<McpServerConfig> importedServers,
-    ConflictResolution resolution,
-  ) async {
-    final existing = mcpServers;
-    final existingIds = existing.map((server) => server.id).toSet();
-    final seenImportedIds = <String>{};
-    var imported = 0;
-    var skipped = 0;
-
-    switch (resolution) {
-      case ConflictResolution.replace:
-        final next = <McpServerConfig>[];
-        for (final server in importedServers) {
-          if (!seenImportedIds.add(server.id)) {
-            skipped++;
-            continue;
-          }
-          next.add(server);
-          imported++;
-        }
-        await setMcpServers(next);
-      case ConflictResolution.merge:
-      case ConflictResolution.skip:
-        final merged = List<McpServerConfig>.from(existing);
-        for (final server in importedServers) {
-          if (!seenImportedIds.add(server.id) ||
-              existingIds.contains(server.id)) {
-            skipped++;
-            continue;
-          }
-          merged.add(server);
-          imported++;
-        }
-        await setMcpServers(merged);
-    }
-    return (imported: imported, skipped: skipped);
-  }
-
-  Future<void> _loadMcpServers() async {
-    final raw = await _secureStorage.read(key: _keyMcpServers);
-    if (raw == null || raw.isEmpty) {
-      _cachedMcpServers = [];
-      return;
-    }
-    try {
-      final decoded = jsonDecode(raw);
-      if (decoded is! List) {
-        _cachedMcpServers = [];
-        return;
-      }
-      _cachedMcpServers = decoded
-          .whereType<Map>()
-          .map((item) => McpServerConfig.fromJson(
-                Map<String, dynamic>.from(item),
-              ))
-          .toList(growable: false);
-    } catch (_) {
-      debugPrint('Failed to read MCP server configs');
-      _cachedMcpServers = [];
-    }
-  }
-
-  Future<void> _persistMcpServers() async {
-    if (_cachedMcpServers.isEmpty) {
-      await _secureStorage.delete(key: _keyMcpServers);
-      return;
-    }
-    await _secureStorage.write(
-      key: _keyMcpServers,
-      value: jsonEncode(
-        _cachedMcpServers.map((server) => server.toJson()).toList(),
-      ),
-    );
-  }
-
-  Map<String, String> _normalizeMcpEnv(Map<String, String> env) {
-    return McpServerConfig.normalizeEnv(env);
   }
 
   int get thinkingBudget => _activeProfile.thinkingBudget;
@@ -1385,23 +1240,25 @@ class PreferencesService {
     );
   }
 
-  String? get whisperModel =>
-      _initialized ? _prefs.getString(_keyWhisperModel) : null;
-  set whisperModel(String? v) {
-    if (v != null && v.isNotEmpty) {
-      _prefs.setString(_keyWhisperModel, v);
-    } else {
-      _prefs.remove(_keyWhisperModel);
-    }
+  /// Opt-in toggle for Android Accessibility Service UI automation (`android_ui`).
+  bool get allowAccessibilityUi =>
+      _initialized ? (_prefs.getBool(_keyAllowAccessibilityUi) ?? false) : false;
+  set allowAccessibilityUi(bool v) {
+    if (_initialized) _prefs.setBool(_keyAllowAccessibilityUi, v);
   }
 
-  String? get ttsModel => _initialized ? _prefs.getString(_keyTtsModel) : null;
-  set ttsModel(String? v) {
-    if (v != null && v.isNotEmpty) {
-      _prefs.setString(_keyTtsModel, v);
-    } else {
-      _prefs.remove(_keyTtsModel);
-    }
+  /// Skill IDs explicitly disabled by the user. Skills are enabled by default
+  /// once discovered in bundled or workspace SKILL.md directories.
+  Set<String> get disabledSkills {
+    if (!_initialized) return const {};
+    return (_prefs.getStringList(_keyDisabledSkills) ?? const []).toSet();
+  }
+
+  set disabledSkills(Set<String> ids) {
+    if (!_initialized) return;
+    final sorted = ids.map((s) => s.trim()).where((s) => s.isNotEmpty).toList()
+      ..sort();
+    _prefs.setStringList(_keyDisabledSkills, sorted);
   }
 
   /// Whether the non-secret settings have been initialized on this install.
@@ -1411,6 +1268,12 @@ class PreferencesService {
   /// allowlisted snapshot exactly once.
   bool get settingsInitialized =>
       _prefs.getBool(_keySettingsInitialized) ?? false;
+
+  bool get setupComplete =>
+      _initialized ? (_prefs.getBool(_keySettingsInitialized) ?? false) : false;
+  set setupComplete(bool v) {
+    if (_initialized) _prefs.setBool(_keySettingsInitialized, v);
+  }
 
   /// Marks the non-secret settings as initialized on this install.
   ///
@@ -1526,8 +1389,7 @@ class PreferencesService {
       'memoryEnabled': memoryEnabled,
       'deniedToolNames': deniedToolNames.toList()..sort(),
       'bashCommandDenyPatterns': bashCommandDenyPatterns,
-      'whisperModel': _prefs.getString(_keyWhisperModel),
-      'ttsModel': _prefs.getString(_keyTtsModel),
+      'allowAccessibilityUi': allowAccessibilityUi,
       'temperature': temperature,
     };
   }
@@ -1603,21 +1465,8 @@ class PreferencesService {
     if (importedBashDenyPatterns != null) {
       bashCommandDenyPatterns = importedBashDenyPatterns;
     }
-    if (settings.containsKey('whisperModel')) {
-      final value = settings['whisperModel'];
-      if (value is String) {
-        whisperModel = value;
-      } else if (value == null) {
-        whisperModel = null;
-      }
-    }
-    if (settings.containsKey('ttsModel')) {
-      final value = settings['ttsModel'];
-      if (value is String) {
-        ttsModel = value;
-      } else if (value == null) {
-        ttsModel = null;
-      }
+    if (settings['allowAccessibilityUi'] is bool) {
+      allowAccessibilityUi = settings['allowAccessibilityUi'] as bool;
     }
     final importedTemperature = _finiteDouble(settings['temperature']);
     if (importedTemperature != null) temperature = importedTemperature;
@@ -1688,8 +1537,7 @@ class PreferencesService {
       _writeBool(_keyMemoryEnabled, memoryEnabled),
       _writeStringList(_keyDeniedToolNames, deniedToolNames.toList()..sort()),
       _writeStringList(_keyBashCommandDenyPatterns, bashCommandDenyPatterns),
-      _writeString(_keyWhisperModel, whisperModel),
-      _writeString(_keyTtsModel, ttsModel),
+      _writeBool(_keyAllowAccessibilityUi, allowAccessibilityUi),
     ]);
     await _persistModelGroups();
     await _persistActiveModelGroupId();

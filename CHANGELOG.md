@@ -1,5 +1,24 @@
 # Changelog
 
+## v3.0.0 — 精简重构：口袋本地 Agent（对标 OpenMinis）
+
+本版聚焦「在 Android 手机本地运行的轻量个人 Agent 客户端」，移除非核心与过度工程化模块，并新增内置 WebView 浏览器自动化、Android 无障碍 UI 自动化、扩展手机原生能力与全面简化的现代 UI。此前未提交的 v2.19/v2.20 重型治理改动已保存在本地归档分支 `archive/v2.20-heavy`。
+
+- **架构大幅瘦身（-56% 代码量）**
+  - 移除 Remote Agent 远端代理、MCP / MCP Rich Surface、Structured Result、XDS 专有工具、多模型对比（Compare View）、图片生成、TTS/Whisper 语音、应用内更新事务引擎、以及多余的后台任务/定时任务/Run Center/Trace/Journal/Dashboard/本地数据恢复与配置备份镜像模块。
+  - `SkillService` 简化为轻量 OpenMinis / Claude Code 风格 `SKILL.md` 按需加载（YAML frontmatter 解析、内置 + 用户/工作区目录扫描、即时开关与导入，系统提示词仅注入目录摘要）。
+  - 重构并瘦身三大巨石文件：`chat_provider.dart`（9,228 → 868 行）、`chat_screen.dart`（7,270 → ~680 行）、`settings_screen.dart`（5,411 → ~560 行），保留全部加密存储键与会话 JSON 升级兼容。
+  - 从 `archive/v2.20-heavy` 精选保留轻量的 `ProviderErrorClassifier`（友好错误分类）与 `DraftStore`（加密草稿持久化）。
+- **内置 WebView 浏览器自动化（`browser` 工具 + `BrowserScreen`）**
+  - 新增 `BrowserService` 与 `BrowserTool`：支持 `open`（仅允许 `http`/`https`）、`snapshot`（提取页面文本与 `[1..60]` 编号可交互元素）、`click`、`type`（含提交）、`scroll`、`back`/`forward`/`reload`、`eval_js`、`screenshot`（支持多模态视觉回传），所有页面输出均标记 `untrusted`。
+  - 新增实时交互式 `BrowserScreen`：与 Agent 共享同一个 live WebView，支持在聊天页随时点击「浏览器」实时观看或手动接管登录/验证。
+- **扩展 Android 原生能力与无障碍 UI 自动化（`android_ui` + `phone_read` / `phone_act`）**
+  - `phone_read` 新增剪贴板读取（`readClipboard`）、已安装应用查询（`listInstalledApps`）与设备状态摘要（`getDeviceInfo`）；`phone_act` 新增写入剪贴板（`writeClipboard`）与启动应用（`launchApp`）。
+  - 新增用户显式开启的 Android 无障碍服务 `ClawAccessibilityService` 与 `android_ui` 工具：支持 `status`、`dump`（紧凑编号 UI 节点树）、`click`、`long_click`、`type`、`scroll`、`swipe`、`global`（返回/主页/多任务/通知栏）；默认关闭，需应用内开关 + Android 系统无障碍双重授权，且所有读取内容标记 `untrusted`。
+- **UI 与交互升级**
+  - 统一精简的暗色/浅色主题与卡片层级；首页聚焦对话与四类快捷任务卡片，左侧抽屉统一收口会话列表与四大本机工具入口（工作区 / 终端 / 浏览器 / 设置）。
+  - 精简设置页为 5 个清晰分区：模型与 API、手机原生权限与无障碍自动化（含实时系统无障碍状态与一键跳转开启）、本地 Skills（`SKILL.md`）、本地环境与工具、外观与关于。
+
 ## v2.18.0 — Android 原生能力：权限 broker、通知分类与存储前置检查
 
 本版按 `docs/android-roadmap.md` §5 收口 Android 原生能力。**以「验证 + 补缺口」为主，不重写既有分享 / 文件 / 通知管线**：分享入站出站、SAF 备份、锁屏隐私、缓存配额沿用前序版本实现，只修真实缺口。逐条实现 / 缺口矩阵见 `docs/android-v2.18-gap-matrix.md`。

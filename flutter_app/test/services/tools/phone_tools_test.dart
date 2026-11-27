@@ -490,20 +490,16 @@ void main() {
     expect(allowedSeen, false);
   });
 
-  test('registry advertises the split tools and hides phone_intent', () async {
+  test('registry advertises the split tools and omits phone_send by default', () async {
     final prefs = await initPrefs();
     final registry = ToolRegistry.withDefaults(prefs: prefs);
     final names = registry.getToolDefinitions().map((t) => t.name).toList();
     expect(names, contains('phone_read'));
     expect(names, contains('phone_act'));
-    // §7.5: send is omitted while both outbound settings are off.
+    // Outbound send stays omitted while both outbound settings are off.
     expect(names, isNot(contains('phone_send')));
     expect(names, isNot(contains('phone_intent')));
-    expect(registry.hasTool('phone_intent'), true);
-    expect(registry.isHidden('phone_intent'), true);
-    // Hidden tools stay resolvable for a replayed transcript.
     expect(registry.hasTool('phone_send'), true);
-    expect(registry.availableTools, isNot(contains('phone_intent')));
     expect(registry.availableTools, isNot(contains('phone_send')));
   });
 

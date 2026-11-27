@@ -176,39 +176,6 @@ void main() {
     expect(secondService.bashCommandDenyPatterns, ['curl .*token']);
   });
 
-  test('stores MCP server configs in secure storage', () async {
-    SharedPreferences.setMockInitialValues({});
-
-    final service = PreferencesService();
-    await service.init();
-
-    final server = await service.saveMcpServer(
-      displayName: 'Local Files',
-      enabled: true,
-      command: 'npx',
-      args: ['-y', '@modelcontextprotocol/server-filesystem'],
-      env: {'MCP_TOKEN': 'token-placeholder-value', 'bad-name': 'ignored'},
-    );
-
-    expect(service.mcpServers, hasLength(1));
-    expect(service.mcpServers.single.id, server.id);
-    expect(service.mcpServers.single.env, {
-      'MCP_TOKEN': 'token-placeholder-value',
-    });
-
-    final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getString('mcp_servers'), isNull);
-    expect(secureStorage['mcp_servers'], contains('token-placeholder-value'));
-
-    PreferencesService.resetForTesting();
-    final secondService = PreferencesService();
-    await secondService.init();
-    expect(secondService.mcpServers.single.displayName, 'Local Files');
-    expect(secondService.mcpServers.single.command, 'npx');
-    expect(secondService.mcpServers.single.env['MCP_TOKEN'],
-        'token-placeholder-value');
-  });
-
   test('saves updates and deletes prompt profiles', () async {
     SharedPreferences.setMockInitialValues({});
 

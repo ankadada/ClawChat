@@ -1,0 +1,560 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:ui' as ui;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/widgets.dart';
+import 'package:webview_flutter/webview_flutter.dart';
+
+/// Abstraction over the live browser surface so [BrowserService] and
+/// [BrowserTool] can be thoroughly tested on the host VM without a real
+/// Android WebView implementation.
+abstract class BrowserBackend {
+  Future<void> loadUrl(String url, {Duration timeout});
+  Future<Object?> runJavaScriptReturningResult(String javaScript);
+  Future<void> goBack();
+  Future<void> goForward();
+  Future<void> reload();
+  Future<String?> currentUrl();
+  Future<String?> title();
+  Future<Uint8List?> captureScreenshot();
+  void dispose();
+}
+
+/// Default WebView-backed implementation using `webview_flutter`.
+class WebViewBrowserBackend implements BrowserBackend {
+  WebViewBrowserBackend({
+    required this.onStateChanged,
+    required this.repaintBoundaryKey,
+  });
+
+  final void Function({
+    String? url,
+    String? title,
+    bool? loading,
+    String? error,
+  }) onStateChanged;
+  final GlobalKey repaintBoundaryKey;
+
+  WebViewController? _controller;
+  Completer<void>? _loadCompleter;
+  bool _disposed = false;
+
+  WebViewController get controller {
+    final existing = _controller;
+    if (existing != null) return existing;
+    final ctrl = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onPageStarted: (url) {
+            onStateChanged(url: url, loading: true, error: null);
+          },
+          onPageFinished: (url) async {
+            String? pageTitle;
+            try {
+              pageTitle = await _controller?.getTitle();
+            } catch (_) {}
+            onStateChanged(url: url, title: pageTitle, loading: false);
+            _completeLoad();
+          },
+          onWebResourceError: (error) {
+            if (error.isForMainFrame == true) {
+              onStateChanged(loading: false, error: error.description);
+              _completeLoad(
+                StateError('Page load failed: ${error.description}'),
+              );
+            }
+          },
+        ),
+      );
+    _controller = ctrl;
+    return ctrl;
+  }
+
+  void _completeLoad([Object? error]) {
+    final completer = _loadCompleter;
+    _loadCompleter = null;
+    if (completer == null || completer.isCompleted) return;
+    if (error != null) {
+      completer.completeError(error);
+    } else {
+      completer.complete();
+    }
+  }
+
+  @override
+  Future<void> loadUrl(
+    String url, {
+    Duration timeout = const Duration(seconds: 25),
+  }) async {
+    if (_disposed) throw StateError('Browser backend disposed');
+    // Cancel any previous pending load waiter cleanly.
+    _completeLoad();
+    final completer = Completer<void>();
+    _loadCompleter = completer;
+
+    final ctrl = controller;
+    onStateChanged(url: url, loading: true, error: null);
+    await ctrl.loadRequest(Uri.parse(url));
+
+    try {
+      await completer.future.timeout(timeout);
+    } on TimeoutException {
+      // Partial page load is still usable for inspection; clear loading state.
+      if (identical(_loadCompleter, completer)) {
+        _loadCompleter = null;
+      }
+      onStateChanged(loading: false);
+    }
+  }
+
+  @override
+  Future<Object?> runJavaScriptReturningResult(String javaScript) async {
+    if (_disposed) throw StateError('Browser backend disposed');
+    return controller.runJavaScriptReturningResult(javaScript);
+  }
+
+  @override
+  Future<void> goBack() async {
+    if (_disposed) return;
+    if (await controller.canGoBack()) {
+      await controller.goBack();
+    }
+  }
+
+  @override
+  Future<void> goForward() async {
+    if (_disposed) return;
+    if (await controller.canGoForward()) {
+      await controller.goForward();
+    }
+  }
+
+  @override
+  Future<void> reload() async {
+    if (_disposed) return;
+    await controller.reload();
+  }
+
+  @override
+  Future<String?> currentUrl() async {
+    if (_disposed || _controller == null) return null;
+    return _controller!.currentUrl();
+  }
+
+  @override
+  Future<String?> title() async {
+    if (_disposed || _controller == null) return null;
+    return _controller!.getTitle();
+  }
+
+  @override
+  Future<Uint8List?> captureScreenshot() async {
+    final ctx = repaintBoundaryKey.currentContext;
+    if (ctx == null) return null;
+    final boundary = ctx.findRenderObject();
+    if (boundary is! RenderRepaintBoundary) return null;
+    final image = await boundary.toImage(pixelRatio: 1.5);
+    try {
+      final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+      return byteData?.buffer.asUint8List();
+    } finally {
+      image.dispose();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _completeLoad(StateError('Browser disposed'));
+    _controller = null;
+  }
+}
+
+/// Shared live WebView browser service used by both [BrowserTool] and the
+/// interactive [BrowserScreen] so the user can watch or take over at any time.
+class BrowserService extends ChangeNotifier {
+  static final BrowserService instance = BrowserService();
+
+  BrowserService({BrowserBackend? backend}) : _injectedBackend = backend;
+
+  final BrowserBackend? _injectedBackend;
+  WebViewBrowserBackend? _webViewBackend;
+  final GlobalKey repaintBoundaryKey = GlobalKey();
+
+  String _currentUrl = '';
+  String _pageTitle = '';
+  bool _isLoading = false;
+  String? _lastError;
+  String _lastAction = '';
+  bool _hasSession = false;
+
+  String get currentUrl => _currentUrl;
+  String get pageTitle => _pageTitle;
+  bool get isLoading => _isLoading;
+  String? get lastError => _lastError;
+  String get lastAction => _lastAction;
+  bool get hasSession => _hasSession;
+
+  BrowserBackend get _backend {
+    if (_injectedBackend != null) return _injectedBackend;
+    return _webViewBackend ??= WebViewBrowserBackend(
+      repaintBoundaryKey: repaintBoundaryKey,
+      onStateChanged: _handleStateUpdate,
+    );
+  }
+
+  /// Exposes the underlying [WebViewController] for rendering inside
+  /// [BrowserScreen] or a hidden offstage host in [ChatScreen].
+  WebViewController get webViewController {
+    final backend = _backend;
+    if (backend is WebViewBrowserBackend) {
+      return backend.controller;
+    }
+    throw StateError('WebViewController unavailable on injected test backend');
+  }
+
+  void _handleStateUpdate({
+    String? url,
+    String? title,
+    bool? loading,
+    String? error,
+  }) {
+    if (url != null) _currentUrl = url;
+    if (title != null) _pageTitle = title;
+    if (loading != null) _isLoading = loading;
+    _lastError = error;
+    notifyListeners();
+  }
+
+  static String? validateUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return 'URL is empty.';
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme) {
+      return 'Invalid URL: include https:// or http:// scheme.';
+    }
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') {
+      return 'Blocked URL scheme "$scheme": only http:// and https:// are allowed.';
+    }
+    if (uri.host.isEmpty) {
+      return 'Invalid URL: missing host.';
+    }
+    return null;
+  }
+
+  Future<Map<String, dynamic>> open(String rawUrl) async {
+    final err = validateUrl(rawUrl);
+    if (err != null) {
+      return {'ok': false, 'error': err};
+    }
+    final url = rawUrl.trim();
+    _hasSession = true;
+    _lastAction = 'open $url';
+    notifyListeners();
+
+    await _backend.loadUrl(url);
+    _currentUrl = await _backend.currentUrl() ?? url;
+    _pageTitle = await _backend.title() ?? _pageTitle;
+    notifyListeners();
+
+    return {
+      'ok': true,
+      'url': _currentUrl,
+      'title': _pageTitle,
+    };
+  }
+
+  /// Extracts page metadata, visible text excerpt, and numbered interactive
+  /// elements `[1..60]` tagged with `data-claw-ref` for reliable click/type.
+  Future<Map<String, dynamic>> snapshot({int maxTextChars = 6000}) async {
+    if (!_hasSession) {
+      return {
+        'ok': false,
+        'error': 'No page loaded yet. Call browser with action="open" first.',
+      };
+    }
+    _lastAction = 'snapshot';
+    notifyListeners();
+
+    final boundedText = maxTextChars.clamp(500, 12000);
+    final js = '''
+(function() {
+  try {
+    var selector = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [contenteditable="true"]';
+    var nodes = Array.prototype.slice.call(document.querySelectorAll(selector));
+    var elements = [];
+    var idx = 0;
+    for (var i = 0; i < nodes.length && elements.length < 60; i++) {
+      var el = nodes[i];
+      var rect = el.getBoundingClientRect();
+      var style = window.getComputedStyle(el);
+      if (!rect || rect.width < 2 || rect.height < 2) continue;
+      if (style.visibility === 'hidden' || style.display === 'none' || style.opacity === '0') continue;
+      idx++;
+      el.setAttribute('data-claw-ref', String(idx));
+      var tag = el.tagName.toLowerCase();
+      var type = el.getAttribute('type') || '';
+      var label = (el.innerText || el.value || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim();
+      if (label.length > 80) label = label.slice(0, 80) + '...';
+      var href = tag === 'a' ? (el.href || '') : '';
+      if (href.length > 120) href = href.slice(0, 120) + '...';
+      elements.push({
+        ref: idx,
+        tag: tag,
+        type: type,
+        label: label,
+        href: href
+      });
+    }
+    var bodyText = (document.body && document.body.innerText ? document.body.innerText : '').replace(/\\n{3,}/g, '\\n\\n').trim();
+    if (bodyText.length > $boundedText) {
+      bodyText = bodyText.slice(0, $boundedText) + '\\n... [truncated]';
+    }
+    return JSON.stringify({
+      ok: true,
+      url: location.href,
+      title: document.title || '',
+      scrollY: Math.round(window.scrollY || 0),
+      scrollHeight: Math.round((document.documentElement && document.documentElement.scrollHeight) || 0),
+      elements: elements,
+      text: bodyText
+    });
+  } catch (e) {
+    return JSON.stringify({ ok: false, error: String(e) });
+  }
+})();
+''';
+    final decoded = await _evalJson(js);
+    if (decoded['url'] is String) _currentUrl = decoded['url'] as String;
+    if (decoded['title'] is String) _pageTitle = decoded['title'] as String;
+    notifyListeners();
+    return decoded;
+  }
+
+  Future<Map<String, dynamic>> click({int? ref, String? selector}) async {
+    if (!_hasSession) {
+      return {'ok': false, 'error': 'No page loaded yet.'};
+    }
+    if (ref == null && (selector == null || selector.trim().isEmpty)) {
+      return {'ok': false, 'error': 'Provide either "ref" or "selector".'};
+    }
+    _lastAction = ref != null ? 'click [$ref]' : 'click $selector';
+    notifyListeners();
+
+    final targetExpr = ref != null
+        ? 'document.querySelector(\'[data-claw-ref="$ref"]\')'
+        : 'document.querySelector(${jsonEncode(selector!.trim())})';
+
+    final js = '''
+(function() {
+  try {
+    var el = $targetExpr;
+    if (!el) return JSON.stringify({ ok: false, error: 'Element not found.' });
+    el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    el.focus && el.focus();
+    el.click();
+    return JSON.stringify({
+      ok: true,
+      tag: el.tagName.toLowerCase(),
+      text: (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().slice(0, 80),
+      url: location.href
+    });
+  } catch (e) {
+    return JSON.stringify({ ok: false, error: String(e) });
+  }
+})();
+''';
+    final res = await _evalJson(js);
+    // Give SPA/navigation a brief settle window.
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    _currentUrl = await _backend.currentUrl() ?? _currentUrl;
+    _pageTitle = await _backend.title() ?? _pageTitle;
+    notifyListeners();
+    return res;
+  }
+
+  Future<Map<String, dynamic>> typeText({
+    required String text,
+    int? ref,
+    String? selector,
+    bool submit = false,
+  }) async {
+    if (!_hasSession) {
+      return {'ok': false, 'error': 'No page loaded yet.'};
+    }
+    if (ref == null && (selector == null || selector.trim().isEmpty)) {
+      return {'ok': false, 'error': 'Provide either "ref" or "selector".'};
+    }
+    _lastAction = ref != null ? 'type into [$ref]' : 'type into $selector';
+    notifyListeners();
+
+    final targetExpr = ref != null
+        ? 'document.querySelector(\'[data-claw-ref="$ref"]\')'
+        : 'document.querySelector(${jsonEncode(selector!.trim())})';
+    final encodedText = jsonEncode(text);
+
+    final js = '''
+(function() {
+  try {
+    var el = $targetExpr;
+    if (!el) return JSON.stringify({ ok: false, error: 'Input element not found.' });
+    el.scrollIntoView({ behavior: 'instant', block: 'center' });
+    el.focus();
+    var value = $encodedText;
+    if (el.isContentEditable) {
+      el.innerText = value;
+    } else {
+      var proto = el.tagName === 'TEXTAREA'
+          ? window.HTMLTextAreaElement.prototype
+          : window.HTMLInputElement.prototype;
+      var setter = Object.getOwnPropertyDescriptor(proto, 'value');
+      if (setter && setter.set) {
+        setter.set.call(el, value);
+      } else {
+        el.value = value;
+      }
+    }
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    if (${submit ? 'true' : 'false'}) {
+      var ev = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true });
+      el.dispatchEvent(ev);
+      if (el.form && el.form.requestSubmit) {
+        el.form.requestSubmit();
+      } else if (el.form && el.form.submit) {
+        el.form.submit();
+      }
+    }
+    return JSON.stringify({ ok: true, length: value.length, submitted: ${submit ? 'true' : 'false'} });
+  } catch (e) {
+    return JSON.stringify({ ok: false, error: String(e) });
+  }
+})();
+''';
+    return _evalJson(js);
+  }
+
+  Future<Map<String, dynamic>> scroll({
+    String direction = 'down',
+    int amount = 600,
+  }) async {
+    if (!_hasSession) {
+      return {'ok': false, 'error': 'No page loaded yet.'};
+    }
+    final px = amount.clamp(100, 4000);
+    _lastAction = 'scroll $direction';
+    notifyListeners();
+
+    final String scrollStmt;
+    switch (direction.toLowerCase()) {
+      case 'up':
+        scrollStmt = 'window.scrollBy(0, -$px);';
+      case 'top':
+        scrollStmt = 'window.scrollTo(0, 0);';
+      case 'bottom':
+        scrollStmt = 'window.scrollTo(0, document.documentElement.scrollHeight);';
+      default:
+        scrollStmt = 'window.scrollBy(0, $px);';
+    }
+
+    final js = '''
+(function() {
+  $scrollStmt
+  return JSON.stringify({
+    ok: true,
+    scrollY: Math.round(window.scrollY || 0),
+    scrollHeight: Math.round((document.documentElement && document.documentElement.scrollHeight) || 0)
+  });
+})();
+''';
+    return _evalJson(js);
+  }
+
+  Future<Map<String, dynamic>> navigate(String direction) async {
+    if (!_hasSession) {
+      return {'ok': false, 'error': 'No page loaded yet.'};
+    }
+    _lastAction = direction;
+    notifyListeners();
+    switch (direction) {
+      case 'back':
+        await _backend.goBack();
+      case 'forward':
+        await _backend.goForward();
+      case 'reload':
+        await _backend.reload();
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 350));
+    _currentUrl = await _backend.currentUrl() ?? _currentUrl;
+    _pageTitle = await _backend.title() ?? _pageTitle;
+    notifyListeners();
+    return {'ok': true, 'url': _currentUrl, 'title': _pageTitle};
+  }
+
+  Future<Map<String, dynamic>> evalJs(String script) async {
+    if (!_hasSession) {
+      return {'ok': false, 'error': 'No page loaded yet.'};
+    }
+    final trimmed = script.trim();
+    if (trimmed.isEmpty) {
+      return {'ok': false, 'error': 'script is empty.'};
+    }
+    _lastAction = 'eval_js';
+    notifyListeners();
+
+    final js = '''
+(function() {
+  try {
+    var result = (function() { $trimmed })();
+    var str = typeof result === 'string' ? result : JSON.stringify(result);
+    if (str && str.length > 4000) str = str.slice(0, 4000) + '... [truncated]';
+    return JSON.stringify({ ok: true, result: str === undefined ? 'undefined' : str });
+  } catch (e) {
+    return JSON.stringify({ ok: false, error: String(e) });
+  }
+})();
+''';
+    return _evalJson(js);
+  }
+
+  Future<Uint8List?> screenshot() async {
+    if (!_hasSession) return null;
+    _lastAction = 'screenshot';
+    notifyListeners();
+    return _backend.captureScreenshot();
+  }
+
+  Future<Map<String, dynamic>> _evalJson(String js) async {
+    final raw = await _backend.runJavaScriptReturningResult(js);
+    if (raw == null) {
+      return {'ok': false, 'error': 'Empty JS evaluation result.'};
+    }
+    String str = raw.toString();
+    // Android WebView wraps string results in JSON quotes.
+    if (str.startsWith('"') && str.endsWith('"')) {
+      try {
+        final unwrapped = jsonDecode(str);
+        if (unwrapped is String) str = unwrapped;
+      } catch (_) {}
+    }
+    try {
+      final decoded = jsonDecode(str);
+      if (decoded is Map) {
+        return Map<String, dynamic>.from(decoded);
+      }
+      return {'ok': true, 'result': decoded};
+    } catch (_) {
+      return {'ok': true, 'result': str};
+    }
+  }
+
+  @override
+  void dispose() {
+    _webViewBackend?.dispose();
+    super.dispose();
+  }
+}

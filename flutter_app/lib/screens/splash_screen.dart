@@ -1,11 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/cupertino.dart';
+import 'package:provider/provider.dart';
+
+import '../app.dart';
+import '../providers/chat_provider.dart';
 import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
-import '../app.dart';
-import 'setup_wizard_screen.dart';
 import 'onboarding_screen.dart';
-import '../l10n/app_strings.dart';
 
 class SplashScreen extends StatefulWidget {
   const SplashScreen({super.key});
@@ -14,163 +14,84 @@ class SplashScreen extends StatefulWidget {
   State<SplashScreen> createState() => _SplashScreenState();
 }
 
-class _SplashScreenState extends State<SplashScreen>
-    with SingleTickerProviderStateMixin {
-  final _prefs = PreferencesService();
-  String _status = AppStrings.splashLoading;
-  bool _checking = false;
-  late final AnimationController _fadeController;
-  late final CurvedAnimation _fadeAnimation;
-
+class _SplashScreenState extends State<SplashScreen> {
   @override
   void initState() {
     super.initState();
-    _fadeController = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 800),
-    );
-    _fadeAnimation = CurvedAnimation(
-      parent: _fadeController,
-      curve: Curves.easeOut,
-    );
-    _fadeController.forward();
-    _checkAndRoute();
+    _boot();
   }
 
-  @override
-  void dispose() {
-    _fadeAnimation.dispose();
-    _fadeController.dispose();
-    super.dispose();
-  }
+  Future<void> _boot() async {
+    final provider = context.read<ChatProvider>();
+    await provider.init();
 
-  Future<void> _checkAndRoute() async {
-    if (_checking) return;
-    _checking = true;
-    await Future.delayed(const Duration(milliseconds: 500));
-
+    bool bootstrapped = false;
     try {
-      if (!mounted) return;
-      setState(() => _status = AppStrings.checkingSetupStatus);
-
-      try {
-        await NativeBridge.setupDirs();
-      } catch (_) {
-        // Best-effort: dirs may already exist
-      }
-      try {
-        await NativeBridge.writeResolv();
-      } catch (_) {
-        // Best-effort: resolv.conf may already be configured
-      }
-
-      await _prefs.init();
-
-      bool setupComplete;
-      try {
-        setupComplete = await NativeBridge.isBootstrapComplete();
-      } catch (_) {
-        setupComplete = false;
-      }
-
-      if (!mounted) return;
-
-      if (setupComplete) {
-        // If setup is done but API key missing, send to onboarding
-        final apiKey = _prefs.apiKey;
-        if (apiKey == null || apiKey.isEmpty) {
-          Navigator.of(context).pushReplacement(
-            CupertinoPageRoute(builder: (_) => const OnboardingScreen()),
-          );
-        } else {
-          Navigator.of(context).pushReplacement(
-            CupertinoPageRoute(builder: (_) => const ResponsiveShell()),
-          );
-        }
-      } else {
-        Navigator.of(context).pushReplacement(
-          CupertinoPageRoute(builder: (_) => const SetupWizardScreen()),
-        );
-      }
+      bootstrapped = await NativeBridge.isBootstrapComplete();
     } catch (_) {
-      if (mounted) {
-        setState(() {
-          _checking = false;
-          _status = AppStrings.setupStatusUnavailable;
-        });
-      }
+      bootstrapped = true;
     }
+
+    final prefs = PreferencesService();
+    final needsOnboarding = !bootstrapped ||
+        (!prefs.setupComplete && prefs.activeProfile.apiKey.trim().isEmpty);
+
+    if (!mounted) return;
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(
+        builder: (_) => needsOnboarding
+            ? OnboardingScreen(initiallyBootstrapped: bootstrapped)
+            : const ResponsiveHomeShell(),
+      ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
-    final hasError = _status == AppStrings.setupStatusUnavailable;
+    final cs = Theme.of(context).colorScheme;
     return Scaffold(
       body: Center(
-        child: FadeTransition(
-          opacity: _fadeAnimation,
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Image.asset(
-                'assets/ic_launcher.png',
-                width: 80,
-                height: 80,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 68,
+              height: 68,
+              decoration: BoxDecoration(
+                color: cs.primary.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(20),
               ),
-              const SizedBox(height: 24),
-              Text(
-                AppStrings.appName,
-                style: TextStyle(
-                  fontSize: 28,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.2,
-                  color: Theme.of(context).colorScheme.onSurface,
-                ),
+              child: Icon(
+                Icons.terminal_rounded,
+                size: 34,
+                color: cs.primary,
               ),
-              const SizedBox(height: 8),
-              Text(
-                AppStrings.tagline,
-                style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                      color: Theme.of(context).colorScheme.onSurfaceVariant,
-                    ),
-              ),
-              const SizedBox(height: 32),
-              if (hasError) ...[
-                Icon(
-                  Icons.error_outline,
-                  size: 48,
-                  color: Theme.of(context).colorScheme.error,
-                ),
-                const SizedBox(height: 16),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 32),
-                  child: Text(
-                    _status,
-                    textAlign: TextAlign.center,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(context).colorScheme.error,
-                        ),
+            ),
+            const SizedBox(height: 18),
+            Text(
+              'ClawChat',
+              style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    letterSpacing: -0.4,
                   ),
-                ),
-                const SizedBox(height: 16),
-                FilledButton.icon(
-                  onPressed: () {
-                    setState(() => _status = AppStrings.splashLoading);
-                    _checkAndRoute();
-                  },
-                  icon: const Icon(Icons.refresh),
-                  label: const Text(AppStrings.retry),
-                ),
-              ] else ...[
-                const CircularProgressIndicator(),
-                const SizedBox(height: 16),
-                Text(
-                  _status,
-                  style: Theme.of(context).textTheme.bodySmall,
-                ),
-              ],
-            ],
-          ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Pocket AI Agent',
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                    color: AppColors.mutedText,
+                  ),
+            ),
+            const SizedBox(height: 24),
+            SizedBox(
+              width: 22,
+              height: 22,
+              child: CircularProgressIndicator(
+                strokeWidth: 2.2,
+                color: cs.primary,
+              ),
+            ),
+          ],
         ),
       ),
     );

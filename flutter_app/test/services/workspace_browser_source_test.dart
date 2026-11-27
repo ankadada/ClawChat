@@ -94,26 +94,6 @@ void main() {
     expect(bootstrap, isNot(contains('Files.deleteIfExists(target)')));
   });
 
-  test('file actions follow the workspace the session belongs to', () {
-    // The browser and the share default must resolve the session's workspace
-    // instead of waiting on the globally active one.
-    expect(chat, contains('provider.workspaceForSession('));
-    expect(
-      chat,
-      contains('WorkspaceBrowserScreen(workspace: workspace)'),
-    );
-    expect(
-      chat,
-      contains(
-        'provider.workspaceForSession(provider.currentSession?.workspaceId).id',
-      ),
-    );
-    // The empty state names that workspace before the first message.
-    expect(chat, contains("'当前工作区'"));
-    // Sending a file reference only fills the composer; the user still sends.
-    expect(chat, contains('已把文件路径放进输入框；确认内容后再发送'));
-  });
-
   test('a save creates its destination directory through the broker', () {
     // The documented save destination lives in <workspace>/shared, which a
     // fresh workspace does not have: the chain below creates it descriptor-
@@ -179,10 +159,8 @@ void main() {
   });
 
   test('the chat screen reaches the browser without sending anything', () {
-    expect(chat, contains("id: 'workspace_files'"));
     expect(chat, contains('WorkspaceBrowserScreen('));
     expect(chat, contains('provider.activeWorkspace'));
-    expect(chat, contains('_inputController.text ='));
   });
 }
 

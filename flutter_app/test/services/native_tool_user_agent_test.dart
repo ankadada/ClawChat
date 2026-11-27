@@ -1,15 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 
 import 'package:clawchat/services/app_http.dart';
 import 'package:clawchat/services/bootstrap_service.dart';
 import 'package:clawchat/services/preferences_service.dart';
-import 'package:clawchat/services/tools/image_gen_tool.dart';
 import 'package:clawchat/services/tools/web_fetch_tool.dart';
 import 'package:clawchat/services/tools/web_search_tool.dart';
-import 'package:clawchat/services/tts_service.dart';
-import 'package:clawchat/services/whisper_service.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -118,63 +114,6 @@ void main() {
     } finally {
       client.close();
       await server.close(force: true);
-    }
-  });
-
-  test('Image generation uses the fixed product UA', () async {
-    final exchange = await _serveOnce(
-      responseBody: jsonEncode({
-        'data': [
-          {'url': 'https://example.invalid/image.png'},
-        ],
-      }),
-      run: (uri) async {
-        prefs.baseUrl = uri.origin;
-        return ImageGenTool(prefs).execute({'prompt': 'dummy'});
-      },
-    );
-
-    expect(exchange.headers.value(HttpHeaders.userAgentHeader), fixedUserAgent);
-  });
-
-  test('TTS API uses the fixed product UA', () async {
-    final exchange = await _serveOnce(
-      statusCode: HttpStatus.internalServerError,
-      responseBody: 'expected test failure',
-      run: (uri) async {
-        prefs.baseUrl = uri.origin;
-        return TtsService().speakViaApiForTesting(
-          'dummy text',
-          'dummy-model',
-          prefs,
-        );
-      },
-    );
-
-    expect(exchange.headers.value(HttpHeaders.userAgentHeader), fixedUserAgent);
-  });
-
-  test('Whisper multipart upload uses the fixed product UA', () async {
-    final directory = await Directory.systemTemp.createTemp('clawchat-ua-');
-    final audio = File('${directory.path}/sample.m4a');
-    await audio.writeAsBytes(List<int>.filled(128, 0));
-    try {
-      final exchange = await _serveOnce(
-        responseBody: jsonEncode({'text': 'ok'}),
-        run: (uri) => WhisperService().transcribeFileForTesting(
-          file: audio,
-          apiKey: 'dummy-key',
-          model: 'dummy-model',
-          baseUrl: uri.origin,
-        ),
-      );
-
-      expect(
-          exchange.headers.value(HttpHeaders.userAgentHeader), fixedUserAgent);
-      expect(await audio.exists(), isFalse);
-    } finally {
-      if (await audio.exists()) await audio.delete();
-      await directory.delete();
     }
   });
 

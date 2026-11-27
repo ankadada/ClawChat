@@ -1559,8 +1559,8 @@ class MainActivity : FlutterActivity() {
                         result.error("INVALID_ARGS", "action required", null)
                     } else if (action in setOf("callPhone", "sendSms") && !allowed) {
                         result.error("DISABLED", "Action $action is disabled by user setting", null)
-                    } else if (action in setOf("listCalendarEvents", "listContacts", "insertCalendarEvent", "sendSms", "listSms", "getSms")) {
-                        // Content provider queries run off the main thread
+                    } else if (action in setOf("listCalendarEvents", "listContacts", "insertCalendarEvent", "sendSms", "listSms", "getSms", "listInstalledApps", "readClipboard", "writeClipboard")) {
+                        // Content provider / package queries run off the main thread
                         Thread {
                             try {
                                 val data = phoneIntentManager.dispatch(action, params)
@@ -1575,6 +1575,34 @@ class MainActivity : FlutterActivity() {
                         } catch (e: Exception) {
                             result.error("PHONE_INTENT_ERROR", e.message, null)
                         }
+                    }
+                }
+                "isAccessibilityServiceEnabled" -> {
+                    result.success(ClawAccessibilityService.isRunning())
+                }
+                "openAccessibilitySettings" -> {
+                    try {
+                        val intent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("ACCESSIBILITY_SETTINGS_ERROR", e.message, null)
+                    }
+                }
+                "accessibilityAction" -> {
+                    val action = call.argument<String>("action")
+                    @Suppress("UNCHECKED_CAST")
+                    val params = (call.argument<Map<String, Any?>>("params") ?: emptyMap())
+                    if (action.isNullOrBlank()) {
+                        result.error("INVALID_ARGS", "action required", null)
+                    } else {
+                        // Run off main thread so gesture callbacks can settle on main looper.
+                        Thread {
+                            val data = ClawAccessibilityService.dispatch(action, params)
+                            safeRunOnUiThread { result.success(data) }
+                        }.apply { isDaemon = true }.start()
                     }
                 }
                 "hasAudioPermission" -> {

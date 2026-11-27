@@ -14,6 +14,8 @@ const Set<String> untrustedResultToolNames = {
   'phone_read',
   'web_fetch',
   'web_search',
+  'browser',
+  'android_ui',
 };
 
 bool isUntrustedResultTool(String toolName) =>

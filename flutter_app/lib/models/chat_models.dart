@@ -1,6 +1,5 @@
 import 'package:uuid/uuid.dart';
 
-import 'structured_result.dart';
 import 'workspace_import_receipt.dart';
 import '../services/tool_result_images.dart';
 
@@ -599,14 +598,12 @@ class ChatSession {
   String? systemPrompt; // null = use global default
   String? folder; // null = ungrouped
   String? modelGroupId; // null = use active provider profile
-  String? remoteAgentConnectorId; // explicit per-session external opt-in
   /// Workspace this session is attached to. Null keeps the pre-workspace
   /// behaviour: the session follows whichever workspace is active.
   String? workspaceId;
   ContextSummary? contextSummary;
   AgentRunRecoveryMarker? inFlightAgentRun;
   final List<WorkspaceImportReceipt> pendingWorkspaceImports;
-  final List<StructuredActionReceipt> structuredActionReceipts;
 
   ChatSession({
     required this.id,
@@ -620,17 +617,14 @@ class ChatSession {
     this.systemPrompt,
     this.folder,
     this.modelGroupId,
-    this.remoteAgentConnectorId,
     this.workspaceId,
     this.contextSummary,
     this.inFlightAgentRun,
     List<WorkspaceImportReceipt>? pendingWorkspaceImports,
-    List<StructuredActionReceipt>? structuredActionReceipts,
   })  : createdAt = createdAt ?? DateTime.now(),
         updatedAt = updatedAt ?? DateTime.now(),
         messages = messages ?? [],
-        pendingWorkspaceImports = pendingWorkspaceImports ?? [],
-        structuredActionReceipts = structuredActionReceipts ?? [];
+        pendingWorkspaceImports = pendingWorkspaceImports ?? [];
 
   void autoTitle() {
     final firstUserMsg = messages.where((m) => m.role == 'user').firstOrNull;
@@ -664,18 +658,12 @@ class ChatSession {
         if (systemPrompt != null) 'systemPrompt': systemPrompt,
         if (folder != null) 'folder': folder,
         if (modelGroupId != null) 'modelGroupId': modelGroupId,
-        if (remoteAgentConnectorId != null)
-          'remoteAgentConnectorId': remoteAgentConnectorId,
         if (workspaceId != null) 'workspaceId': workspaceId,
         if (contextSummary != null) 'contextSummary': contextSummary!.toJson(),
         if (inFlightAgentRun != null)
           'inFlightAgentRun': inFlightAgentRun!.toJson(),
         if (pendingWorkspaceImports.isNotEmpty)
           'pendingWorkspaceImports': pendingWorkspaceImports
-              .map((receipt) => receipt.toJson())
-              .toList(),
-        if (structuredActionReceipts.isNotEmpty)
-          'structuredActionReceipts': structuredActionReceipts
               .map((receipt) => receipt.toJson())
               .toList(),
       };
@@ -686,12 +674,6 @@ class ChatSession {
     final messages = (json['messages'] as List)
         .map((message) => ChatMessage.fromJson(message))
         .toList();
-    final parsedStructuredActionReceipts =
-        _parseStructuredActionReceipts(json['structuredActionReceipts']);
-    _validateStructuredResultOwnership(
-      messages,
-      parsedStructuredActionReceipts,
-    );
     return ChatSession(
       id: _sanitizeId(json['id']?.toString()),
       title: json['title'] as String? ?? '新对话',
@@ -706,8 +688,6 @@ class ChatSession {
       systemPrompt: json['systemPrompt'] as String?,
       folder: json['folder'] as String?,
       modelGroupId: json['modelGroupId'] as String?,
-      remoteAgentConnectorId:
-          _sanitizeOptionalId(json['remoteAgentConnectorId']),
       workspaceId: _sanitizeOptionalId(json['workspaceId']),
       contextSummary: rawSummary is Map
           ? ContextSummary.fromJson(Map<String, dynamic>.from(rawSummary))
@@ -719,7 +699,6 @@ class ChatSession {
           : null,
       pendingWorkspaceImports:
           _parsePendingWorkspaceImports(json['pendingWorkspaceImports']),
-      structuredActionReceipts: parsedStructuredActionReceipts,
     );
   }
 
@@ -745,14 +724,12 @@ class ChatSession {
     String? systemPrompt,
     String? folder,
     String? modelGroupId,
-    String? remoteAgentConnectorId,
+    String? workspaceId,
     ContextSummary? contextSummary,
     AgentRunRecoveryMarker? inFlightAgentRun,
     List<WorkspaceImportReceipt>? pendingWorkspaceImports,
-    List<StructuredActionReceipt>? structuredActionReceipts,
     bool clearFolder = false,
     bool clearModelGroup = false,
-    bool clearRemoteAgentConnector = false,
     bool clearContextSummary = false,
     bool clearInFlightAgentRun = false,
   }) {
@@ -769,9 +746,7 @@ class ChatSession {
       folder: clearFolder ? null : (folder ?? this.folder),
       modelGroupId:
           clearModelGroup ? null : (modelGroupId ?? this.modelGroupId),
-      remoteAgentConnectorId: clearRemoteAgentConnector
-          ? null
-          : (remoteAgentConnectorId ?? this.remoteAgentConnectorId),
+      workspaceId: workspaceId ?? this.workspaceId,
       contextSummary:
           clearContextSummary ? null : (contextSummary ?? this.contextSummary),
       inFlightAgentRun: clearInFlightAgentRun
@@ -779,8 +754,6 @@ class ChatSession {
           : (inFlightAgentRun ?? this.inFlightAgentRun),
       pendingWorkspaceImports:
           pendingWorkspaceImports ?? this.pendingWorkspaceImports,
-      structuredActionReceipts:
-          structuredActionReceipts ?? this.structuredActionReceipts,
     );
   }
 
@@ -808,54 +781,6 @@ class ChatSession {
       receipts.add(receipt);
     }
     return receipts;
-  }
-
-  static List<StructuredActionReceipt> _parseStructuredActionReceipts(
-    Object? raw,
-  ) {
-    if (raw == null) return [];
-    if (raw is! List || raw.length > 256) {
-      throw const FormatException('Invalid structured action receipts.');
-    }
-    final receipts = <StructuredActionReceipt>[];
-    final operationIds = <String>{};
-    for (final item in raw) {
-      if (item is! Map ||
-          !operationIds.add(item['operationId']?.toString() ?? '')) {
-        throw const FormatException('Invalid structured action receipt.');
-      }
-      final receipt = StructuredActionReceipt.fromJson(
-        Map<String, dynamic>.from(item),
-      );
-      receipts.add(receipt.reconcileAfterRestart());
-    }
-    return receipts;
-  }
-
-  static void _validateStructuredResultOwnership(
-    List<ChatMessage> messages,
-    List<StructuredActionReceipt> receipts,
-  ) {
-    final results = <String, StructuredResultContent>{};
-    for (final message in messages) {
-      for (final content in message.content) {
-        if (content is! StructuredResultContent || content.isInvalid) continue;
-        if (results.containsKey(content.document.resultId)) {
-          throw const FormatException('Duplicate structured result ID.');
-        }
-        results[content.document.resultId] = content;
-      }
-    }
-    for (final receipt in receipts) {
-      final result = results[receipt.resultId];
-      final action = result?.actionById(receipt.actionId);
-      if (action == null ||
-          action.kind != receipt.actionKind ||
-          structuredActionInputDigest(action) != receipt.canonicalInputDigest) {
-        throw const FormatException(
-            'Structured receipt does not match result.');
-      }
-    }
   }
 }
 
@@ -1084,12 +1009,9 @@ class ChatMessage {
             .where((reasoning) => reasoning.isNotEmpty)
             .join('\n')
         : '';
-    final apiContent = content
-        .where((item) => item is! StructuredResultContent)
-        .toList(growable: false);
     final apiJson = {
       'role': role,
-      'content': apiContent.map((c) => c.toApiJson()).toList(),
+      'content': content.map((c) => c.toApiJson()).toList(),
     };
     if (reasoningContent.isNotEmpty) {
       apiJson['reasoning_content'] = reasoningContent;
@@ -1152,7 +1074,7 @@ class ChatMessage {
               case 'tool_result':
                 return ToolResultContent.fromToolResultJson(c);
               case 'structured_result':
-                return StructuredResultContent.fromJson(c);
+                return TextContent(c['documentJson']?.toString() ?? '');
               default:
                 return TextContent(c.toString());
             }
@@ -1535,93 +1457,6 @@ class ToolResultContent extends MessageContent {
         'is_error': isError,
         'trust': trust,
       };
-}
-
-class StructuredResultContent extends MessageContent {
-  final StructuredResultDocument document;
-  final bool isInvalid;
-  final String? invalidReasonCode;
-  final StructuredResultSkillProvenance? skillProvenance;
-  final String? toolUseId;
-
-  const StructuredResultContent({
-    required this.document,
-    this.isInvalid = false,
-    this.invalidReasonCode,
-    this.skillProvenance,
-    this.toolUseId,
-  });
-
-  factory StructuredResultContent.invalid([String? reasonCode]) {
-    return StructuredResultContent(
-      document: StructuredResultDocument.invalid(),
-      isInvalid: true,
-      invalidReasonCode: reasonCode,
-    );
-  }
-
-  factory StructuredResultContent.fromJson(Map<dynamic, dynamic> json) {
-    try {
-      final raw = json['documentJson'];
-      if (raw is! String) {
-        return StructuredResultContent.invalid('missing_document');
-      }
-      return StructuredResultContent(
-        document: StructuredResultDocument.parseJson(raw),
-        skillProvenance: json['skillProvenance'] == null
-            ? null
-            : StructuredResultSkillProvenance.fromJson(
-                json['skillProvenance'],
-              ),
-        toolUseId: _structuredToolUseId(json['toolUseId']),
-      );
-    } on StructuredResultParseException catch (error) {
-      return StructuredResultContent.invalid(error.reasonCode);
-    } on Object {
-      return StructuredResultContent.invalid('invalid_document');
-    }
-  }
-
-  String get projection => document.projection;
-
-  StructuredResultAction? actionById(String actionId) {
-    for (final block in document.blocks) {
-      if (block case StructuredActionListBlock(:final actions)) {
-        for (final action in actions) {
-          if (action.actionId == actionId) return action;
-        }
-      }
-    }
-    return null;
-  }
-
-  @override
-  Map<String, dynamic> toApiJson() => const <String, dynamic>{};
-
-  @override
-  Map<String, dynamic> toJson() => {
-        'type': 'structured_result',
-        'schemaVersion': 1,
-        if (!isInvalid) 'documentJson': document.canonicalJson,
-        if (skillProvenance != null)
-          'skillProvenance': skillProvenance!.toJson(),
-        if (toolUseId != null) 'toolUseId': toolUseId,
-        if (isInvalid) ...{
-          'invalid': true,
-          if (invalidReasonCode != null) 'reasonCode': invalidReasonCode,
-        },
-      };
-
-  static String? _structuredToolUseId(Object? raw) {
-    if (raw == null) return null;
-    if (raw is! String ||
-        raw.isEmpty ||
-        raw.length > 160 ||
-        !RegExp(r'^[A-Za-z0-9._:-]+$').hasMatch(raw)) {
-      throw const FormatException('invalid_structured_tool_use_id');
-    }
-    return raw;
-  }
 }
 
 class ToolResultPayload {

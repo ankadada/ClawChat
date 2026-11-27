@@ -84,14 +84,6 @@ void main() {
 
     expect(excludedPaths, contains('FlutterSharedPreferences.xml'));
     expect(includedPaths, isNot(contains('FlutterSharedPreferences.xml')));
-    expect(includedPaths, contains('app_flutter/clawchat_settings_backup.json'));
-    // The mirror never carries a credential key, and the only profile metadata
-    // it exports is the non-secret identity fields (no key, no base URL).
-    final mirror = read('lib/services/settings_backup_mirror.dart');
-    expect(mirror, contains('exportAllSettings()'));
-    expect(mirror, contains('exportProfileMetadata()'));
-    expect(mirror, isNot(contains('apiKey')));
-    expect(mirror, isNot(contains('envVars')));
 
     final preferences = read('lib/services/preferences_service.dart');
     final metadataStart =
@@ -153,7 +145,6 @@ void main() {
       '_keyApiKey',
       '_keyEnvVars',
       '_keyProviderProfiles',
-      '_keyMcpServers',
     ]) {
       expect(
         source,
@@ -163,7 +154,6 @@ void main() {
     }
     expect(source, contains('_secureStorage.write(key: _keyApiKey'));
     expect(source, contains('_secureStorage.read(key: _keyProviderProfiles)'));
-    expect(source, contains('_secureStorage.read(key: _keyMcpServers)'));
   });
 }
 

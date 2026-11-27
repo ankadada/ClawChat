@@ -3,7 +3,6 @@ import 'dart:io';
 
 import 'package:clawchat/services/app_http.dart';
 import 'package:clawchat/services/preferences_service.dart';
-import 'package:clawchat/services/tools/image_gen_tool.dart';
 import 'package:clawchat/services/tools/tool_registry.dart';
 import 'package:clawchat/services/tools/web_fetch_tool.dart';
 import 'package:clawchat/services/tools/web_search_tool.dart';
@@ -382,43 +381,6 @@ void main() {
       if (!releaseC.isCompleted) releaseC.complete();
       client.close();
       await server.close(force: true);
-    }
-  });
-
-  test('ImageGen aborts promptly but keeps dispatched POST outcome unknown',
-      () async {
-    final exchange = await _slowExchange();
-    final realClients = _RealHttpOverrides();
-    final client = AppHttpClient(
-      AppRuntimeInfo.forTesting(),
-      createNativeClient: () => realClients.createHttpClient(null),
-    );
-    prefs.baseUrl = 'http://127.0.0.1:${exchange.server.port}';
-    final signal = ToolCancellationSignal();
-    final future = ImageGenTool(
-      prefs,
-      httpClient: client,
-    ).executeResultWithOperationAndCancellation(
-      {'prompt': 'test prompt'},
-      operationId: 'image-operation',
-      cancellationSignal: signal,
-    );
-    try {
-      await exchange.started.future;
-      signal.cancel();
-
-      await expectLater(
-        future.timeout(const Duration(seconds: 1)),
-        throwsA(isA<ToolExecutionCancelledException>().having(
-          (error) => error.sideEffectsPrevented,
-          'sideEffectsPrevented',
-          isFalse,
-        )),
-      );
-    } finally {
-      exchange.release.complete();
-      client.close();
-      await exchange.server.close(force: true);
     }
   });
 }

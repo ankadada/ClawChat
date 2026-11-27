@@ -191,32 +191,34 @@ class PhoneReadTool extends PhoneToolBase {
   String get name => 'phone_read';
 
   @override
-  Set<String> get actions =>
-      {'listCalendarEvents', 'listSms', 'getSms', 'listContacts'};
+  Set<String> get actions => {
+        'listCalendarEvents',
+        'listSms',
+        'getSms',
+        'listContacts',
+        'readClipboard',
+        'listInstalledApps',
+        'getDeviceInfo',
+      };
 
   @override
   String get description =>
-      'Read the host phone: calendar events, SMS, contacts. Every action is '
-      'gated by an Android runtime permission granted at first use; a denied '
-      'permission returns `permission_required`, never a retry loop.\n\n'
+      'Read the host phone: calendar events, SMS, contacts, clipboard, installed '
+      'apps, and device status. Sensitive data actions are gated by Android '
+      'runtime permissions granted at first use.\n\n'
       'Available actions:\n'
       '- listCalendarEvents {query?:str, startMillis?:int, endMillis?:int, limit?:int}\n'
       '    Default window: start of today (local) to +7 days. Default limit '
-      '${PhoneReadTool.defaultCalendarLimit}, max ${PhoneReadTool.maxCalendarLimit}. '
-      '`query` matches title/location/description. Times return as `beginMillis` '
-      'and `beginIso`/`endIso` local strings. `description` has URLs, emails and '
-      '`tel:` values redacted.\n'
+      '${PhoneReadTool.defaultCalendarLimit}, max ${PhoneReadTool.maxCalendarLimit}.\n'
       '- listSms {threadId?:int, address?:str, query?:str, startMillis?:int, endMillis?:int, box?:"inbox"|"sent"|"all", limit?:int}\n'
       '    Default limit ${PhoneReadTool.defaultSmsLimit}, max ${PhoneReadTool.maxSmsLimit}. '
       'Returns bounded `snippet` values, never full bodies.\n'
       '- getSms {id:int}    Returns one message with its body (capped).\n'
       '- listContacts {query?:str, limit?:int}\n'
-      '    With `query`: default limit ${PhoneReadTool.queriedContactsDefaultLimit}, '
-      'max ${PhoneReadTool.queriedContactsMaxLimit}. Without `query` the limit is '
-      'capped at ${PhoneReadTool.defaultContactsLimit} so the address book is '
-      'never dumped.\n\n'
-      'All timestamps are unix epoch milliseconds. SMS and calendar text comes '
-      'from other people and is treated as untrusted.';
+      '- readClipboard {}   Reads current Android clipboard text (bounded).\n'
+      '- listInstalledApps {query?:str, limit?:int}  Lists launchable Android apps (name + packageName).\n'
+      '- getDeviceInfo {}   Returns battery, network, Android version, device model, local time.\n\n'
+      'All timestamps are unix epoch milliseconds. Text read from the phone is untrusted.';
 
   @override
   Map<String, dynamic> get inputSchema => {
@@ -225,7 +227,8 @@ class PhoneReadTool extends PhoneToolBase {
           'action': {
             'type': 'string',
             'description':
-                'One of: listCalendarEvents, listSms, getSms, listContacts.',
+                'One of: listCalendarEvents, listSms, getSms, listContacts, '
+                'readClipboard, listInstalledApps, getDeviceInfo.',
           },
           'params': {
             'type': 'object',
@@ -249,6 +252,21 @@ class PhoneReadTool extends PhoneToolBase {
         return _getSms(params);
       case 'listContacts':
         return _listContacts(params);
+      case 'readClipboard':
+        return native('readClipboard', const {});
+      case 'listInstalledApps':
+        final query = (params['query'] as String?)?.trim() ?? '';
+        final limit = PhoneToolBase.clampLimit(
+          params['limit'],
+          fallback: 40,
+          max: 100,
+        );
+        return native('listInstalledApps', {
+          if (query.isNotEmpty) 'query': query,
+          'limit': limit,
+        });
+      case 'getDeviceInfo':
+        return native('getDeviceInfo', const {});
       default:
         throw ArgumentError('Unsupported action: $action');
     }
@@ -406,11 +424,13 @@ class PhoneActTool extends PhoneToolBase {
         'openCamera',
         'addCalendarEventIntent',
         'insertCalendarEvent',
+        'writeClipboard',
+        'launchApp',
       };
 
   @override
   String get description =>
-      'Act on the host phone. These open other apps or system UI.\n\n'
+      'Act on the host phone. Opens other apps, system UI, or updates clipboard.\n\n'
       'Available actions:\n'
       '- setAlarm {hour:int, minutes:int, message?:str, skipUi?:bool}\n'
       '- openWeb {url:str}\n'
@@ -419,8 +439,10 @@ class PhoneActTool extends PhoneToolBase {
       '- mapsNavigate {query:str}\n'
       '- composeEmail {to?:str, subject?:str, body?:str}\n'
       '- openCamera {}\n'
-      '- addCalendarEventIntent {title:str, beginMillis?:int, endMillis?:int, location?:str, description?:str}  # opens the calendar UI\n'
-      '- insertCalendarEvent {title:str, beginMillis:int, endMillis?:int, location?:str, description?:str}      # writes directly after approval\n\n'
+      '- writeClipboard {text:str}            # copies text to system clipboard\n'
+      '- launchApp {packageName?:str, appName?:str}  # launches an installed Android app\n'
+      '- addCalendarEventIntent {title:str, beginMillis?:int, endMillis?:int, location?:str, description?:str}\n'
+      '- insertCalendarEvent {title:str, beginMillis:int, endMillis?:int, location?:str, description?:str}\n\n'
       'Prefer `addCalendarEventIntent` so the user sees and confirms the event.';
 
   @override

@@ -1,759 +1,96 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/cupertino.dart';
-import '../constants.dart';
-import '../services/llm_service.dart';
-import '../services/preferences_service.dart';
+import 'package:provider/provider.dart';
+
 import '../app.dart';
-import '../l10n/app_strings.dart';
-import '../widgets/setup_adaptive_region.dart';
+import '../constants.dart';
+import '../models/setup_state.dart';
+import '../providers/chat_provider.dart';
+import '../services/bootstrap_service.dart';
+import '../services/preferences_service.dart';
 
-typedef OnboardingModelFetcher = Future<List<String>> Function({
-  required String apiFormat,
-  required String apiKey,
-  String? baseUrl,
-});
-
-final class OnboardingInitialValues {
-  const OnboardingInitialValues({
-    this.apiFormat = 'anthropic',
-    this.apiKey = '',
-    this.baseUrl = '',
-    this.model = '',
-  });
-
+class _ProviderPreset {
+  final String name;
   final String apiFormat;
-  final String apiKey;
   final String baseUrl;
-  final String model;
-}
+  final String defaultModel;
 
-final class OnboardingConfig {
-  const OnboardingConfig({
+  const _ProviderPreset({
+    required this.name,
     required this.apiFormat,
-    required this.apiKey,
     required this.baseUrl,
-    required this.model,
+    required this.defaultModel,
   });
-
-  final String apiFormat;
-  final String apiKey;
-  final String baseUrl;
-  final String model;
 }
 
-enum _ModelFetchResult {
-  none,
-  success,
-  presetFallback,
-  auth,
-  network,
-  endpoint,
-  provider,
-  cancelled
-}
+const _presets = [
+  _ProviderPreset(
+    name: 'Anthropic Claude',
+    apiFormat: 'anthropic',
+    baseUrl: 'https://api.anthropic.com',
+    defaultModel: AppConstants.defaultModel,
+  ),
+  _ProviderPreset(
+    name: 'OpenAI',
+    apiFormat: 'openai',
+    baseUrl: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-4o',
+  ),
+  _ProviderPreset(
+    name: 'DeepSeek',
+    apiFormat: 'openai',
+    baseUrl: 'https://api.deepseek.com/v1',
+    defaultModel: 'deepseek-chat',
+  ),
+  _ProviderPreset(
+    name: 'OpenRouter',
+    apiFormat: 'openai',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    defaultModel: 'anthropic/claude-sonnet-4',
+  ),
+];
 
+/// Streamlined 2-step pocket-agent onboarding:
+/// 1) Alpine Linux PRoot sandbox bootstrap (one tap, skippable if already ready)
+/// 2) Bring Your Own Model API Key configuration
 class OnboardingScreen extends StatefulWidget {
-  final bool isFirstRun;
   const OnboardingScreen({
     super.key,
-    this.isFirstRun = false,
-    this.initialValuesLoader,
-    this.modelFetcher,
-    this.configSaver,
-    this.onComplete,
+    this.initiallyBootstrapped = false,
   });
 
-  final Future<OnboardingInitialValues> Function()? initialValuesLoader;
-  final OnboardingModelFetcher? modelFetcher;
-  final Future<void> Function(OnboardingConfig config)? configSaver;
-  final VoidCallback? onComplete;
+  final bool initiallyBootstrapped;
 
   @override
   State<OnboardingScreen> createState() => _OnboardingScreenState();
 }
 
 class _OnboardingScreenState extends State<OnboardingScreen> {
-  final _prefs = PreferencesService();
+  final BootstrapService _bootstrap = BootstrapService();
   final _apiKeyController = TextEditingController();
   final _baseUrlController = TextEditingController();
   final _modelController = TextEditingController();
-  String _apiFormat = 'anthropic';
-  int _currentStep = 0;
-  List<String> _availableModels = [];
-  bool _fetchingModels = false;
-  bool _manualModelInput = false;
-  String? _apiKeyError;
-  String? _baseUrlError;
-  String? _modelError;
-  _ModelFetchResult _fetchResult = _ModelFetchResult.none;
-  int _fetchGeneration = 0;
+
+  late int _step;
+  bool _bootstrapped = false;
+  bool _installingLinux = false;
+  SetupState _setupState = const SetupState();
+  int _selectedPreset = 0;
+  bool _obscureKey = true;
+  bool _saving = false;
 
   @override
   void initState() {
     super.initState();
-    _initPrefs();
+    _bootstrapped = widget.initiallyBootstrapped;
+    _step = _bootstrapped ? 1 : 0;
+    _applyPreset(0);
   }
 
-  Future<void> _initPrefs() async {
-    final values = widget.initialValuesLoader == null
-        ? await _loadPreferences()
-        : await widget.initialValuesLoader!();
-    if (!mounted) return;
-    setState(() {
-      _apiFormat = values.apiFormat;
-      _apiKeyController.text = values.apiKey;
-      _baseUrlController.text = values.baseUrl;
-      _modelController.text = values.model;
-    });
-  }
-
-  Future<OnboardingInitialValues> _loadPreferences() async {
-    await _prefs.init();
-    return OnboardingInitialValues(
-      apiFormat: _prefs.apiFormat ?? 'anthropic',
-      apiKey: _prefs.apiKey ?? '',
-      baseUrl: _prefs.baseUrl ?? '',
-      model: _prefs.model ?? '',
-    );
-  }
-
-  Future<void> _fetchModels() async {
-    final apiKey = _apiKeyController.text.trim();
-    if (apiKey.isEmpty) {
-      setState(() => _apiKeyError = AppStrings.pleaseEnterApiKey);
-      return;
-    }
-    if (!_validateBaseUrl()) return;
-
-    final generation = ++_fetchGeneration;
-    setState(() {
-      _fetchingModels = true;
-      _fetchResult = _ModelFetchResult.none;
-    });
-    try {
-      final fetcher = widget.modelFetcher ?? LlmService.fetchModels;
-      final models = await fetcher(
-        apiFormat: _apiFormat,
-        apiKey: apiKey,
-        baseUrl: _baseUrlController.text.trim().isNotEmpty
-            ? _baseUrlController.text.trim()
-            : null,
-      );
-      if (!mounted || generation != _fetchGeneration) return;
-      setState(() {
-        _availableModels = models;
-        _fetchingModels = false;
-        _manualModelInput = models.isEmpty;
-        _modelError = null;
-        _fetchResult = models.isEmpty
-            ? _ModelFetchResult.provider
-            : models.every(LlmService.isPresetModel)
-                ? _ModelFetchResult.presetFallback
-                : _ModelFetchResult.success;
-        if (models.isNotEmpty && _modelController.text.isEmpty) {
-          _modelController.text = models.first;
-        }
-      });
-    } catch (error) {
-      if (!mounted || generation != _fetchGeneration) return;
-      final result = _classifyFetchError(error);
-      setState(() {
-        _fetchingModels = false;
-        _manualModelInput = true;
-        _fetchResult = result;
-        if (result == _ModelFetchResult.auth) {
-          _apiKeyError = AppStrings.providerAuthFailure;
-        }
-        if (result == _ModelFetchResult.endpoint) {
-          _baseUrlError = AppStrings.providerEndpointFailure;
-        }
-      });
-    }
-  }
-
-  void _cancelFetch() {
-    _fetchGeneration += 1;
-    setState(() {
-      _fetchingModels = false;
-      _fetchResult = _ModelFetchResult.cancelled;
-    });
-  }
-
-  _ModelFetchResult _classifyFetchError(Object error) {
-    final value = error.toString().toLowerCase();
-    if (value.contains('401') ||
-        value.contains('403') ||
-        value.contains('auth')) {
-      return _ModelFetchResult.auth;
-    }
-    if (value.contains('timeout') ||
-        value.contains('socket') ||
-        value.contains('network') ||
-        value.contains('connection')) {
-      return _ModelFetchResult.network;
-    }
-    if (value.contains('url') ||
-        value.contains('host') ||
-        value.contains('endpoint') ||
-        value.contains('scheme')) {
-      return _ModelFetchResult.endpoint;
-    }
-    return _ModelFetchResult.provider;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final stepTitles = [
-      AppStrings.selectApiFormat,
-      AppStrings.enterApiKey,
-      AppStrings.selectModel,
-    ];
-
-    return Scaffold(
-      body: SetupAdaptiveRegion(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 8, 20, 12),
-          child: FocusTraversalGroup(
-            policy: OrderedTraversalPolicy(),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (!widget.isFirstRun)
-                  Align(
-                    alignment: AlignmentDirectional.centerStart,
-                    child: IconButton(
-                      tooltip:
-                          MaterialLocalizations.of(context).backButtonTooltip,
-                      onPressed: () => Navigator.maybePop(context),
-                      icon: const Icon(Icons.arrow_back),
-                    ),
-                  ),
-                Expanded(
-                  child: SingleChildScrollView(
-                    key: const Key('onboarding-scroll'),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _buildHeader(theme),
-                        const SizedBox(height: 16),
-                        _buildProgress(theme, stepTitles),
-                        const SizedBox(height: 16),
-                        AnimatedSwitcher(
-                          duration: const Duration(milliseconds: 180),
-                          child: _buildStepCard(
-                            theme,
-                            key: ValueKey(_currentStep),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                FocusTraversalOrder(
-                  order: const NumericFocusOrder(100),
-                  child: _buildFooter(),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildHeader(ThemeData theme) {
-    return Column(
-      children: [
-        Image.asset('assets/ic_launcher.png', width: 64, height: 64),
-        const SizedBox(height: 12),
-        Text(
-          AppStrings.appName,
-          style: theme.textTheme.headlineSmall?.copyWith(
-            fontWeight: FontWeight.w800,
-          ),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          AppStrings.tagline,
-          style: theme.textTheme.bodyMedium?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildProgress(ThemeData theme, List<String> stepTitles) {
-    return Row(
-      children: [
-        for (var i = 0; i < stepTitles.length; i++) ...[
-          Expanded(
-            child: AnimatedContainer(
-              duration: const Duration(milliseconds: 180),
-              height: 5,
-              decoration: BoxDecoration(
-                color: i <= _currentStep
-                    ? theme.colorScheme.primary
-                    : theme.colorScheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(999),
-              ),
-            ),
-          ),
-          if (i != stepTitles.length - 1) const SizedBox(width: 8),
-        ],
-      ],
-    );
-  }
-
-  Widget _buildStepCard(ThemeData theme, {required Key key}) {
-    final title = switch (_currentStep) {
-      0 => AppStrings.selectApiFormat,
-      1 => AppStrings.enterApiKey,
-      _ => AppStrings.selectModel,
-    };
-    final icon = switch (_currentStep) {
-      0 => Icons.api,
-      1 => Icons.vpn_key,
-      _ => Icons.smart_toy,
-    };
-
-    return Container(
-      key: key,
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: theme.colorScheme.surfaceContainerHighest.withAlpha(130),
-        borderRadius: BorderRadius.circular(AppRadii.l),
-        border: Border.all(color: theme.colorScheme.outline.withAlpha(45)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: theme.colorScheme.primaryContainer,
-                  borderRadius: BorderRadius.circular(AppRadii.m),
-                ),
-                child: Icon(icon, color: theme.colorScheme.onPrimaryContainer),
-              ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Text(
-                  title,
-                  style: theme.textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          switch (_currentStep) {
-            0 => _buildProviderStep(theme),
-            1 => _buildApiKeyStep(theme),
-            _ => _buildModelStep(theme),
-          },
-        ],
-      ),
-    );
-  }
-
-  Widget _buildProviderStep(ThemeData theme) {
-    return Column(
-      children: [
-        _buildProviderCard(
-          theme,
-          value: 'anthropic',
-          icon: Icons.hexagon_outlined,
-          title: 'Anthropic (Claude)',
-          subtitle: AppStrings.anthropicSubtitle,
-        ),
-        const SizedBox(height: 12),
-        _buildProviderCard(
-          theme,
-          value: 'openai',
-          icon: Icons.bubble_chart_outlined,
-          title: AppStrings.openaiCompatible,
-          subtitle: AppStrings.openaiCompatibleSubtitle,
-        ),
-      ],
-    );
-  }
-
-  Widget _buildProviderCard(
-    ThemeData theme, {
-    required String value,
-    required IconData icon,
-    required String title,
-    required String subtitle,
-  }) {
-    final selected = _apiFormat == value;
-    return Semantics(
-      button: true,
-      selected: selected,
-      label: title,
-      child: InkWell(
-        onTap: () => setState(() {
-          _apiFormat = value;
-          _availableModels = [];
-          _manualModelInput = false;
-          _fetchResult = _ModelFetchResult.none;
-          _modelError = null;
-        }),
-        borderRadius: BorderRadius.circular(AppRadii.m),
-        child: AnimatedContainer(
-          duration: const Duration(milliseconds: 160),
-          constraints: const BoxConstraints(minHeight: 56),
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: selected
-                ? theme.colorScheme.primaryContainer.withAlpha(120)
-                : theme.colorScheme.surface,
-            borderRadius: BorderRadius.circular(AppRadii.m),
-            border: Border.all(
-              color: selected
-                  ? theme.colorScheme.primary
-                  : theme.colorScheme.outline.withAlpha(55),
-              width: selected ? 1.5 : 1,
-            ),
-          ),
-          child: Row(
-            children: [
-              Icon(icon,
-                  color: selected
-                      ? theme.colorScheme.primary
-                      : theme.colorScheme.onSurfaceVariant),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(title,
-                        style: theme.textTheme.titleSmall?.copyWith(
-                          fontWeight: FontWeight.w700,
-                        )),
-                    const SizedBox(height: 4),
-                    Text(
-                      subtitle,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Icon(
-                selected ? Icons.check_circle : Icons.radio_button_unchecked,
-                color: selected
-                    ? theme.colorScheme.primary
-                    : theme.colorScheme.onSurfaceVariant,
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildApiKeyStep(ThemeData theme) {
-    return Column(
-      children: [
-        TextField(
-          controller: _apiKeyController,
-          obscureText: true,
-          textInputAction: TextInputAction.next,
-          autofillHints: const [AutofillHints.password],
-          onChanged: (_) {
-            if (_apiKeyError != null) setState(() => _apiKeyError = null);
-          },
-          decoration: InputDecoration(
-            labelText: 'API Key',
-            hintText: _apiFormat == 'anthropic' ? 'sk-ant-...' : 'sk-...',
-            helperText: AppStrings.apiKeyHelper,
-            errorText: _apiKeyError,
-            prefixIcon: const Icon(Icons.key),
-          ),
-        ),
-        const SizedBox(height: 16),
-        TextField(
-          controller: _baseUrlController,
-          keyboardType: TextInputType.url,
-          textInputAction: TextInputAction.done,
-          onChanged: (_) {
-            if (_baseUrlError != null) setState(() => _baseUrlError = null);
-          },
-          onSubmitted: (_) => _onStepContinue(),
-          decoration: InputDecoration(
-            labelText: AppStrings.baseUrlDefaultHint,
-            hintText: _apiFormat == 'anthropic'
-                ? 'https://api.anthropic.com'
-                : 'https://api.openai.com',
-            helperText: AppStrings.baseUrlHelper,
-            errorText: _baseUrlError,
-            prefixIcon: const Icon(Icons.link),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildModelStep(ThemeData theme) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: _fetchingModels
-                  ? const Center(
-                      child: Padding(
-                        padding: EdgeInsets.all(16),
-                        child: CircularProgressIndicator(),
-                      ),
-                    )
-                  : (_availableModels.isNotEmpty && !_manualModelInput)
-                      ? DropdownButtonFormField<String>(
-                          value: _availableModels.any(
-                            (model) => model == _modelController.text,
-                          )
-                              ? _modelController.text
-                              : null,
-                          decoration: InputDecoration(
-                            labelText: AppStrings.selectModel,
-                            prefixIcon: const Icon(Icons.smart_toy),
-                            errorText: _modelError,
-                          ),
-                          items: [
-                            ..._availableModels.map((m) => DropdownMenuItem(
-                                  value: m,
-                                  child:
-                                      Text(m, overflow: TextOverflow.ellipsis),
-                                )),
-                            const DropdownMenuItem(
-                              value: '__manual__',
-                              child: Text(AppStrings.manualInput),
-                            ),
-                          ],
-                          onChanged: (v) {
-                            if (v == '__manual__') {
-                              setState(() => _manualModelInput = true);
-                            } else if (v != null) {
-                              _modelController.text = v;
-                              setState(() => _modelError = null);
-                            }
-                          },
-                        )
-                      : TextField(
-                          controller: _modelController,
-                          textInputAction: TextInputAction.done,
-                          onChanged: (_) {
-                            if (_modelError != null) {
-                              setState(() => _modelError = null);
-                            }
-                          },
-                          onSubmitted: (_) => _onStepContinue(),
-                          decoration: InputDecoration(
-                            labelText: AppStrings.modelName,
-                            hintText: AppConstants.defaultModel,
-                            prefixIcon: const Icon(Icons.smart_toy),
-                            errorText: _modelError,
-                          ),
-                        ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        Wrap(
-          spacing: 8,
-          runSpacing: 8,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            FilledButton.tonalIcon(
-              style: FilledButton.styleFrom(
-                minimumSize: const Size(48, 48),
-              ),
-              icon: _fetchingModels
-                  ? const SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    )
-                  : const Icon(Icons.sync),
-              label: Text(
-                _fetchingModels
-                    ? AppStrings.cancel
-                    : _canRetryModelFetch
-                        ? AppStrings.retry
-                        : AppStrings.testConnection,
-              ),
-              onPressed: _fetchingModels ? _cancelFetch : _fetchModels,
-            ),
-            if (!_fetchingModels && _fetchResult != _ModelFetchResult.none)
-              Semantics(
-                liveRegion: true,
-                child: Text(
-                  _fetchResultMessage(),
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: _fetchResult == _ModelFetchResult.success
-                        ? theme.colorScheme.primary
-                        : theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              )
-            else
-              Text(
-                _availableModels.isEmpty
-                    ? AppStrings.manualModelHint
-                    : AppStrings.modelsFetched(_availableModels.length),
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-            if (!_fetchingModels &&
-                const {
-                  _ModelFetchResult.auth,
-                  _ModelFetchResult.network,
-                  _ModelFetchResult.endpoint,
-                  _ModelFetchResult.provider,
-                  _ModelFetchResult.presetFallback,
-                }.contains(_fetchResult)) ...[
-              OutlinedButton(
-                onPressed: () => setState(() => _currentStep = 1),
-                child: const Text(AppStrings.editConnection),
-              ),
-              OutlinedButton(
-                onPressed: () => setState(() => _manualModelInput = true),
-                child: const Text(AppStrings.manualInput),
-              ),
-            ],
-          ],
-        ),
-      ],
-    );
-  }
-
-  Widget _buildFooter() {
-    return Row(
-      children: [
-        if (_currentStep > 0)
-          OutlinedButton.icon(
-            style: OutlinedButton.styleFrom(
-              minimumSize: const Size(48, 48),
-            ),
-            onPressed: () => setState(() => _currentStep--),
-            icon: const Icon(Icons.arrow_back),
-            label: const Text(AppStrings.previousStep),
-          )
-        else
-          const Spacer(),
-        const Spacer(),
-        FilledButton.icon(
-          key: const Key('onboarding-primary-action'),
-          style: FilledButton.styleFrom(
-            minimumSize: const Size(48, 48),
-          ),
-          onPressed: _onStepContinue,
-          icon: Icon(_currentStep == 2 ? Icons.check : Icons.arrow_forward),
-          label:
-              Text(_currentStep == 2 ? AppStrings.done : AppStrings.nextStep),
-        ),
-      ],
-    );
-  }
-
-  String _fetchResultMessage() => switch (_fetchResult) {
-        _ModelFetchResult.success => AppStrings.providerModelsReady,
-        _ModelFetchResult.presetFallback => AppStrings.providerPresetFallback,
-        _ModelFetchResult.auth => AppStrings.providerAuthFailure,
-        _ModelFetchResult.network => AppStrings.providerNetworkFailure,
-        _ModelFetchResult.endpoint => AppStrings.providerEndpointFailure,
-        _ModelFetchResult.provider => AppStrings.providerResponseFailure,
-        _ModelFetchResult.cancelled => AppStrings.providerFetchCancelled,
-        _ModelFetchResult.none => AppStrings.manualModelHint,
-      };
-
-  bool get _canRetryModelFetch => const {
-        _ModelFetchResult.presetFallback,
-        _ModelFetchResult.auth,
-        _ModelFetchResult.network,
-        _ModelFetchResult.endpoint,
-        _ModelFetchResult.provider,
-        _ModelFetchResult.cancelled,
-      }.contains(_fetchResult);
-
-  bool _validateBaseUrl() {
-    final value = _baseUrlController.text.trim();
-    if (value.isEmpty) return true;
-    final uri = Uri.tryParse(value);
-    final valid = uri != null &&
-        const {'http', 'https'}.contains(uri.scheme) &&
-        uri.host.isNotEmpty &&
-        uri.userInfo.isEmpty &&
-        uri.query.isEmpty &&
-        uri.fragment.isEmpty;
-    setState(() {
-      _baseUrlError = valid ? null : AppStrings.invalidBaseUrl;
-    });
-    return valid;
-  }
-
-  Future<void> _onStepContinue() async {
-    if (_currentStep == 1 && _apiKeyController.text.trim().isEmpty) {
-      setState(() => _apiKeyError = AppStrings.pleaseEnterApiKey);
-      return;
-    }
-    if (_currentStep == 1 && !_validateBaseUrl()) return;
-
-    if (_currentStep < 2) {
-      setState(() => _currentStep++);
-      return;
-    }
-
-    final model = _modelController.text.trim();
-    if (model.isEmpty || model == '__manual__') {
-      setState(() => _modelError = AppStrings.pleaseSelectModel);
-      return;
-    }
-    final config = OnboardingConfig(
-      apiFormat: _apiFormat,
-      apiKey: _apiKeyController.text.trim(),
-      baseUrl: _baseUrlController.text.trim(),
-      model: model,
-    );
-    try {
-      if (widget.configSaver != null) {
-        await widget.configSaver!(config);
-      } else {
-        final profile = _prefs.activeProfile.copyWith(
-          apiFormat: config.apiFormat,
-          apiKey: config.apiKey,
-          baseUrl: config.baseUrl,
-          model: config.model,
-        );
-        await _prefs.updateActiveProfile(profile);
-      }
-    } catch (_) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-              content: Text(AppStrings.providerProfileSaveFailedSafe)),
-        );
-      }
-      return;
-    }
-    if (!mounted) return;
-    if (widget.onComplete != null) {
-      widget.onComplete!();
-      return;
-    }
-    Navigator.of(context).pushReplacement(
-      CupertinoPageRoute(builder: (_) => const ResponsiveShell()),
-    );
+  void _applyPreset(int index) {
+    _selectedPreset = index;
+    final preset = _presets[index];
+    _baseUrlController.text = preset.baseUrl;
+    _modelController.text = preset.defaultModel;
   }
 
   @override
@@ -762,5 +99,277 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     _baseUrlController.dispose();
     _modelController.dispose();
     super.dispose();
+  }
+
+  Future<void> _installLinux() async {
+    if (_installingLinux) return;
+    setState(() {
+      _installingLinux = true;
+      _setupState = const SetupState(
+        step: SetupStep.downloadingRootfs,
+        message: '正在准备 Alpine Linux 运行环境...',
+      );
+    });
+
+    await _bootstrap.runFullSetup(
+      onProgress: (state) {
+        if (!mounted) return;
+        setState(() => _setupState = state);
+      },
+    );
+
+    if (!mounted) return;
+    final ok = _setupState.step == SetupStep.complete;
+    setState(() {
+      _installingLinux = false;
+      _bootstrapped = ok;
+      if (ok) _step = 1;
+    });
+  }
+
+  Future<void> _finish({bool skipKey = false}) async {
+    if (_saving) return;
+    setState(() => _saving = true);
+
+    final prefs = PreferencesService();
+    await prefs.init();
+
+    if (!skipKey) {
+      final apiKey = _apiKeyController.text.trim();
+      final preset = _presets[_selectedPreset];
+      final updated = prefs.activeProfile.copyWith(
+        name: preset.name,
+        apiFormat: preset.apiFormat,
+        baseUrl: _baseUrlController.text.trim(),
+        model: _modelController.text.trim().isEmpty
+            ? preset.defaultModel
+            : _modelController.text.trim(),
+        apiKey: apiKey,
+      );
+      await prefs.updateActiveProfile(updated);
+      if (mounted) {
+        await context.read<ChatProvider>().switchProfile(updated.id);
+      }
+    }
+
+    prefs.setupComplete = true;
+    if (!mounted) return;
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(builder: (_) => const ResponsiveHomeShell()),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Scaffold(
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 480),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      Container(
+                        width: 44,
+                        height: 44,
+                        decoration: BoxDecoration(
+                          color: cs.primary.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: Icon(
+                          Icons.terminal_rounded,
+                          color: cs.primary,
+                          size: 24,
+                        ),
+                      ),
+                      const SizedBox(width: 12),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            'ClawChat',
+                            style: Theme.of(context)
+                                .textTheme
+                                .titleLarge
+                                ?.copyWith(fontWeight: FontWeight.w700),
+                          ),
+                          Text(
+                            '手机本地 AI Agent 客户端',
+                            style: Theme.of(context)
+                                .textTheme
+                                .bodySmall
+                                ?.copyWith(color: AppColors.mutedText),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 28),
+                  if (_step == 0) _buildLinuxStep(cs) else _buildModelStep(cs),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLinuxStep(ColorScheme cs) {
+    final hasError = _setupState.step == SetupStep.error;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '1 / 2 · 初始化本地 Alpine Linux',
+              style: Theme.of(context)
+                  .textTheme
+                  .titleMedium
+                  ?.copyWith(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '在手机内构建隔离的 Alpine Linux 沙箱（PRoot），让 Agent 可以安全运行脚本、管理工作区文件和执行终端命令。',
+              style: Theme.of(context)
+                  .textTheme
+                  .bodyMedium
+                  ?.copyWith(color: AppColors.mutedText, height: 1.45),
+            ),
+            const SizedBox(height: 20),
+            if (_installingLinux) ...[
+              LinearProgressIndicator(
+                value: _setupState.progress > 0 ? _setupState.progress : null,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                _setupState.message.isNotEmpty
+                    ? _setupState.message
+                    : '正在下载并解压 Alpine minirootfs...',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+              const SizedBox(height: 16),
+            ],
+            if (hasError) ...[
+              Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: AppColors.statusRed.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(AppRadii.s),
+                ),
+                child: Text(
+                  '初始化失败：${_setupState.error ?? '请检查网络与存储空间'}',
+                  style: const TextStyle(
+                    color: AppColors.statusRed,
+                    fontSize: 13,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+            ],
+            FilledButton.icon(
+              onPressed: _installingLinux ? null : _installLinux,
+              icon: const Icon(Icons.download_rounded),
+              label: Text(hasError ? '重试初始化' : '一键安装 Alpine 环境'),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 14),
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextButton(
+              onPressed: _installingLinux ? null : () => setState(() => _step = 1),
+              child: const Text('稍后配置，先进入下一步'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildModelStep(ColorScheme cs) {
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '2 / 2 · 连接你的 AI 模型（BYOM）',
+              style: Theme.of(context)
+                  .textTheme
+                  .titleMedium
+                  ?.copyWith(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'API Key 仅加密保存在你的本机设备中，请求直连你选择的模型服务商。',
+              style: Theme.of(context)
+                  .textTheme
+                  .bodySmall
+                  ?.copyWith(color: AppColors.mutedText),
+            ),
+            const SizedBox(height: 16),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                for (var i = 0; i < _presets.length; i++)
+                  ChoiceChip(
+                    label: Text(_presets[i].name),
+                    selected: _selectedPreset == i,
+                    onSelected: (_) => setState(() => _applyPreset(i)),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _apiKeyController,
+              obscureText: _obscureKey,
+              decoration: InputDecoration(
+                labelText: 'API Key',
+                hintText: 'sk-...',
+                suffixIcon: IconButton(
+                  icon: Icon(
+                    _obscureKey ? Icons.visibility_off : Icons.visibility,
+                  ),
+                  onPressed: () => setState(() => _obscureKey = !_obscureKey),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _baseUrlController,
+              decoration: const InputDecoration(labelText: 'Base URL'),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _modelController,
+              decoration: const InputDecoration(labelText: '默认模型'),
+            ),
+            const SizedBox(height: 20),
+            FilledButton(
+              onPressed: _saving ? null : () => _finish(skipKey: false),
+              style: FilledButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 14),
+              ),
+              child: Text(_saving ? '保存中...' : '开始使用 ClawChat'),
+            ),
+            const SizedBox(height: 6),
+            TextButton(
+              onPressed: _saving ? null : () => _finish(skipKey: true),
+              child: const Text('暂不填写，先逛逛'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }

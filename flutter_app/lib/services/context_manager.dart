@@ -13,8 +13,6 @@ import 'llm_content_sanitizer.dart';
 import 'llm_service.dart';
 import 'model_capability_registry.dart';
 import 'provider_message_transform.dart';
-import 'runtime_debug_events.dart';
-import 'skill_history_projection.dart';
 import 'token_calibration_service.dart';
 
 typedef ContextSummaryServiceFactory = ContextSummaryService Function();
@@ -243,7 +241,6 @@ class ContextManualSummaryRequest {
 class ContextManager {
   final ContextSummaryServiceFactory _contextSummaryServiceFactory;
   final ProviderTransformPreflight _providerTransformPreflight;
-  final RuntimeDebugEventService runtimeDebugEvents;
   final TokenCalibrationService _tokenCalibration;
   final Map<String, _PendingTokenCalibration> _pendingTokenCalibration = {};
   int _assemblyCounter = 0;
@@ -251,13 +248,11 @@ class ContextManager {
   ContextManager({
     ContextSummaryServiceFactory? contextSummaryServiceFactory,
     ProviderTransformPreflight? providerTransformPreflight,
-    RuntimeDebugEventService? runtimeDebugEvents,
     TokenCalibrationService? tokenCalibration,
   })  : _contextSummaryServiceFactory =
             contextSummaryServiceFactory ?? ContextSummaryService.new,
         _providerTransformPreflight = providerTransformPreflight ??
             const ProviderMessageTransform().transformCanonical,
-        runtimeDebugEvents = runtimeDebugEvents ?? RuntimeDebugEventService(),
         _tokenCalibration = tokenCalibration ?? TokenCalibrationService();
 
   Future<void> init() async {
@@ -267,8 +262,7 @@ class ContextManager {
   Future<ContextAssemblyResult> assembleForSend(
     ContextSendRequest request,
   ) async {
-    final trustProjectedMessages =
-        SkillHistoryProjection.project(request.fullApiMessages);
+    final trustProjectedMessages = request.fullApiMessages;
     final assemblyStopwatch = Stopwatch()..start();
     _recordRuntimeEvent(request.sessionId, 'context.assembly.started', {
       'mode': ContextAssemblyMode.send.name,
@@ -403,7 +397,7 @@ class ContextManager {
       models: request.compareModels,
     );
     final baseCompareMessages = [
-      ...SkillHistoryProjection.project(request.sessionApiMessages),
+      ...request.sessionApiMessages,
       {'role': 'user', 'content': request.comparePrompt},
     ];
     final baseBudget = _resolveContextTokenBudget(
@@ -503,7 +497,7 @@ class ContextManager {
     final assemblyId = _nextAssemblyId();
     final recoveryTransformResult =
         const ProviderMessageTransform().transformCanonical(
-      SkillHistoryProjection.project(request.messages),
+      request.messages,
       ProviderTransformOptions(
         apiFormat: request.llmConfig.format == ApiFormat.anthropic
             ? 'anthropic'
@@ -553,7 +547,7 @@ class ContextManager {
   Future<ContextSummary> buildManualSummary(
     ContextManualSummaryRequest request,
   ) async {
-    final messages = SkillHistoryProjection.project(request.apiPrefixMessages);
+    final messages = request.apiPrefixMessages;
     if (messages.isEmpty) {
       throw ArgumentError.value(
         messages.length,
@@ -1118,17 +1112,7 @@ class ContextManager {
     String sessionId,
     String type,
     Map<String, Object?> data,
-  ) {
-    try {
-      runtimeDebugEvents.record(RuntimeDebugEvent(
-        type: type,
-        sessionId: sessionId,
-        data: data,
-      ));
-    } catch (_) {
-      // Debug events must never affect chat flow.
-    }
-  }
+  ) {}
 
   void _recordTruncationEvent(
     String sessionId,

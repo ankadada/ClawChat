@@ -422,7 +422,6 @@ void main() {
         id: 'export_safe',
         title: 'Local',
         baseUrlOverride: 'https://private.invalid',
-        remoteAgentConnectorId: 'remote_choice',
         messages: [ChatMessage.user('local content')],
       ));
 

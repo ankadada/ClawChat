@@ -5,7 +5,6 @@ import '../app.dart';
 import '../models/chat_models.dart';
 import '../providers/chat_provider.dart';
 import '../l10n/app_strings.dart';
-import '../screens/agent_run_center_screen.dart';
 
 class AgentStatusBar extends StatelessWidget {
   const AgentStatusBar({super.key});
@@ -82,15 +81,6 @@ class AgentStatusBar extends StatelessWidget {
             crossAxisAlignment:
                 isError ? CrossAxisAlignment.start : CrossAxisAlignment.center,
             children: [
-              IconButton(
-                tooltip: AppStrings.openAgentRunCenter,
-                onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => const AgentRunCenterScreen(),
-                  ),
-                ),
-                icon: Icon(Icons.view_list_outlined, size: 18, color: color),
-              ),
               if (!isError)
                 provider.agentStatus == AgentStatus.thinking
                     ? RepaintBoundary(child: _PulsingStatusDot(color: color))

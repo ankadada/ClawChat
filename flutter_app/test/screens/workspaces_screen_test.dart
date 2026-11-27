@@ -1,5 +1,6 @@
 import 'package:clawchat/constants.dart';
 import 'package:clawchat/l10n/app_strings.dart';
+import 'package:clawchat/models/chat_models.dart';
 import 'package:clawchat/models/workspace.dart';
 import 'package:clawchat/providers/chat_provider.dart';
 import 'package:clawchat/screens/settings_screen.dart';
@@ -64,8 +65,8 @@ void main() {
     EdgeInsets? viewInsets,
     Widget? home,
   }) async {
-    // Touch one workspace API so preferences (and the persisted workspace
-    // list) are initialized without changing which workspace is active.
+    // Initialize provider preferences and workspace list cleanly.
+    await tester.runAsync(() => provider.init());
     await provider.setActiveWorkspace(provider.activeWorkspace.id);
     await tester.pumpWidget(
       ChangeNotifierProvider<ChatProvider>.value(
@@ -211,9 +212,7 @@ void main() {
   testWidgets('the settings entry opens workspace management', (tester) async {
     await pumpScreen(
       tester,
-      home: const SettingsScreen(
-        initialDestination: SettingsDestination.agentTools,
-      ),
+      home: const SettingsScreen(),
     );
 
     final entry = find.byKey(const ValueKey('settings-workspaces-entry'));
@@ -388,6 +387,7 @@ void main() {
   });
 
   testWidgets('stays usable at 320dp and 200 percent text', (tester) async {
+    await tester.runAsync(() => provider.init());
     await provider.createWorkspace(name: 'Ein sehr langer Arbeitsbereichsname');
     await pumpScreen(tester, size: const Size(320, 720), textScale: 2);
 
@@ -399,6 +399,16 @@ void main() {
 final class _NoopSessionStorage extends SessionStorage {
   @override
   Future<void> init() async {}
+
+  @override
+  Future<List<ChatSession>> getAllSessions() async => [];
+
+  @override
+  Future<void> saveSession(
+    ChatSession session, {
+    int? expectedGeneration,
+    SessionCommitGuard? commitGuard,
+  }) async {}
 
   @override
   Future<List<SessionSummary>> getSessionsSummary() async => const [];

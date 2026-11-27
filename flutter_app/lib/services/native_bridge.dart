@@ -9,7 +9,6 @@ import '../constants.dart';
 import '../models/workspace_import_receipt.dart';
 import 'attachment_budget.dart';
 import 'bounded_file_reader.dart';
-import 'mcp_stdio_session_latch.dart';
 import 'shared_content.dart';
 
 typedef HostFileImportBroker = Future<Map<String, dynamic>> Function(
@@ -33,19 +32,6 @@ typedef WorkspaceImportLifecycleBroker = Future<bool> Function(
 typedef PendingWorkspaceImportLister = Future<List<WorkspaceImportReceipt>>
     Function();
 
-typedef UpdateSignatureVerifier = Future<bool> Function(
-  Uint8List payload,
-  String signature,
-  String algorithm,
-  String keyId,
-);
-
-typedef ApkInstallerHandoff = Future<bool> Function(
-  String path,
-  int size,
-  String sha256,
-);
-
 typedef PickedContentUriStager = Future<String> Function(
   String contentUri,
   String displayName,
@@ -54,59 +40,10 @@ typedef PickedContentUriStager = Future<String> Function(
 
 typedef PickedContentCacheDisposer = Future<void> Function(String path);
 
-/// Test seam for the I5 MCP proot bridge. Production uses the native channel;
-/// tests replace it to exercise lifecycle and failure paths on the host.
-abstract class McpStdioBridgeBroker {
-  Future<Map<String, dynamic>> start({
-    required String runId,
-    required String serverId,
-    required String command,
-    required List<String> args,
-    required Map<String, String> environment,
-    required int timeoutSeconds,
-  });
-
-  Future<void> writeLine({
-    required String runId,
-    required String serverId,
-    required String line,
-  });
-
-  Future<void> closeStdin({
-    required String runId,
-    required String serverId,
-  });
-
-  Future<void> stopServer({
-    required String runId,
-    required String serverId,
-  });
-
-  /// Ends the run's children. [sessionTokens] limits the stop to the starts the
-  /// caller owns, so a delayed stop cannot reach a same-key replacement.
-  Future<void> stopRun(String runId, {Set<String>? sessionTokens});
-}
-
-class _McpStdioSessionHandlers {
-  final String runId;
-  final String serverId;
-
-  /// Identifies the one native start this session belongs to. Events that carry
-  /// another token are from a previous child of the same key and are dropped.
-  final String sessionToken;
-  final void Function(String line) onStdoutLine;
-  final void Function(String line) onStderrLine;
-  final void Function(int exitCode) onExit;
-
-  const _McpStdioSessionHandlers({
-    required this.runId,
-    required this.serverId,
-    required this.sessionToken,
-    required this.onStdoutLine,
-    required this.onStderrLine,
-    required this.onExit,
-  });
-}
+typedef AccessibilityActionBroker = Future<Map<String, dynamic>> Function(
+  String action,
+  Map<String, dynamic> params,
+);
 
 class NativeBridge {
   static const _backgroundTaskOwnerKind = 'backgroundTask';
@@ -130,9 +67,6 @@ class NativeBridge {
   static Future<void> Function(SharedContent content)? _shareIntentHandler;
   static bool _agentCallbackInitialized = false;
   static bool _nativeCallbackInitialized = false;
-  static final Map<String, _McpStdioSessionHandlers> _mcpStdioSessions = {};
-  static final McpStdioSessionLatch _mcpStdioLatch = McpStdioSessionLatch();
-  static McpStdioBridgeBroker? _mcpStdioBridgeBrokerForTesting;
   static Stream<List<int>> Function(String path)? _importReadStreamForTesting;
   static BoundedFileIdentityProbe? _importIdentityProbeForTesting;
   static HostFileImportBroker? _hostFileImportBrokerForTesting;
@@ -140,10 +74,9 @@ class NativeBridge {
   static WorkspaceImportLifecycleBroker?
       _workspaceImportLifecycleBrokerForTesting;
   static PendingWorkspaceImportLister? _pendingWorkspaceImportListerForTesting;
-  static UpdateSignatureVerifier? _updateSignatureVerifierForTesting;
-  static ApkInstallerHandoff? _apkInstallerHandoffForTesting;
   static PickedContentUriStager? _pickedContentUriStagerForTesting;
   static PickedContentCacheDisposer? _pickedContentCacheDisposerForTesting;
+  static AccessibilityActionBroker? _accessibilityActionBrokerForTesting;
   static final Set<String> _testWorkspaceImportOperations = {};
 
   static void setShareIntentHandler(
@@ -277,10 +210,6 @@ class NativeBridge {
           sessionId: sessionId,
           reasonCode: reasonCode,
         );
-      } else if (call.method == 'onMcpStdioEvent') {
-        final args = call.arguments;
-        if (args is! Map) return false;
-        _dispatchMcpStdioEvent(Map<String, dynamic>.from(args));
       } else if (call.method == 'navigateToSession') {
         final args = call.arguments;
         final sessionId = args is Map ? args['sessionId'] as String? : null;
@@ -293,246 +222,6 @@ class NativeBridge {
 
   static Future<String> getProotPath() async {
     return (await _channel.invokeMethod<String>('getProotPath'))!;
-  }
-
-  // ── I5 run-scoped MCP stdio bridge ───────────────────────────────
-
-  /// Starts one proot MCP child for [runId]. The native side owns the process
-  /// and reports a structured failure instead of an empty tool list.
-  ///
-  /// [timeoutSeconds] is the startup/initialize readiness budget: the child is
-  /// stopped only if it produced no output at all inside it. Once it answered,
-  /// it runs for as long as its run needs it.
-  ///
-  /// The result carries the session token of this start, which every event,
-  /// write, and stop for the child must present.
-  static Future<Map<String, dynamic>> startMcpStdioProcess({
-    required String runId,
-    required String serverId,
-    required String command,
-    required List<String> args,
-    required Map<String, String> environment,
-    int timeoutSeconds = 30,
-  }) async {
-    final broker = _mcpStdioBridgeBrokerForTesting;
-    if (broker != null) {
-      return broker.start(
-        runId: runId,
-        serverId: serverId,
-        command: command,
-        args: args,
-        environment: environment,
-        timeoutSeconds: timeoutSeconds,
-      );
-    }
-    final result = await _channel.invokeMethod<Map>('startMcpStdioProcess', {
-      'runId': runId,
-      'serverId': serverId,
-      'command': command,
-      'args': args,
-      'environment': Map<String, String>.from(environment),
-      'timeoutSeconds': timeoutSeconds,
-    });
-    return result == null ? const {} : Map<String, dynamic>.from(result);
-  }
-
-  /// Writes one JSON-RPC frame to a run-scoped MCP child. Returns false when
-  /// the native bridge rejected the frame (oversized, unknown child, or a
-  /// failed write) so the caller can settle its pending request immediately.
-  static Future<bool> writeMcpStdioLine({
-    required String runId,
-    required String serverId,
-    required String line,
-    String? sessionToken,
-  }) async {
-    final broker = _mcpStdioBridgeBrokerForTesting;
-    if (broker != null) {
-      await broker.writeLine(runId: runId, serverId: serverId, line: line);
-      return true;
-    }
-    final written = await _channel.invokeMethod<bool>('writeMcpStdioLine', {
-      'runId': runId,
-      'serverId': serverId,
-      'line': line,
-      // A stale token is refused natively: it must not reach the child that
-      // replaced the one this caller was started for.
-      if (sessionToken != null) 'sessionToken': sessionToken,
-    });
-    return written ?? false;
-  }
-
-  static Future<void> closeMcpStdioStdin({
-    required String runId,
-    required String serverId,
-    String? sessionToken,
-  }) async {
-    final broker = _mcpStdioBridgeBrokerForTesting;
-    if (broker != null) {
-      return broker.closeStdin(runId: runId, serverId: serverId);
-    }
-    await _channel.invokeMethod<bool>('closeMcpStdioStdin', {
-      'runId': runId,
-      'serverId': serverId,
-      if (sessionToken != null) 'sessionToken': sessionToken,
-    });
-  }
-
-  static Future<void> stopMcpServer({
-    required String runId,
-    required String serverId,
-    String? sessionToken,
-  }) async {
-    final broker = _mcpStdioBridgeBrokerForTesting;
-    if (broker != null) {
-      return broker.stopServer(runId: runId, serverId: serverId);
-    }
-    await _channel.invokeMethod<bool>('stopMcpServer', {
-      'runId': runId,
-      'serverId': serverId,
-      if (sessionToken != null) 'sessionToken': sessionToken,
-    });
-  }
-
-  /// Ends every MCP child owned by [runId]. Called when the run completes, is
-  /// cancelled, or the foreground-service lease drops.
-  static Future<void> stopMcpRun(
-    String runId, {
-    Set<String>? sessionTokens,
-  }) async {
-    final broker = _mcpStdioBridgeBrokerForTesting;
-    if (broker != null) {
-      return broker.stopRun(runId, sessionTokens: sessionTokens);
-    }
-    await _channel.invokeMethod<bool>('stopMcpRun', {
-      'runId': runId,
-      // A stale stop must not kill the child that replaced the same key, so the
-      // native side only stops the starts this caller still owns.
-      if (sessionTokens != null) 'sessionTokens': sessionTokens.toList(),
-    });
-  }
-
-  /// Routes one native stdio event to the live session handler.
-  ///
-  /// A child can emit everything (including its exit) before Dart has bound a
-  /// session for it. Those events are latched for a start that was announced
-  /// with [expectMcpStdioSession] and replayed when the session binds, so a
-  /// child that dies immediately still settles its caller.
-  static void _dispatchMcpStdioEvent(Map<String, dynamic> event) {
-    final runId = event['runId']?.toString();
-    final serverId = event['serverId']?.toString();
-    if (runId == null || serverId == null) return;
-    _mcpStdioLatch.deliver(
-      _mcpStdioSessionKey(runId, serverId),
-      sessionToken: event['sessionToken']?.toString(),
-      event: event,
-    );
-  }
-
-  static String _mcpStdioSessionKey(String runId, String serverId) =>
-      '$runId\u0000$serverId';
-
-  static void _deliverMcpStdioEvent(
-    _McpStdioSessionHandlers session,
-    Map<String, dynamic> event,
-  ) {
-    final stream = event['stream']?.toString();
-    final kind = event['event']?.toString() ?? 'line';
-    if (kind == 'exit') {
-      final code =
-          event['exitCode'] is num ? (event['exitCode'] as num).toInt() : -1;
-      session.onExit(code);
-      return;
-    }
-    if (kind == 'error') {
-      // Native bounded the message; never treat it as an MCP stdout frame.
-      final message = event['message']?.toString() ?? '';
-      if (message.isNotEmpty) session.onStderrLine(message);
-      return;
-    }
-    final line = event['line']?.toString() ?? '';
-    if (stream == 'stderr') {
-      session.onStderrLine(line);
-    } else {
-      session.onStdoutLine(line);
-    }
-  }
-
-  /// Declares that a session for [runId]/[serverId] is being started, so events
-  /// that arrive before [registerMcpStdioSession] are latched instead of lost.
-  static void expectMcpStdioSession({
-    required String runId,
-    required String serverId,
-  }) {
-    _mcpStdioLatch.expect(_mcpStdioSessionKey(runId, serverId));
-  }
-
-  /// The start behind [runId]/[serverId] failed: no session will bind.
-  static void cancelMcpStdioSessionExpectation({
-    required String runId,
-    required String serverId,
-  }) {
-    _mcpStdioLatch.cancelExpectation(_mcpStdioSessionKey(runId, serverId));
-  }
-
-  static void registerMcpStdioSession({
-    required String runId,
-    required String serverId,
-    required String sessionToken,
-    required void Function(String line) onStdoutLine,
-    required void Function(String line) onStderrLine,
-    required void Function(int exitCode) onExit,
-  }) {
-    _ensureAgentCallbackHandler();
-    final key = _mcpStdioSessionKey(runId, serverId);
-    final session = _McpStdioSessionHandlers(
-      runId: runId,
-      serverId: serverId,
-      sessionToken: sessionToken,
-      onStdoutLine: onStdoutLine,
-      onStderrLine: onStderrLine,
-      onExit: onExit,
-    );
-    _mcpStdioSessions[key] = session;
-    // Binding replays what this child already emitted, in arrival order, so an
-    // immediate exit (or an immediate initialize answer) is never lost; events
-    // from an earlier child of the same key are dropped instead.
-    _mcpStdioLatch.bind(
-      key,
-      sessionToken: sessionToken,
-      handler: (event) => _deliverMcpStdioEvent(session, event),
-    );
-  }
-
-  static void unregisterMcpStdioSession({
-    required String runId,
-    required String serverId,
-  }) {
-    final key = _mcpStdioSessionKey(runId, serverId);
-    _mcpStdioSessions.remove(key);
-    _mcpStdioLatch.forget(key);
-  }
-
-  @visibleForTesting
-  static void setMcpStdioBridgeBrokerForTesting(
-    McpStdioBridgeBroker? broker,
-  ) {
-    _mcpStdioBridgeBrokerForTesting = broker;
-  }
-
-  @visibleForTesting
-  static void deliverMcpStdioEventForTesting(Map<String, dynamic> event) {
-    _dispatchMcpStdioEvent(event);
-  }
-
-  @visibleForTesting
-  static int get mcpStdioSessionCountForTesting => _mcpStdioSessions.length;
-
-  @visibleForTesting
-  static void resetMcpStdioLatchForTesting() {
-    for (final key in _mcpStdioSessions.keys.toList()) {
-      _mcpStdioLatch.forget(key);
-    }
-    _mcpStdioSessions.clear();
   }
 
   static Future<String> getArch() async {
@@ -620,53 +309,46 @@ class NativeBridge {
     return (await _channel.invokeMethod<String>('getNativeLibDir'))!;
   }
 
-  static Future<bool> verifyUpdateSignature({
-    required Uint8List payload,
-    required String signature,
-    required String algorithm,
-    required String keyId,
-  }) async {
-    final verifier = _updateSignatureVerifierForTesting;
-    if (verifier != null) {
-      return verifier(payload, signature, algorithm, keyId);
+  // ── Android Accessibility Service UI Automation ─────────────────
+
+  static Future<bool> isAccessibilityServiceEnabled() async {
+    try {
+      return await _channel.invokeMethod<bool>(
+            'isAccessibilityServiceEnabled',
+          ) ??
+          false;
+    } catch (_) {
+      return false;
     }
-    return await _channel.invokeMethod<bool>('verifyUpdateSignature', {
-          'payload': base64Encode(payload),
-          'signature': signature,
-          'algorithm': algorithm,
-          'keyId': keyId,
-        }) ??
-        false;
   }
 
-  static Future<bool> handoffVerifiedApk({
-    required String path,
-    required int size,
-    required String sha256,
-  }) async {
-    final handoff = _apkInstallerHandoffForTesting;
-    if (handoff != null) return handoff(path, size, sha256);
-    return await _channel.invokeMethod<bool>('handoffVerifiedApk', {
-          'path': path,
-          'size': size,
-          'sha256': sha256,
-        }) ??
-        false;
+  static Future<bool> openAccessibilitySettings() async {
+    try {
+      return await _channel.invokeMethod<bool>('openAccessibilitySettings') ??
+          false;
+    } catch (_) {
+      return false;
+    }
   }
 
-  @visibleForTesting
-  static void setUpdateBrokersForTesting({
-    UpdateSignatureVerifier? signatureVerifier,
-    ApkInstallerHandoff? apkInstallerHandoff,
-  }) {
-    _updateSignatureVerifierForTesting = signatureVerifier;
-    _apkInstallerHandoffForTesting = apkInstallerHandoff;
+  static Future<Map<String, dynamic>> accessibilityAction(
+    String action,
+    Map<String, dynamic> params,
+  ) async {
+    final broker = _accessibilityActionBrokerForTesting;
+    if (broker != null) return broker(action, params);
+    final result = await _channel.invokeMethod<Map>('accessibilityAction', {
+      'action': action,
+      'params': params,
+    });
+    return result == null ? const {} : Map<String, dynamic>.from(result);
   }
 
   @visibleForTesting
-  static void resetUpdateBrokersForTesting() {
-    _updateSignatureVerifierForTesting = null;
-    _apkInstallerHandoffForTesting = null;
+  static void setAccessibilityActionBrokerForTesting(
+    AccessibilityActionBroker? broker,
+  ) {
+    _accessibilityActionBrokerForTesting = broker;
   }
 
   static Future<bool> isBootstrapComplete() async {

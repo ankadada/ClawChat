@@ -124,29 +124,5 @@ void main() {
       expect(await policy.approve(request), isFalse);
       expect(callbackCount, 0);
     });
-
-    test('bash deny patterns also apply to MCP command arguments', () async {
-      var callbackCount = 0;
-      final policy = ToolPolicy(
-        bashCommandDenyPatterns: const [r'rm\s+-rf'],
-        onApprovalRequired: (_) {
-          callbackCount++;
-          return true;
-        },
-      );
-
-      const request = ToolApprovalRequest(
-        toolName: 'mcp_12345678_shell_abcd1234',
-        arguments: {'command': 'rm -rf /tmp/example'},
-        risk: ToolRisk.moderate,
-        operationId: 'mcp-pattern-operation',
-      );
-
-      final deny = policy.denyFor(request);
-      expect(deny?.ruleType, 'bash_pattern');
-      expect(deny?.ruleId, 'bash_pattern_1');
-      expect(await policy.approve(request), isFalse);
-      expect(callbackCount, 0);
-    });
   });
 }
