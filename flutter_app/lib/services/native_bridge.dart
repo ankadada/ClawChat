@@ -870,6 +870,21 @@ class NativeBridge {
     return (await _channel.invokeMethod<String>('getExternalStoragePath'))!;
   }
 
+  /// Writes a redacted diagnostic line to Android `Log.w("ClawChatDiag", ...)`
+  /// and app-private external diagnostic log. Silently no-ops in unit tests.
+  static void logDiagnostic(String message, {bool reset = false}) {
+    final trimmed = message.trim();
+    if (trimmed.isEmpty) return;
+    try {
+      _channel
+          .invokeMethod<bool>('logDiag', {
+            'message': trimmed,
+            if (reset) 'reset': true,
+          })
+          .catchError((_) => false);
+    } catch (_) {}
+  }
+
   static Future<String?> readRootfsFile(
     String path, {
     Iterable<String>? allowedRoots,

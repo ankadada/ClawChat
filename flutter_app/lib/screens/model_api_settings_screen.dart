@@ -195,27 +195,53 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
 
   Future<void> _installCodexCli() async {
     if (_installingCodex) return;
+    final onlyMissingHost =
+        _codexStatus?.installed == true &&
+        _codexStatus?.codeModeHostInstalled == false;
     setState(() {
       _installingCodex = true;
-      _codexInstallProgress = '正在准备安装官方 Codex CLI...';
+      _codexInstallProgress = onlyMissingHost
+          ? '正在下载并安装 Codex Code Mode 运行组件...'
+          : '正在准备安装官方 Codex CLI...';
     });
     try {
-      final status = await CodexCliService.installOfficialCodex(
-        onProgress: (msg) {
-          if (mounted) setState(() => _codexInstallProgress = msg);
-        },
-      );
-      if (!mounted) return;
-      setState(() => _codexStatus = status);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            status.installed
-                ? '官方 Codex CLI 安装成功（${status.version ?? status.binaryPath ?? '已就绪'}）'
-                : (status.error ?? '安装失败，请检查网络连接'),
+      final CodexInstallStatus status;
+      if (onlyMissingHost) {
+        final ok = await CodexCliService.ensureCodeModeHostInstalled(
+          onProgress: (msg) {
+            if (mounted) setState(() => _codexInstallProgress = msg);
+          },
+        );
+        status = await CodexCliService.checkInstallation();
+        if (!mounted) return;
+        setState(() => _codexStatus = status);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              ok && status.codeModeHostInstalled
+                  ? 'Codex Code Mode 运行组件安装成功'
+                  : 'Code Mode 运行组件安装失败，请检查网络连接',
+            ),
           ),
-        ),
-      );
+        );
+      } else {
+        status = await CodexCliService.installOfficialCodex(
+          onProgress: (msg) {
+            if (mounted) setState(() => _codexInstallProgress = msg);
+          },
+        );
+        if (!mounted) return;
+        setState(() => _codexStatus = status);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              status.installed
+                  ? '官方 Codex CLI 安装成功（${status.version ?? status.binaryPath ?? '已就绪'}）'
+                  : (status.error ?? '安装失败，请检查网络连接'),
+            ),
+          ),
+        );
+      }
     } finally {
       if (mounted) {
         setState(() {
@@ -1358,8 +1384,10 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
   Widget _codexCliStatusPanel(ThemeData theme) {
     final status = _codexStatus;
     final installed = status?.installed == true;
+    final missingHost = installed && status?.codeModeHostInstalled == false;
+    final ready = installed && !missingHost;
     final cs = theme.colorScheme;
-    final accentColor = installed ? const Color(0xFF16A34A) : cs.primary;
+    final accentColor = ready ? const Color(0xFF16A34A) : cs.primary;
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
@@ -1377,7 +1405,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
             Row(
               children: [
                 Icon(
-                  installed
+                  ready
                       ? Icons.check_circle_outline_rounded
                       : Icons.terminal_rounded,
                   size: 18,
@@ -1390,9 +1418,11 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                         ? (_codexInstallProgress ?? '正在安装官方 Codex CLI...')
                         : _checkingCodex
                             ? '正在检测本地官方 Codex CLI...'
-                            : installed
+                            : ready
                                 ? '官方 Codex CLI 已就绪'
-                                : '尚未安装官方 Codex CLI',
+                                : missingHost
+                                    ? '官方 Codex CLI 缺少 Code Mode 运行组件'
+                                    : '尚未安装官方 Codex CLI',
                     style: theme.textTheme.bodyMedium?.copyWith(
                       fontWeight: FontWeight.w600,
                       color: accentColor,
@@ -1433,7 +1463,9 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
             ],
             const SizedBox(height: 6),
             Text(
-              '在下方填好 API Key、Base URL 与模型即可在聊天中直接使用；API Key 仅通过进程环境变量注入，不会写入 config.toml。',
+              missingHost
+                  ? 'GPT-6 / Code Mode 模型（如 gpt-6.2-sol）依赖 codex-code-mode-host 才能调用工具与 MCP；点击下方补装，或在聊天时会自动补装。'
+                  : '在下方填好 API Key、Base URL 与模型即可在聊天中直接使用；API Key 仅通过进程环境变量注入，不会写入 config.toml。',
               style: theme.textTheme.bodySmall?.copyWith(
                 color: cs.onSurfaceVariant,
               ),
@@ -1441,7 +1473,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
             if (_installingCodex) ...[
               const SizedBox(height: 10),
               const LinearProgressIndicator(),
-            ] else if (!installed) ...[
+            ] else if (!ready) ...[
               const SizedBox(height: 10),
               SizedBox(
                 width: double.infinity,
@@ -1449,7 +1481,9 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                   key: const ValueKey('codex-cli-install-button'),
                   onPressed: _installCodexCli,
                   icon: const Icon(Icons.download_rounded, size: 18),
-                  label: const Text('一键安装官方 Codex CLI'),
+                  label: Text(
+                    missingHost ? '补装 Code Mode 运行组件' : '一键安装官方 Codex CLI',
+                  ),
                 ),
               ),
             ],

@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 
 import '../constants.dart';
 import 'llm_service.dart';
+import 'native_bridge.dart';
 import 'privacy_filter.dart';
 import 'tools/tool_policy.dart';
 import 'tools/tool_registry.dart';
@@ -77,10 +78,22 @@ class CodexToolBridge {
   final Set<ToolCancellationSignal> _activeSignals = {};
   StreamSubscription<HttpRequest>? _listenSub;
   bool _closed = false;
+  int _requestCount = 0;
+  bool _initialized = false;
+  bool _toolsListed = false;
+  int _toolCallCount = 0;
+  int? _lastStatusCode;
+  String? _lastRpcMethod;
 
   int get port => _server.port;
   String get endpointUrl => 'http://127.0.0.1:$port$mcpPath';
   bool get isClosed => _closed;
+  int get requestCount => _requestCount;
+  bool get initialized => _initialized;
+  bool get toolsListed => _toolsListed;
+  int get toolCallCount => _toolCallCount;
+  int? get lastStatusCode => _lastStatusCode;
+  String? get lastRpcMethod => _lastRpcMethod;
 
   /// Tool names currently visible and bridged to Codex CLI.
   List<String> get exposedToolNames => _visibleBridgedDefinitions()
@@ -176,13 +189,18 @@ class CodexToolBridge {
   }
 
   Future<void> _handleRequest(HttpRequest request) async {
+    _requestCount++;
     final response = request.response;
     response.headers.set('Mcp-Session-Id', mcpSessionId);
     response.headers.set(HttpHeaders.cacheControlHeader, 'no-store');
+    var diagRpc = '';
+    var diagTool = '';
+    var diagStatus = HttpStatus.ok;
 
     try {
       if (!_isAuthorized(request)) {
-        response.statusCode = HttpStatus.unauthorized;
+        diagStatus = HttpStatus.unauthorized;
+        response.statusCode = diagStatus;
         response.headers.contentType = ContentType.json;
         response.write(jsonEncode({'error': 'Unauthorized'}));
         await response.close();
@@ -190,7 +208,8 @@ class CodexToolBridge {
       }
 
       if (request.uri.path != mcpPath) {
-        response.statusCode = HttpStatus.notFound;
+        diagStatus = HttpStatus.notFound;
+        response.statusCode = diagStatus;
         response.headers.contentType = ContentType.json;
         response.write(jsonEncode({'error': 'Not Found'}));
         await response.close();
@@ -200,20 +219,23 @@ class CodexToolBridge {
       if (request.method == 'GET') {
         // Per MCP Streamable HTTP spec: servers without out-of-band SSE stream
         // return 405 Method Not Allowed on GET.
-        response.statusCode = HttpStatus.methodNotAllowed;
+        diagStatus = HttpStatus.methodNotAllowed;
+        response.statusCode = diagStatus;
         response.headers.set(HttpHeaders.allowHeader, 'POST, DELETE');
         await response.close();
         return;
       }
 
       if (request.method == 'DELETE') {
-        response.statusCode = HttpStatus.noContent;
+        diagStatus = HttpStatus.noContent;
+        response.statusCode = diagStatus;
         await response.close();
         return;
       }
 
       if (request.method != 'POST') {
-        response.statusCode = HttpStatus.methodNotAllowed;
+        diagStatus = HttpStatus.methodNotAllowed;
+        response.statusCode = diagStatus;
         response.headers.set(HttpHeaders.allowHeader, 'POST, DELETE');
         await response.close();
         return;
@@ -221,7 +243,8 @@ class CodexToolBridge {
 
       final bodyBytes = await _readBoundedBody(request);
       if (bodyBytes == null) {
-        response.statusCode = HttpStatus.requestEntityTooLarge;
+        diagStatus = HttpStatus.requestEntityTooLarge;
+        response.statusCode = diagStatus;
         response.headers.contentType = ContentType.json;
         response.write(jsonEncode({
           'jsonrpc': '2.0',
@@ -236,9 +259,10 @@ class CodexToolBridge {
       try {
         decoded = jsonDecode(utf8.decode(bodyBytes));
       } catch (_) {
+        diagStatus = HttpStatus.badRequest;
         await _sendJsonRpc(
           response,
-          statusCode: HttpStatus.badRequest,
+          statusCode: diagStatus,
           payload: {
             'jsonrpc': '2.0',
             'error': {'code': -32700, 'message': 'Parse error'},
@@ -249,9 +273,10 @@ class CodexToolBridge {
       }
 
       if (decoded is! Map) {
+        diagStatus = HttpStatus.badRequest;
         await _sendJsonRpc(
           response,
-          statusCode: HttpStatus.badRequest,
+          statusCode: diagStatus,
           payload: {
             'jsonrpc': '2.0',
             'error': {'code': -32600, 'message': 'Invalid JSON-RPC request'},
@@ -264,16 +289,22 @@ class CodexToolBridge {
       final rpc = Map<String, dynamic>.from(decoded);
       final id = rpc['id'];
       final method = rpc['method']?.toString() ?? '';
+      diagRpc = method;
+      _lastRpcMethod = method;
       final params = rpc['params'] is Map
           ? Map<String, dynamic>.from(rpc['params'] as Map)
           : const <String, dynamic>{};
+      if (method == 'tools/call') {
+        diagTool = params['name']?.toString().trim() ?? '';
+      }
 
       // JSON-RPC notifications have no `id` and expect 202 Accepted.
       if (!rpc.containsKey('id') || id == null) {
         if (method == 'notifications/cancelled') {
           cancelActiveTools();
         }
-        response.statusCode = HttpStatus.accepted;
+        diagStatus = HttpStatus.accepted;
+        response.statusCode = diagStatus;
         await response.close();
         return;
       }
@@ -285,10 +316,11 @@ class CodexToolBridge {
       );
       await _sendJsonRpc(response, payload: resultPayload);
     } catch (e) {
+      diagStatus = HttpStatus.internalServerError;
       try {
         await _sendJsonRpc(
           response,
-          statusCode: HttpStatus.internalServerError,
+          statusCode: diagStatus,
           payload: {
             'jsonrpc': '2.0',
             'error': {
@@ -299,6 +331,12 @@ class CodexToolBridge {
           },
         );
       } catch (_) {}
+    } finally {
+      _lastStatusCode = diagStatus;
+      NativeBridge.logDiagnostic(
+        'bridge_req #$_requestCount ${request.method} ${request.uri.path} '
+        'status=$diagStatus rpc=$diagRpc${diagTool.isNotEmpty ? ' tool=$diagTool' : ''}',
+      );
     }
   }
 
@@ -309,6 +347,7 @@ class CodexToolBridge {
   }) async {
     switch (method) {
       case 'initialize':
+        _initialized = true;
         final requestedVersion = params['protocolVersion']?.toString();
         final negotiatedVersion = requestedVersion != null &&
                 _supportedProtocolVersions.contains(requestedVersion)
@@ -333,6 +372,7 @@ class CodexToolBridge {
         return {'jsonrpc': '2.0', 'id': id, 'result': <String, dynamic>{}};
 
       case 'tools/list':
+        _toolsListed = true;
         final defs = _visibleBridgedDefinitions();
         return {
           'jsonrpc': '2.0',
@@ -349,6 +389,7 @@ class CodexToolBridge {
         };
 
       case 'tools/call':
+        _toolCallCount++;
         final toolResult = await _handleToolCall(params);
         return {
           'jsonrpc': '2.0',

@@ -21,6 +21,7 @@ class CodexInstallStatus {
     this.binaryPath,
     this.arch,
     this.error,
+    this.codeModeHostInstalled = true,
   });
 
   final bool installed;
@@ -28,6 +29,7 @@ class CodexInstallStatus {
   final String? binaryPath;
   final String? arch;
   final String? error;
+  final bool codeModeHostInstalled;
 }
 
 /// Abstract process handle for unit-testable streaming execution.
@@ -85,6 +87,10 @@ class CodexCliService {
   static const String managedApiKeyEnvName = 'CLAWCHAT_CODEX_API_KEY';
   static const String managedProviderId = 'clawchat_configured';
   static const String defaultInstallBinary = '/usr/local/bin/codex';
+  static const String defaultCodeModeHostBinary =
+      '/usr/local/bin/codex-code-mode-host';
+
+  static Future<bool>? _pendingCodeModeHostInstall;
 
   @visibleForTesting
   static CodexProotCommandRunner? prootRunnerForTesting;
@@ -399,7 +405,8 @@ class CodexCliService {
     ];
   }
 
-  /// Checks whether the official `codex` binary is installed inside Alpine.
+  /// Checks whether the official `codex` binary (and sibling
+  /// `codex-code-mode-host` companion binary) is installed inside Alpine.
   static Future<CodexInstallStatus> checkInstallation() async {
     final runner = prootRunnerForTesting ??
         (String cmd, {int timeout = 30}) =>
@@ -414,9 +421,15 @@ if [ -z "$BIN" ] && [ -x /usr/local/bin/codex ]; then
 fi
 if [ -n "$BIN" ]; then
   VER="$("$BIN" --version 2>&1 | head -n 1 || true)"
-  echo "FOUND|$ARCH|$BIN|$VER"
+  BIN_DIR="$(dirname "$BIN")"
+  if [ -x "$BIN_DIR/codex-code-mode-host" ]; then
+    CMH="1"
+  else
+    CMH="0"
+  fi
+  echo "FOUND|$ARCH|$BIN|$VER|$CMH"
 else
-  echo "MISSING|$ARCH||"
+  echo "MISSING|$ARCH|||"
 fi
 ''',
         timeout: 20,
@@ -429,6 +442,7 @@ fi
       if (line == null) {
         return CodexInstallStatus(
           installed: false,
+          codeModeHostInstalled: false,
           error: raw.trim().isEmpty ? '无法检测 Alpine 环境' : raw.trim(),
         );
       }
@@ -437,24 +451,138 @@ fi
       final arch = parts.length > 1 && parts[1].isNotEmpty ? parts[1] : null;
       final bin = parts.length > 2 && parts[2].isNotEmpty ? parts[2] : null;
       final ver = parts.length > 3 && parts[3].isNotEmpty ? parts[3] : null;
+      final codeModeHostInstalled = found &&
+          (parts.length <= 4 || parts[4].isEmpty || parts[4] == '1');
       return CodexInstallStatus(
         installed: found,
         arch: arch,
         binaryPath: bin,
         version: ver,
+        codeModeHostInstalled: codeModeHostInstalled,
       );
     } catch (e) {
       return CodexInstallStatus(
         installed: false,
+        codeModeHostInstalled: false,
         error: e.toString(),
       );
     }
   }
 
-  /// Installs the official OpenAI Codex CLI musl static binary from GitHub
-  /// Releases (`openai/codex`) into `/usr/local/bin/codex` inside Alpine,
-  /// falling back to `npm install -g @openai/codex` if direct release download
-  /// fails.
+  /// Ensures `codex-code-mode-host` sits next to the installed `codex` binary.
+  ///
+  /// Code-Mode-native models (such as `gpt-6.2-sol`) require this companion
+  /// executable for all tool routing (including MCP tools). Downloads the exact
+  /// release matching `codex --version` first, falling back to `latest`.
+  static Future<bool> ensureCodeModeHostInstalled({
+    void Function(String status)? onProgress,
+  }) async {
+    final existing = _pendingCodeModeHostInstall;
+    if (existing != null) return existing;
+
+    final future = _installCodeModeHostInternal(onProgress: onProgress);
+    _pendingCodeModeHostInstall = future;
+    try {
+      return await future;
+    } finally {
+      if (identical(_pendingCodeModeHostInstall, future)) {
+        _pendingCodeModeHostInstall = null;
+      }
+    }
+  }
+
+  static Future<bool> _installCodeModeHostInternal({
+    void Function(String status)? onProgress,
+  }) async {
+    final runner = prootRunnerForTesting ??
+        (String cmd, {int timeout = 300}) =>
+            NativeBridge.runInProot(cmd, timeout: timeout);
+
+    onProgress?.call('正在下载并安装 Codex Code Mode 运行组件...');
+    const hostScript = r'''
+set -euo pipefail
+BIN="$(command -v codex 2>/dev/null || true)"
+if [ -z "$BIN" ] && [ -x /usr/local/bin/codex ]; then
+  BIN=/usr/local/bin/codex
+fi
+if [ -z "$BIN" ]; then
+  echo "CODEX_MISSING" >&2
+  exit 3
+fi
+BIN_DIR="$(dirname "$BIN")"
+if [ -x "$BIN_DIR/codex-code-mode-host" ]; then
+  echo "ALREADY_INSTALLED:$BIN_DIR/codex-code-mode-host"
+  exit 0
+fi
+
+ARCH="$(uname -m)"
+case "$ARCH" in
+  aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;
+  x86_64|amd64)  TARGET="x86_64-unknown-linux-musl" ;;
+  *) echo "UNSUPPORTED_ARCH:$ARCH" >&2; exit 2 ;;
+esac
+HOST_ASSET="codex-code-mode-host-$TARGET.tar.gz"
+
+if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
+  apk add --no-cache curl tar ca-certificates >/dev/null
+fi
+
+VER_RAW="$("$BIN" --version 2>&1 | head -n 1 || true)"
+VER_NUM="$(printf '%s' "$VER_RAW" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?' | head -n 1 || true)"
+
+TMPDIR_INSTALL="$(mktemp -d /tmp/codex-cmh.XXXXXX)"
+trap 'rm -rf "$TMPDIR_INSTALL"' EXIT
+
+DOWNLOADED=0
+if [ -n "$VER_NUM" ]; then
+  TAG_URL="https://github.com/openai/codex/releases/download/rust-v$VER_NUM/$HOST_ASSET"
+  if curl -fL --retry 2 --connect-timeout 20 --max-time 240 "$TAG_URL" -o "$TMPDIR_INSTALL/cmh.tar.gz"; then
+    DOWNLOADED=1
+  fi
+fi
+if [ "$DOWNLOADED" -eq 0 ]; then
+  LATEST_URL="https://github.com/openai/codex/releases/latest/download/$HOST_ASSET"
+  curl -fL --retry 2 --connect-timeout 20 --max-time 240 "$LATEST_URL" -o "$TMPDIR_INSTALL/cmh.tar.gz"
+fi
+
+tar -xzf "$TMPDIR_INSTALL/cmh.tar.gz" -C "$TMPDIR_INSTALL"
+FOUND_HOST=""
+for candidate in \
+  "$TMPDIR_INSTALL/codex-code-mode-host" \
+  "$TMPDIR_INSTALL/codex-code-mode-host-$TARGET"; do
+  if [ -f "$candidate" ]; then
+    FOUND_HOST="$candidate"
+    break
+  fi
+done
+if [ -z "$FOUND_HOST" ]; then
+  FOUND_HOST="$(find "$TMPDIR_INSTALL" -maxdepth 3 -type f -name 'codex-code-mode-host*' ! -name '*.tar.gz' ! -name '*.sig' | head -n 1 || true)"
+fi
+if [ -z "$FOUND_HOST" ]; then
+  echo "HOST_BINARY_NOT_FOUND_IN_ARCHIVE" >&2
+  exit 4
+fi
+
+mkdir -p "$BIN_DIR"
+cp "$FOUND_HOST" "$BIN_DIR/.codex-code-mode-host.tmp"
+chmod +x "$BIN_DIR/.codex-code-mode-host.tmp"
+mv -f "$BIN_DIR/.codex-code-mode-host.tmp" "$BIN_DIR/codex-code-mode-host"
+echo "INSTALLED_HOST:$BIN_DIR/codex-code-mode-host"
+''';
+
+    try {
+      await runner(hostScript, timeout: 300);
+      return true;
+    } catch (e) {
+      NativeBridge.logDiagnostic('code_mode_host_install_err=$e');
+      return false;
+    }
+  }
+
+  /// Installs the official OpenAI Codex CLI musl static binary and its sibling
+  /// `codex-code-mode-host` companion binary from GitHub Releases
+  /// (`openai/codex`) into `/usr/local/bin/` inside Alpine, falling back to
+  /// `npm install -g @openai/codex` if direct release download fails.
   static Future<CodexInstallStatus> installOfficialCodex({
     void Function(String status)? onProgress,
   }) async {
@@ -462,15 +590,17 @@ fi
         (String cmd, {int timeout = 300}) =>
             NativeBridge.runInProot(cmd, timeout: timeout);
 
-    onProgress?.call('正在下载并安装官方 Codex CLI（musl 原生二进制）...');
+    onProgress?.call('正在下载并安装官方 Codex CLI（含 Code Mode 运行组件）...');
     const installScript = r'''
 set -euo pipefail
 ARCH="$(uname -m)"
 case "$ARCH" in
-  aarch64|arm64) ASSET="codex-aarch64-unknown-linux-musl.tar.gz" ;;
-  x86_64|amd64)  ASSET="codex-x86_64-unknown-linux-musl.tar.gz" ;;
+  aarch64|arm64) TARGET="aarch64-unknown-linux-musl" ;;
+  x86_64|amd64)  TARGET="x86_64-unknown-linux-musl" ;;
   *) echo "UNSUPPORTED_ARCH:$ARCH" >&2; exit 2 ;;
 esac
+ASSET="codex-$TARGET.tar.gz"
+HOST_ASSET="codex-code-mode-host-$TARGET.tar.gz"
 
 if ! command -v curl >/dev/null 2>&1 || ! command -v tar >/dev/null 2>&1; then
   apk add --no-cache curl tar ca-certificates >/dev/null
@@ -485,21 +615,59 @@ if curl -fL --retry 2 --connect-timeout 20 --max-time 240 "$URL" -o "$TMPDIR_INS
   FOUND_BIN=""
   for candidate in \
     "$TMPDIR_INSTALL/codex" \
-    "$TMPDIR_INSTALL/codex-aarch64-unknown-linux-musl" \
-    "$TMPDIR_INSTALL/codex-x86_64-unknown-linux-musl"; do
+    "$TMPDIR_INSTALL/codex-$TARGET"; do
     if [ -f "$candidate" ]; then
       FOUND_BIN="$candidate"
       break
     fi
   done
   if [ -z "$FOUND_BIN" ]; then
-    FOUND_BIN="$(find "$TMPDIR_INSTALL" -maxdepth 3 -type f -name 'codex*' ! -name '*.tar.gz' ! -name '*.sig' | head -n 1 || true)"
+    FOUND_BIN="$(find "$TMPDIR_INSTALL" -maxdepth 3 -type f -name 'codex*' ! -name '*.tar.gz' ! -name '*.sig' ! -name '*code-mode-host*' | head -n 1 || true)"
   fi
   if [ -n "$FOUND_BIN" ]; then
     mkdir -p /usr/local/bin
-    cp "$FOUND_BIN" /usr/local/bin/codex
-    chmod +x /usr/local/bin/codex
-    /usr/local/bin/codex --version
+    cp "$FOUND_BIN" /usr/local/bin/.codex.tmp
+    chmod +x /usr/local/bin/.codex.tmp
+    mv -f /usr/local/bin/.codex.tmp /usr/local/bin/codex
+    VER_RAW="$(/usr/local/bin/codex --version 2>&1 | head -n 1 || true)"
+    VER_NUM="$(printf '%s' "$VER_RAW" | grep -Eo '[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.+-]+)?' | head -n 1 || true)"
+
+    HOST_DOWNLOADED=0
+    if [ -n "$VER_NUM" ]; then
+      HOST_TAG_URL="https://github.com/openai/codex/releases/download/rust-v$VER_NUM/$HOST_ASSET"
+      if curl -fL --retry 2 --connect-timeout 20 --max-time 240 "$HOST_TAG_URL" -o "$TMPDIR_INSTALL/cmh.tar.gz"; then
+        HOST_DOWNLOADED=1
+      fi
+    fi
+    if [ "$HOST_DOWNLOADED" -eq 0 ]; then
+      HOST_LATEST_URL="https://github.com/openai/codex/releases/latest/download/$HOST_ASSET"
+      if curl -fL --retry 2 --connect-timeout 20 --max-time 240 "$HOST_LATEST_URL" -o "$TMPDIR_INSTALL/cmh.tar.gz"; then
+        HOST_DOWNLOADED=1
+      fi
+    fi
+    if [ "$HOST_DOWNLOADED" -eq 1 ]; then
+      mkdir -p "$TMPDIR_INSTALL/cmh"
+      tar -xzf "$TMPDIR_INSTALL/cmh.tar.gz" -C "$TMPDIR_INSTALL/cmh"
+      FOUND_HOST=""
+      for candidate in \
+        "$TMPDIR_INSTALL/cmh/codex-code-mode-host" \
+        "$TMPDIR_INSTALL/cmh/codex-code-mode-host-$TARGET"; do
+        if [ -f "$candidate" ]; then
+          FOUND_HOST="$candidate"
+          break
+        fi
+      done
+      if [ -z "$FOUND_HOST" ]; then
+        FOUND_HOST="$(find "$TMPDIR_INSTALL/cmh" -maxdepth 3 -type f -name 'codex-code-mode-host*' ! -name '*.tar.gz' ! -name '*.sig' | head -n 1 || true)"
+      fi
+      if [ -n "$FOUND_HOST" ]; then
+        cp "$FOUND_HOST" /usr/local/bin/.codex-code-mode-host.tmp
+        chmod +x /usr/local/bin/.codex-code-mode-host.tmp
+        mv -f /usr/local/bin/.codex-code-mode-host.tmp /usr/local/bin/codex-code-mode-host
+      fi
+    fi
+
+    echo "$VER_RAW"
     exit 0
   fi
 fi
@@ -511,7 +679,7 @@ codex --version
 ''';
 
     try {
-      await runner(installScript, timeout: 360);
+      await runner(installScript, timeout: 420);
       onProgress?.call('正在校验安装结果...');
       return await checkInstallation();
     } catch (e) {
@@ -519,6 +687,7 @@ codex --version
       if (status.installed) return status;
       return CodexInstallStatus(
         installed: false,
+        codeModeHostInstalled: false,
         arch: status.arch,
         error: '官方 Codex CLI 安装失败：$e',
       );
@@ -946,20 +1115,36 @@ class CodexCliRunner {
         );
         return;
       }
+
+      // Auto-heal missing `codex-code-mode-host` for existing installations
+      // (required by Code-Mode-native models such as gpt-6.2-sol).
+      final codexBinHost =
+          File('$rootfsDir${CodexCliService.defaultInstallBinary}');
+      final codeModeHostBin =
+          File('$rootfsDir${CodexCliService.defaultCodeModeHostBinary}');
+      if (codexBinHost.existsSync() && !codeModeHostBin.existsSync()) {
+        NativeBridge.logDiagnostic('code_mode_host_autofix start');
+        final ok = await CodexCliService.ensureCodeModeHostInstalled();
+        NativeBridge.logDiagnostic('code_mode_host_autofix ok=$ok');
+        if (_cancelled) return;
+      }
     }
 
     final codexCmd = CodexCliService.buildExecCommand(
       cwd: cwd,
       threadId: threadId,
     );
+    final noProxyValue = _mergeLoopbackNoProxy(envVars);
     final args = TerminalService.buildProotExecArgs(
       prootConfig,
       command: codexCmd,
       cwd: cwd,
       mountStorage: false,
-      guestEnv: const {
+      guestEnv: {
         'CODEX_HOME': CodexCliService.managedCodexHomeGuest,
         'SHELL': '/bin/bash',
+        'NO_PROXY': noProxyValue,
+        'no_proxy': noProxyValue,
       },
     );
 
@@ -967,6 +1152,8 @@ class CodexCliRunner {
     final extraEnv = <String, String>{
       ...envVars,
       'CODEX_HOME': CodexCliService.managedCodexHomeGuest,
+      'NO_PROXY': noProxyValue,
+      'no_proxy': noProxyValue,
       if (trimmedKey.isNotEmpty) ...{
         CodexCliService.managedApiKeyEnvName: trimmedKey,
         'CODEX_API_KEY': trimmedKey,
@@ -980,6 +1167,12 @@ class CodexCliRunner {
       extraEnv: extraEnv,
     );
 
+    NativeBridge.logDiagnostic(
+      'codex_launch model=$model thread=${threadId != null && threadId.isNotEmpty ? 'resume' : 'new'} '
+      'cwd=$cwd mcp=${toolBridge?.endpointUrl ?? 'none'} '
+      'exposed=[${(toolBridge?.exposedToolNames ?? const []).join(',')}]',
+    );
+
     final CodexManagedProcess process;
     try {
       process = await _processStarter(
@@ -989,6 +1182,9 @@ class CodexCliRunner {
       );
       _activeProcess = process;
     } catch (e) {
+      NativeBridge.logDiagnostic(
+        'codex_spawn_failed err=${redact(e.toString())}',
+      );
       yield AgentError('启动官方 Codex CLI 失败：${redact(e.toString())}');
       return;
     }
@@ -1005,6 +1201,7 @@ class CodexCliRunner {
     final parser = CodexJsonlParser();
     final controller = StreamController<AgentEvent>();
     var reportedThreadId = false;
+    final eventTrace = <String>[];
 
     final stdoutSub = process.stdout
         .transform(const Utf8Decoder(allowMalformed: true))
@@ -1012,6 +1209,7 @@ class CodexCliRunner {
         .listen(
       (line) {
         if (_cancelled) return;
+        _recordDiagEvent(line, eventTrace, redact);
         final events = parser.parseLine(line);
         if (!reportedThreadId && parser.threadId != null) {
           reportedThreadId = true;
@@ -1043,8 +1241,20 @@ class CodexCliRunner {
       onDone: () async {
         final code = await process.exitCode;
         await stderrSub.cancel();
+        final stderrText = redact(stderrBuf.toString().trim());
+        final stderrPreview = stderrText.length > 900
+            ? '${stderrText.substring(0, 900)}...'
+            : stderrText;
+        NativeBridge.logDiagnostic(
+          'codex_done exit=$code bridgeReqs=${toolBridge?.requestCount ?? -1} '
+          'init=${toolBridge?.initialized ?? false} '
+          'listed=${toolBridge?.toolsListed ?? false} '
+          'calls=${toolBridge?.toolCallCount ?? 0} '
+          'hadTools=${parser.hadToolCalls} '
+          'events=[${eventTrace.join(',')}] '
+          'stderr=${stderrPreview.replaceAll('\n', ' | ')}',
+        );
         if (!_cancelled && !controller.isClosed) {
-          final stderrText = redact(stderrBuf.toString().trim());
           if (code != 0) {
             if (parser.lastError == null) {
               final missing = stderrText.contains('No such file') ||
@@ -1107,6 +1317,59 @@ class CodexCliRunner {
         await controller.close();
       }
     }
+  }
+
+  static String _mergeLoopbackNoProxy(Map<String, String> envVars) {
+    final entries = <String>[];
+    void addAll(String? raw) {
+      if (raw == null || raw.trim().isEmpty) return;
+      for (final part in raw.split(',')) {
+        final clean = part.trim();
+        if (clean.isNotEmpty && !entries.contains(clean)) {
+          entries.add(clean);
+        }
+      }
+    }
+
+    addAll(envVars['NO_PROXY']);
+    addAll(envVars['no_proxy']);
+    addAll('127.0.0.1,localhost,::1');
+    return entries.join(',');
+  }
+
+  static void _recordDiagEvent(
+    String rawLine,
+    List<String> trace,
+    String Function(String) redact,
+  ) {
+    if (trace.length >= 24) return;
+    final trimmed = rawLine.trim();
+    if (!trimmed.startsWith('{')) return;
+    try {
+      final decoded = jsonDecode(trimmed);
+      if (decoded is! Map) return;
+      final type = decoded['type']?.toString() ?? '';
+      if (type.isEmpty) return;
+      final item = decoded['item'];
+      if (item is Map) {
+        final itemType = item['type']?.toString() ?? '';
+        final status = item['status']?.toString() ?? '';
+        final tool = item['tool']?.toString() ?? '';
+        if (itemType == 'error') {
+          final msg = redact(item['message']?.toString() ?? '');
+          final shortMsg = msg.length > 160 ? '${msg.substring(0, 160)}...' : msg;
+          trace.add('$type:error($shortMsg)');
+          return;
+        }
+        final suffix = [
+          if (tool.isNotEmpty) tool,
+          if (status.isNotEmpty) status,
+        ].join('/');
+        trace.add(suffix.isEmpty ? '$type:$itemType' : '$type:$itemType($suffix)');
+        return;
+      }
+      trace.add(type);
+    } catch (_) {}
   }
 
   /// Helper to build a safe fallback operation id if needed.

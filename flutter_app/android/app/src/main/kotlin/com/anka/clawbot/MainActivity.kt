@@ -287,6 +287,28 @@ class MainActivity : FlutterActivity() {
                 "getProotPath" -> result.success(processManager.getProotPath())
                 "getArch" -> result.success(ArchUtils.getArch())
                 "getFilesDir" -> result.success(filesDir)
+                "logDiag" -> {
+                    val msg = call.argument<String>("message")?.trim().orEmpty()
+                    val reset = call.argument<Boolean>("reset") ?: false
+                    if (msg.isNotEmpty()) {
+                        val bounded = msg.take(1500)
+                        Log.w("ClawChatDiag", bounded)
+                        try {
+                            val extDir = getExternalFilesDir(null)
+                            if (extDir != null) {
+                                extDir.mkdirs()
+                                val diagFile = File(extDir, "codex_diag.log")
+                                val line = "${System.currentTimeMillis()} $bounded\n"
+                                if (reset || diagFile.length() > 65536L) {
+                                    diagFile.writeText(line)
+                                } else {
+                                    diagFile.appendText(line)
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                    result.success(true)
+                }
                 "stagePickedContentUri" -> {
                     val uri = call.argument<String>("uri")
                     val displayName = call.argument<String>("displayName")

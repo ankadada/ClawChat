@@ -742,7 +742,13 @@ class ChatProvider extends ChangeNotifier {
               '_codex_api_key': profile.apiKey.trim(),
           },
         );
+        NativeBridge.logDiagnostic(
+          'bridge_start ok port=${codexBridge.port} '
+          'tools=[${codexBridge.exposedToolNames.join(',')}]',
+          reset: true,
+        );
       } catch (e) {
+        NativeBridge.logDiagnostic('bridge_start FAILED: $e', reset: true);
         debugPrint('Failed to start CodexToolBridge: $e');
       }
       eventStream = runner.run(

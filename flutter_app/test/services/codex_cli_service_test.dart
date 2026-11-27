@@ -175,18 +175,39 @@ void main() {
 
     test('checkInstallation parses FOUND and MISSING probes', () async {
       CodexCliService.prootRunnerForTesting = (cmd, {int timeout = 30}) async =>
-          'FOUND|aarch64|/usr/local/bin/codex|codex-cli 0.172.0\n';
+          'FOUND|aarch64|/usr/local/bin/codex|codex-cli 0.172.0|1\n';
       final found = await CodexCliService.checkInstallation();
       expect(found.installed, isTrue);
+      expect(found.codeModeHostInstalled, isTrue);
       expect(found.arch, 'aarch64');
       expect(found.binaryPath, '/usr/local/bin/codex');
       expect(found.version, 'codex-cli 0.172.0');
 
       CodexCliService.prootRunnerForTesting = (cmd, {int timeout = 30}) async =>
-          'MISSING|aarch64||\n';
+          'FOUND|aarch64|/usr/local/bin/codex|codex-cli 0.172.0|0\n';
+      final missingHost = await CodexCliService.checkInstallation();
+      expect(missingHost.installed, isTrue);
+      expect(missingHost.codeModeHostInstalled, isFalse);
+
+      CodexCliService.prootRunnerForTesting = (cmd, {int timeout = 30}) async =>
+          'MISSING|aarch64|||\n';
       final missing = await CodexCliService.checkInstallation();
       expect(missing.installed, isFalse);
+      expect(missing.codeModeHostInstalled, isFalse);
       expect(missing.arch, 'aarch64');
+    });
+
+    test('ensureCodeModeHostInstalled downloads version-matched host binary', () async {
+      String? capturedScript;
+      CodexCliService.prootRunnerForTesting = (cmd, {int timeout = 30}) async {
+        capturedScript = cmd;
+        return 'INSTALLED_HOST:/usr/local/bin/codex-code-mode-host\n';
+      };
+      final ok = await CodexCliService.ensureCodeModeHostInstalled();
+      expect(ok, isTrue);
+      expect(capturedScript, contains('codex-code-mode-host-'));
+      expect(capturedScript, contains('releases/download/rust-v'));
+      expect(capturedScript, contains('codex-code-mode-host'));
     });
   });
 
@@ -364,6 +385,9 @@ void main() {
       // API key is injected via OS process env, NEVER in CLI argv.
       expect(capturedEnv?[CodexCliService.managedApiKeyEnvName], secretKey);
       expect(capturedEnv?['CODEX_API_KEY'], secretKey);
+      expect(capturedEnv?['NO_PROXY'], contains('127.0.0.1'));
+      expect(capturedEnv?['NO_PROXY'], contains('localhost'));
+      expect(capturedEnv?['no_proxy'], contains('127.0.0.1'));
       expect(capturedArgs!.join(' '), isNot(contains(secretKey)));
       expect(fakeProc.stdinSink.written.toString(), 'Inspect workspace');
       expect(fakeProc.stdinSink.closed, isTrue);
