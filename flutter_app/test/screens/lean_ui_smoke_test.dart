@@ -474,12 +474,27 @@ void main() {
     // Recommended image category should show gpt-image-2 and gemini-3-pro-image.
     expect(find.text('gpt-image-2'), findsOneWidget);
     expect(find.text('gemini-3-pro-image'), findsOneWidget);
+    await tester.tap(find.text('gpt-image-2'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('gemini-3-pro-image'));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('media-model-confirm-button')));
     await tester.pumpAndSettle();
 
+    expect(
+      provider.prefs.imageGenModels,
+      ['gpt-image-2', 'gemini-3-pro-image'],
+    );
+    expect(provider.prefs.imageGenModel, 'gpt-image-2');
+
+    // Tap backup chip to promote it to default model.
+    await tester.tap(find.text('gemini-3-pro-image'));
+    await tester.pumpAndSettle();
     expect(provider.prefs.imageGenModel, 'gemini-3-pro-image');
+    expect(
+      provider.prefs.imageGenModels,
+      ['gemini-3-pro-image', 'gpt-image-2'],
+    );
     expect(tester.takeException(), isNull);
   });
 }

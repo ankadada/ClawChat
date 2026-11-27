@@ -24,9 +24,8 @@ Future<String> _defaultRootfsDirProvider() async {
   return '$filesDir/rootfs/alpine';
 }
 
-/// Shared credential resolution, workspace path safety, and HTTP helpers for
-/// ClawChat's multimodal media tools (`generate_image`, `text_to_speech`,
-/// `transcribe_audio`, `generate_video`).
+/// Shared credential resolution, multi-model fallback queue, workspace path
+/// safety, and HTTP helpers for ClawChat's multimodal media tools.
 class _MediaToolSupport {
   static const String workspaceRoot = '/root/workspace';
   static const String generatedDir = '/root/workspace/generated';
@@ -35,16 +34,71 @@ class _MediaToolSupport {
   static const int maxAudioDownloadBytes = 30 * 1024 * 1024;
   static const int maxVideoDownloadBytes = 100 * 1024 * 1024;
 
-  static ({String baseUrl, String apiKey, String model}) resolveConfig({
+  static String formatCandidatesHint(List<String> models) {
+    if (models.isEmpty) return '';
+    if (models.length == 1) {
+      return ' Configured default model: ${models.first}.';
+    }
+    return ' Default model: ${models.first}. Enabled candidate models '
+        '(pass exact ID via `model` when user requests a specific one; '
+        'auto-falls back in order on failure): ${models.join(', ')}.';
+  }
+
+  /// Resolves an optional caller-supplied [overrideModel] against the user's
+  /// enabled [configuredModels] (exact -> case-insensitive -> suffix -> unique
+  /// substring match) so shorthand requests like "seedream-5-5" resolve cleanly
+  /// to "bytedance-seed/seedream-5-5".
+  static String matchConfiguredModel(
+    String rawOverride,
+    List<String> configuredModels,
+  ) {
+    final trimmed = rawOverride.trim();
+    if (trimmed.isEmpty || configuredModels.isEmpty) return trimmed;
+    if (configuredModels.contains(trimmed)) return trimmed;
+
+    final lower = trimmed.toLowerCase();
+    for (final m in configuredModels) {
+      if (m.toLowerCase() == lower) return m;
+    }
+    for (final m in configuredModels) {
+      if (m.toLowerCase().endsWith('/$lower')) return m;
+    }
+    final substringMatches = configuredModels
+        .where((m) => m.toLowerCase().contains(lower))
+        .toList(growable: false);
+    if (substringMatches.length == 1) {
+      return substringMatches.first;
+    }
+    return trimmed;
+  }
+
+  static ({String baseUrl, String apiKey, List<String> candidates})
+      resolveConfig({
     required PreferencesService prefs,
-    required String configuredModel,
+    required List<String> configuredModels,
     String? overrideModel,
     required String settingLabel,
   }) {
-    final model = (overrideModel ?? '').trim().isNotEmpty
-        ? overrideModel!.trim()
-        : configuredModel.trim();
-    if (model.isEmpty) {
+    final override = (overrideModel ?? '').trim();
+    final candidates = <String>[];
+    if (override.isNotEmpty) {
+      final matched = matchConfiguredModel(override, configuredModels);
+      candidates.add(matched);
+      for (final m in configuredModels) {
+        if (m != matched && !candidates.contains(m)) {
+          candidates.add(m);
+        }
+      }
+    } else {
+      for (final m in configuredModels) {
+        final trimmed = m.trim();
+        if (trimmed.isNotEmpty && !candidates.contains(trimmed)) {
+          candidates.add(trimmed);
+        }
+      }
+    }
+
+    if (candidates.isEmpty) {
       throw _MediaConfigException(
         '尚未配置$settingLabel模型。请前往「设置 → 模型与 API → 多模态模型」选择对应模型后重试。',
       );
@@ -60,7 +114,58 @@ class _MediaToolSupport {
     final baseUrl = rawBaseUrl.isNotEmpty
         ? rawBaseUrl
         : 'https://api.openai.com/v1';
-    return (baseUrl: baseUrl, apiKey: apiKey, model: model);
+    return (baseUrl: baseUrl, apiKey: apiKey, candidates: candidates);
+  }
+
+  /// Runs [attempt] sequentially across [candidates], stopping immediately on
+  /// cancellation, local config/path errors, or 401/403 auth errors, and
+  /// automatically falling back to the next candidate on model/upstream errors.
+  static Future<({T value, String usedModel, List<String> fallbackNotes})>
+      runWithFallback<T>({
+    required List<String> candidates,
+    required String apiKey,
+    ToolCancellationSignal? cancellationSignal,
+    required Future<T> Function(String model) attempt,
+  }) async {
+    final failures = <String>[];
+    for (var i = 0; i < candidates.length; i++) {
+      cancellationSignal?.throwIfCancellationRequested(
+        sideEffectsPrevented: i == 0,
+      );
+      final model = candidates[i];
+      try {
+        final value = await attempt(model);
+        return (
+          value: value,
+          usedModel: model,
+          fallbackNotes: failures,
+        );
+      } on ToolExecutionCancelledException {
+        rethrow;
+      } on _MediaConfigException {
+        rethrow;
+      } on _MediaNonRetryableException {
+        rethrow;
+      } catch (e) {
+        final msg = redact(
+          e.toString().replaceFirst(RegExp(r'^Exception:\s*'), ''),
+          apiKey,
+        );
+        failures.add('$model 失败（$msg）');
+        if (i == candidates.length - 1) {
+          throw _MediaAllCandidatesFailedException(failures);
+        }
+      }
+    }
+    throw _MediaAllCandidatesFailedException(failures);
+  }
+
+  static void throwIfAuthFailure(int statusCode, String body, String apiKey) {
+    if (statusCode == 401 || statusCode == 403) {
+      throw _MediaNonRetryableException(
+        '认证失败（HTTP $statusCode）：${truncateError(body, apiKey)}',
+      );
+    }
   }
 
   static String redact(String text, String apiKey) {
@@ -70,8 +175,8 @@ class _MediaToolSupport {
 
   static String truncateError(String body, String apiKey) {
     final clean = redact(body.trim(), apiKey);
-    if (clean.length <= 500) return clean;
-    return '${clean.substring(0, 500)}...';
+    if (clean.length <= 400) return clean;
+    return '${clean.substring(0, 400)}...';
   }
 
   /// Normalizes a guest path and ensures it stays strictly under
@@ -121,7 +226,8 @@ class _MediaToolSupport {
       final canonicalRoot = workspaceHostDir.resolveSymbolicLinksSync();
       final canonicalParent = hostFile.parent.resolveSymbolicLinksSync();
       if (canonicalParent != canonicalRoot &&
-          !canonicalParent.startsWith('$canonicalRoot${Platform.pathSeparator}')) {
+          !canonicalParent
+              .startsWith('$canonicalRoot${Platform.pathSeparator}')) {
         throw const _MediaConfigException(
           '路径安全校验失败：目标目录超出 /root/workspace 范围。',
         );
@@ -203,10 +309,24 @@ class _MediaConfigException implements Exception {
   String toString() => message;
 }
 
+class _MediaNonRetryableException implements Exception {
+  final String message;
+  const _MediaNonRetryableException(this.message);
+  @override
+  String toString() => message;
+}
+
+class _MediaAllCandidatesFailedException implements Exception {
+  final List<String> failures;
+  const _MediaAllCandidatesFailedException(this.failures);
+  @override
+  String toString() => failures.join('；');
+}
+
 /// Generates images via OpenAI-compatible `/v1/images/generations` or
 /// multimodal `/v1/chat/completions` (for Gemini / Nano Banana image models),
-/// saves them to `/root/workspace/generated/`, and returns the workspace path
-/// so ClawChat renders inline previews automatically.
+/// supports multi-model fallback in priority order, saves outputs under
+/// `/root/workspace/generated/`, and displays them inline in chat.
 class ImageGenTool extends Tool {
   ImageGenTool(
     this._prefs, {
@@ -227,7 +347,8 @@ class ImageGenTool extends Tool {
       'Generate an image from a text prompt using the configured multimodal '
       'image model (e.g. GPT Image, Gemini Image, Nano Banana, Qwen Image, '
       'Seedream, MAI Image). Saves the resulting image to '
-      '/root/workspace/generated/ and displays it inline in chat.';
+      '/root/workspace/generated/ and displays it inline in chat.'
+      '${_MediaToolSupport.formatCandidatesHint(_prefs.imageGenModels)}';
 
   @override
   Map<String, dynamic> get inputSchema => {
@@ -256,7 +377,8 @@ class ImageGenTool extends Tool {
           'model': {
             'type': 'string',
             'description':
-                'Optional model ID override. Omit to use the model configured in Settings.',
+                'Optional model ID override. Omit to use the default model.'
+                '${_prefs.imageGenModels.isNotEmpty ? ' Enabled: ${_prefs.imageGenModels.join(', ')}.' : ''}',
           },
           'output_path': {
             'type': 'string',
@@ -273,7 +395,31 @@ class ImageGenTool extends Tool {
   }
 
   @override
-  Future<String> execute(Map<String, dynamic> input) async {
+  Future<String> execute(Map<String, dynamic> input) =>
+      _executeWithCancellation(input, null);
+
+  @override
+  Future<ToolResultPayload> executeResultWithOperationAndCancellation(
+    Map<String, dynamic> input, {
+    String? sessionId,
+    required String operationId,
+    required ToolCancellationSignal cancellationSignal,
+    RunTaintSet? runTaintSet,
+  }) async {
+    cancellationSignal.throwIfCancellationRequested();
+    final output = await _executeWithCancellation(input, cancellationSignal);
+    return ToolResultFormatter.format(
+      toolName: name,
+      input: input,
+      output: output,
+      isError: output.startsWith('Error:'),
+    );
+  }
+
+  Future<String> _executeWithCancellation(
+    Map<String, dynamic> input,
+    ToolCancellationSignal? cancellationSignal,
+  ) async {
     final prompt = (input['prompt']?.toString() ?? '').trim();
     if (prompt.isEmpty) {
       return 'Error: prompt is required for generate_image.';
@@ -284,11 +430,17 @@ class ImageGenTool extends Tool {
     final overrideModel = input['model']?.toString();
     final customOutput = input['output_path']?.toString().trim();
 
-    final ({String baseUrl, String apiKey, String model}) cfg;
+    if (customOutput != null &&
+        customOutput.isNotEmpty &&
+        _MediaToolSupport.normalizeWorkspacePath(customOutput) == null) {
+      return 'Error: 路径不合法：文件必须位于 /root/workspace/ 目录下且不能包含路径穿越。';
+    }
+
+    final ({String baseUrl, String apiKey, List<String> candidates}) cfg;
     try {
       cfg = _MediaToolSupport.resolveConfig(
         prefs: _prefs,
-        configuredModel: _prefs.imageGenModel,
+        configuredModels: _prefs.imageGenModels,
         overrideModel: overrideModel,
         settingLabel: '图像生成',
       );
@@ -303,111 +455,24 @@ class ImageGenTool extends Tool {
     );
 
     try {
-      final preferChat = _prefersChatCompletions(cfg.model);
-      _ExtractedImage? extracted;
-      String? primaryError;
-
-      Future<_ExtractedImage?> runImagesApi() async {
-        final url = LlmService.joinEndpointUrl(
-          cfg.baseUrl,
-          '/v1/images/generations',
-        );
-        final uri = ApiValidator.validateBearerUrl(
-          url,
-          context: 'Image generation endpoint',
-        );
-        final body = <String, dynamic>{
-          'model': cfg.model,
-          'prompt': prompt,
-          'n': 1,
-          if (size != null && size.isNotEmpty) 'size': size,
-          if (quality != null && quality.isNotEmpty) 'quality': quality,
-        };
-        final response = await _MediaToolSupport.sendJson(
+      final outcome = await _MediaToolSupport.runWithFallback<_ExtractedImage>(
+        candidates: cfg.candidates,
+        apiKey: cfg.apiKey,
+        cancellationSignal: cancellationSignal,
+        attempt: (model) => _generateForSingleModel(
           client: client,
-          method: 'POST',
-          uri: uri,
-          apiKey: cfg.apiKey,
-          body: body,
-          timeout: const Duration(seconds: 120),
-        );
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          primaryError =
-              'HTTP ${response.statusCode}: ${_MediaToolSupport.truncateError(response.body, cfg.apiKey)}';
-          return null;
-        }
-        return _extractFromResponseBody(
-          response.body,
-          client: client,
+          baseUrl: cfg.baseUrl,
           apiBaseUri: apiBaseUri,
           apiKey: cfg.apiKey,
-        );
-      }
+          model: model,
+          prompt: prompt,
+          size: size,
+          aspectRatio: aspectRatio,
+          quality: quality,
+        ),
+      );
 
-      Future<_ExtractedImage?> runChatApi() async {
-        final url = LlmService.joinEndpointUrl(
-          cfg.baseUrl,
-          '/v1/chat/completions',
-        );
-        final uri = ApiValidator.validateBearerUrl(
-          url,
-          context: 'Image chat completions endpoint',
-        );
-        final effectivePrompt = (aspectRatio != null && aspectRatio.isNotEmpty)
-            ? '$prompt\n(Aspect ratio: $aspectRatio)'
-            : (size != null && size.isNotEmpty)
-                ? '$prompt\n(Target size: $size)'
-                : prompt;
-        final body = <String, dynamic>{
-          'model': cfg.model,
-          'messages': [
-            {'role': 'user', 'content': effectivePrompt},
-          ],
-          'modalities': ['image', 'text'],
-        };
-        final response = await _MediaToolSupport.sendJson(
-          client: client,
-          method: 'POST',
-          uri: uri,
-          apiKey: cfg.apiKey,
-          body: body,
-          timeout: const Duration(seconds: 120),
-        );
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          primaryError =
-              'HTTP ${response.statusCode}: ${_MediaToolSupport.truncateError(response.body, cfg.apiKey)}';
-          return null;
-        }
-        return _extractFromResponseBody(
-          response.body,
-          client: client,
-          apiBaseUri: apiBaseUri,
-          apiKey: cfg.apiKey,
-        );
-      }
-
-      if (preferChat) {
-        extracted = await runChatApi();
-        if (extracted == null) {
-          final firstErr = primaryError;
-          primaryError = null;
-          extracted = await runImagesApi();
-          if (extracted == null) {
-            return 'Error: 图像生成失败（${cfg.model}）。${firstErr ?? primaryError ?? '响应中未包含图像数据。'}';
-          }
-        }
-      } else {
-        extracted = await runImagesApi();
-        if (extracted == null) {
-          final firstErr = primaryError;
-          primaryError = null;
-          extracted = await runChatApi();
-          if (extracted == null) {
-            return 'Error: 图像生成失败（${cfg.model}）。${firstErr ?? primaryError ?? '响应中未包含图像数据。'}';
-          }
-        }
-      }
-
+      final extracted = outcome.value;
       final detectedMime = ToolResultImageResolver.detectMediaType(
         extracted.bytes,
       );
@@ -430,17 +495,148 @@ class ImageGenTool extends Tool {
       final kb = (extracted.bytes.length / 1024).toStringAsFixed(1);
       final buf = StringBuffer()
         ..writeln('图像已生成并保存至： ${target.guestPath}')
-        ..writeln('模型：${cfg.model} | 大小：$kb KB');
+        ..writeln('模型：${outcome.usedModel} | 大小：$kb KB');
+      if (outcome.fallbackNotes.isNotEmpty) {
+        buf.writeln('自动回退记录：${outcome.fallbackNotes.join('；')}');
+      }
       if (extracted.revisedPrompt != null &&
           extracted.revisedPrompt!.trim().isNotEmpty) {
         buf.writeln('说明：${extracted.revisedPrompt!.trim()}');
       }
       return buf.toString().trim();
+    } on ToolExecutionCancelledException {
+      rethrow;
     } on _MediaConfigException catch (e) {
       return 'Error: ${e.message}';
+    } on _MediaNonRetryableException catch (e) {
+      return 'Error: ${e.message}';
+    } on _MediaAllCandidatesFailedException catch (e) {
+      return 'Error: 图像生成失败（${e.failures.join('；')}）';
     } catch (e) {
       return 'Error: 图像生成异常：${_MediaToolSupport.redact(e.toString(), cfg.apiKey)}';
     }
+  }
+
+  Future<_ExtractedImage> _generateForSingleModel({
+    required http.Client client,
+    required String baseUrl,
+    required Uri apiBaseUri,
+    required String apiKey,
+    required String model,
+    required String prompt,
+    String? size,
+    String? aspectRatio,
+    String? quality,
+  }) async {
+    String? primaryError;
+
+    Future<_ExtractedImage?> runImagesApi() async {
+      final url = LlmService.joinEndpointUrl(baseUrl, '/v1/images/generations');
+      final uri = ApiValidator.validateBearerUrl(
+        url,
+        context: 'Image generation endpoint',
+      );
+      final body = <String, dynamic>{
+        'model': model,
+        'prompt': prompt,
+        'n': 1,
+        if (size != null && size.isNotEmpty) 'size': size,
+        if (quality != null && quality.isNotEmpty) 'quality': quality,
+      };
+      final response = await _MediaToolSupport.sendJson(
+        client: client,
+        method: 'POST',
+        uri: uri,
+        apiKey: apiKey,
+        body: body,
+        timeout: const Duration(seconds: 120),
+      );
+      _MediaToolSupport.throwIfAuthFailure(
+        response.statusCode,
+        response.body,
+        apiKey,
+      );
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        primaryError =
+            'HTTP ${response.statusCode}: ${_MediaToolSupport.truncateError(response.body, apiKey)}';
+        return null;
+      }
+      return _extractFromResponseBody(
+        response.body,
+        client: client,
+        apiBaseUri: apiBaseUri,
+        apiKey: apiKey,
+      );
+    }
+
+    Future<_ExtractedImage?> runChatApi() async {
+      final url = LlmService.joinEndpointUrl(baseUrl, '/v1/chat/completions');
+      final uri = ApiValidator.validateBearerUrl(
+        url,
+        context: 'Image chat completions endpoint',
+      );
+      final effectivePrompt = (aspectRatio != null && aspectRatio.isNotEmpty)
+          ? '$prompt\n(Aspect ratio: $aspectRatio)'
+          : (size != null && size.isNotEmpty)
+              ? '$prompt\n(Target size: $size)'
+              : prompt;
+      final body = <String, dynamic>{
+        'model': model,
+        'messages': [
+          {'role': 'user', 'content': effectivePrompt},
+        ],
+        'modalities': ['image', 'text'],
+      };
+      final response = await _MediaToolSupport.sendJson(
+        client: client,
+        method: 'POST',
+        uri: uri,
+        apiKey: apiKey,
+        body: body,
+        timeout: const Duration(seconds: 120),
+      );
+      _MediaToolSupport.throwIfAuthFailure(
+        response.statusCode,
+        response.body,
+        apiKey,
+      );
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        primaryError =
+            'HTTP ${response.statusCode}: ${_MediaToolSupport.truncateError(response.body, apiKey)}';
+        return null;
+      }
+      return _extractFromResponseBody(
+        response.body,
+        client: client,
+        apiBaseUri: apiBaseUri,
+        apiKey: apiKey,
+      );
+    }
+
+    final preferChat = _prefersChatCompletions(model);
+    _ExtractedImage? extracted;
+    if (preferChat) {
+      extracted = await runChatApi();
+      if (extracted == null) {
+        final firstErr = primaryError;
+        primaryError = null;
+        extracted = await runImagesApi();
+        if (extracted == null) {
+          throw Exception(firstErr ?? primaryError ?? '响应中未包含图像数据');
+        }
+      }
+    } else {
+      extracted = await runImagesApi();
+      if (extracted == null) {
+        final firstErr = primaryError;
+        primaryError = null;
+        extracted = await runChatApi();
+        if (extracted == null) {
+          throw Exception(firstErr ?? primaryError ?? '响应中未包含图像数据');
+        }
+      }
+    }
+    return extracted;
   }
 
   static Future<_ExtractedImage?> _extractFromResponseBody(
@@ -487,7 +683,6 @@ class ImageGenTool extends Tool {
         final msg = Map<String, dynamic>.from(message);
         String? noteText;
 
-        // 2a. message.images[] (OpenRouter / LiteLLM format)
         final images = msg['images'];
         if (images is List) {
           for (final item in images) {
@@ -507,7 +702,6 @@ class ImageGenTool extends Tool {
           }
         }
 
-        // 2b. message.content as List of parts
         final content = msg['content'];
         if (content is List) {
           Uint8List? foundBytes;
@@ -532,7 +726,6 @@ class ImageGenTool extends Tool {
           }
         }
 
-        // 2c. message.content as String containing data URI or markdown URL
         if (content is String && content.isNotEmpty) {
           final dataMatch = RegExp(
             r'data:image/(?:png|jpe?g|webp|gif);base64,([A-Za-z0-9+/=\s]+)',
@@ -645,7 +838,7 @@ class _ExtractedImage {
 }
 
 /// Synthesizes speech from text via OpenAI-compatible `/v1/audio/speech`
-/// (supports Qwen Audio TTS, ElevenLabs via proxy, OpenAI TTS, etc.).
+/// with automatic ordered fallback across configured TTS models.
 class TextToSpeechTool extends Tool {
   TextToSpeechTool(
     this._prefs, {
@@ -665,7 +858,8 @@ class TextToSpeechTool extends Tool {
   String get description =>
       'Convert text into an audio speech file using the configured TTS model '
       '(e.g. Qwen Audio TTS, ElevenLabs, OpenAI TTS). Saves the audio file '
-      'under /root/workspace/generated/.';
+      'under /root/workspace/generated/.'
+      '${_MediaToolSupport.formatCandidatesHint(_prefs.ttsModels)}';
 
   @override
   Map<String, dynamic> get inputSchema => {
@@ -677,8 +871,7 @@ class TextToSpeechTool extends Tool {
           },
           'voice': {
             'type': 'string',
-            'description':
-                'Optional voice name or ID (default: "alloy").',
+            'description': 'Optional voice name or ID (default: "alloy").',
           },
           'response_format': {
             'type': 'string',
@@ -692,19 +885,43 @@ class TextToSpeechTool extends Tool {
           'model': {
             'type': 'string',
             'description':
-                'Optional TTS model ID override. Omit to use Settings.',
+                'Optional TTS model ID override. Omit to use default.'
+                '${_prefs.ttsModels.isNotEmpty ? ' Enabled: ${_prefs.ttsModels.join(', ')}.' : ''}',
           },
           'output_path': {
             'type': 'string',
-            'description':
-                'Optional output path under /root/workspace/.',
+            'description': 'Optional output path under /root/workspace/.',
           },
         },
         'required': ['text'],
       };
 
   @override
-  Future<String> execute(Map<String, dynamic> input) async {
+  Future<String> execute(Map<String, dynamic> input) =>
+      _executeWithCancellation(input, null);
+
+  @override
+  Future<ToolResultPayload> executeResultWithOperationAndCancellation(
+    Map<String, dynamic> input, {
+    String? sessionId,
+    required String operationId,
+    required ToolCancellationSignal cancellationSignal,
+    RunTaintSet? runTaintSet,
+  }) async {
+    cancellationSignal.throwIfCancellationRequested();
+    final output = await _executeWithCancellation(input, cancellationSignal);
+    return ToolResultFormatter.format(
+      toolName: name,
+      input: input,
+      output: output,
+      isError: output.startsWith('Error:'),
+    );
+  }
+
+  Future<String> _executeWithCancellation(
+    Map<String, dynamic> input,
+    ToolCancellationSignal? cancellationSignal,
+  ) async {
     final text = (input['text']?.toString() ?? '').trim();
     if (text.isEmpty) {
       return 'Error: text is required for text_to_speech.';
@@ -721,11 +938,17 @@ class TextToSpeechTool extends Tool {
     final overrideModel = input['model']?.toString();
     final customOutput = input['output_path']?.toString().trim();
 
-    final ({String baseUrl, String apiKey, String model}) cfg;
+    if (customOutput != null &&
+        customOutput.isNotEmpty &&
+        _MediaToolSupport.normalizeWorkspacePath(customOutput) == null) {
+      return 'Error: 路径不合法：文件必须位于 /root/workspace/ 目录下且不能包含路径穿越。';
+    }
+
+    final ({String baseUrl, String apiKey, List<String> candidates}) cfg;
     try {
       cfg = _MediaToolSupport.resolveConfig(
         prefs: _prefs,
-        configuredModel: _prefs.ttsModel,
+        configuredModels: _prefs.ttsModels,
         overrideModel: overrideModel,
         settingLabel: '语音合成（TTS）',
       );
@@ -738,66 +961,77 @@ class TextToSpeechTool extends Tool {
       cfg.baseUrl,
       context: 'TTS API base URL',
     );
+    final url = LlmService.joinEndpointUrl(cfg.baseUrl, '/v1/audio/speech');
+    final uri = ApiValidator.validateBearerUrl(url, context: 'TTS endpoint');
 
     try {
-      final url = LlmService.joinEndpointUrl(cfg.baseUrl, '/v1/audio/speech');
-      final uri = ApiValidator.validateBearerUrl(
-        url,
-        context: 'TTS endpoint',
-      );
-      final body = <String, dynamic>{
-        'model': cfg.model,
-        'input': text,
-        'voice': voice,
-        'response_format': format,
-        if (speed != null) 'speed': speed,
-      };
-      final response = await _MediaToolSupport.sendJson(
-        client: client,
-        method: 'POST',
-        uri: uri,
+      final outcome = await _MediaToolSupport.runWithFallback<Uint8List>(
+        candidates: cfg.candidates,
         apiKey: cfg.apiKey,
-        body: body,
-        timeout: const Duration(seconds: 90),
-      );
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        return 'Error: 语音合成失败（HTTP ${response.statusCode}）：'
-            '${_MediaToolSupport.truncateError(response.body, cfg.apiKey)}';
-      }
-
-      Uint8List audioBytes;
-      final contentType =
-          (response.headers['content-type'] ?? '').toLowerCase();
-      if (contentType.contains('application/json')) {
-        final decoded = jsonDecode(response.body);
-        if (decoded is! Map<String, dynamic>) {
-          return 'Error: 语音合成返回了无效的 JSON 响应。';
-        }
-        final b64 = decoded['audio_base64']?.toString() ??
-            decoded['audio']?.toString() ??
-            decoded['data']?.toString();
-        final audioUrl = decoded['url']?.toString() ??
-            decoded['audio_url']?.toString();
-        if (b64 != null && b64.isNotEmpty) {
-          audioBytes = base64Decode(b64);
-        } else if (audioUrl != null && audioUrl.isNotEmpty) {
-          audioBytes = await _MediaToolSupport.downloadBytes(
+        cancellationSignal: cancellationSignal,
+        attempt: (model) async {
+          final body = <String, dynamic>{
+            'model': model,
+            'input': text,
+            'voice': voice,
+            'response_format': format,
+            if (speed != null) 'speed': speed,
+          };
+          final response = await _MediaToolSupport.sendJson(
             client: client,
-            rawUrl: audioUrl,
-            apiBaseUri: apiBaseUri,
+            method: 'POST',
+            uri: uri,
             apiKey: cfg.apiKey,
-            maxBytes: _MediaToolSupport.maxAudioDownloadBytes,
+            body: body,
+            timeout: const Duration(seconds: 90),
           );
-        } else {
-          return 'Error: 语音合成响应中未找到音频数据。';
-        }
-      } else {
-        audioBytes = response.bodyBytes;
-      }
+          _MediaToolSupport.throwIfAuthFailure(
+            response.statusCode,
+            response.body,
+            cfg.apiKey,
+          );
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            throw Exception(
+              'HTTP ${response.statusCode}: ${_MediaToolSupport.truncateError(response.body, cfg.apiKey)}',
+            );
+          }
 
-      if (audioBytes.isEmpty) {
-        return 'Error: 语音合成返回了空音频文件。';
-      }
+          Uint8List audioBytes;
+          final contentType =
+              (response.headers['content-type'] ?? '').toLowerCase();
+          if (contentType.contains('application/json')) {
+            final decoded = jsonDecode(response.body);
+            if (decoded is! Map<String, dynamic>) {
+              throw Exception('语音合成返回了无效的 JSON 响应');
+            }
+            final b64 = decoded['audio_base64']?.toString() ??
+                decoded['audio']?.toString() ??
+                decoded['data']?.toString();
+            final audioUrl = decoded['url']?.toString() ??
+                decoded['audio_url']?.toString();
+            if (b64 != null && b64.isNotEmpty) {
+              audioBytes = base64Decode(b64);
+            } else if (audioUrl != null && audioUrl.isNotEmpty) {
+              audioBytes = await _MediaToolSupport.downloadBytes(
+                client: client,
+                rawUrl: audioUrl,
+                apiBaseUri: apiBaseUri,
+                apiKey: cfg.apiKey,
+                maxBytes: _MediaToolSupport.maxAudioDownloadBytes,
+              );
+            } else {
+              throw Exception('语音合成响应中未找到音频数据');
+            }
+          } else {
+            audioBytes = response.bodyBytes;
+          }
+
+          if (audioBytes.isEmpty) {
+            throw Exception('语音合成返回了空音频文件');
+          }
+          return audioBytes;
+        },
+      );
 
       final targetGuestPath = (customOutput != null && customOutput.isNotEmpty)
           ? customOutput
@@ -807,13 +1041,24 @@ class TextToSpeechTool extends Tool {
         guestPath: targetGuestPath,
         createParents: true,
       );
-      await target.hostFile.writeAsBytes(audioBytes, flush: true);
+      await target.hostFile.writeAsBytes(outcome.value, flush: true);
 
-      final kb = (audioBytes.length / 1024).toStringAsFixed(1);
-      return '语音已合成并保存至：${target.guestPath}\n'
-          '模型：${cfg.model} | 音色：$voice | 大小：$kb KB';
+      final kb = (outcome.value.length / 1024).toStringAsFixed(1);
+      final buf = StringBuffer()
+        ..writeln('语音已合成并保存至： ${target.guestPath}')
+        ..writeln('模型：${outcome.usedModel} | 音色：$voice | 大小：$kb KB');
+      if (outcome.fallbackNotes.isNotEmpty) {
+        buf.writeln('自动回退记录：${outcome.fallbackNotes.join('；')}');
+      }
+      return buf.toString().trim();
+    } on ToolExecutionCancelledException {
+      rethrow;
     } on _MediaConfigException catch (e) {
       return 'Error: ${e.message}';
+    } on _MediaNonRetryableException catch (e) {
+      return 'Error: ${e.message}';
+    } on _MediaAllCandidatesFailedException catch (e) {
+      return 'Error: 语音合成失败（${e.failures.join('；')}）';
     } catch (e) {
       return 'Error: 语音合成异常：${_MediaToolSupport.redact(e.toString(), cfg.apiKey)}';
     }
@@ -821,7 +1066,7 @@ class TextToSpeechTool extends Tool {
 }
 
 /// Transcribes a workspace audio file to text via OpenAI-compatible
-/// `/v1/audio/transcriptions` (supports ElevenLabs Scribe v2, Whisper, etc.).
+/// `/v1/audio/transcriptions` with automatic fallback across configured STT models.
 class TranscribeAudioTool extends Tool {
   TranscribeAudioTool(
     this._prefs, {
@@ -841,7 +1086,8 @@ class TranscribeAudioTool extends Tool {
   String get description =>
       'Transcribe an audio file located under /root/workspace/ into text '
       'using the configured speech-to-text model (e.g. ElevenLabs Scribe v2, '
-      'Whisper).';
+      'Whisper).'
+      '${_MediaToolSupport.formatCandidatesHint(_prefs.sttModels)}';
 
   @override
   Map<String, dynamic> get inputSchema => {
@@ -865,14 +1111,39 @@ class TranscribeAudioTool extends Tool {
           'model': {
             'type': 'string',
             'description':
-                'Optional STT model ID override. Omit to use Settings.',
+                'Optional STT model ID override. Omit to use default.'
+                '${_prefs.sttModels.isNotEmpty ? ' Enabled: ${_prefs.sttModels.join(', ')}.' : ''}',
           },
         },
         'required': ['file_path'],
       };
 
   @override
-  Future<String> execute(Map<String, dynamic> input) async {
+  Future<String> execute(Map<String, dynamic> input) =>
+      _executeWithCancellation(input, null);
+
+  @override
+  Future<ToolResultPayload> executeResultWithOperationAndCancellation(
+    Map<String, dynamic> input, {
+    String? sessionId,
+    required String operationId,
+    required ToolCancellationSignal cancellationSignal,
+    RunTaintSet? runTaintSet,
+  }) async {
+    cancellationSignal.throwIfCancellationRequested();
+    final output = await _executeWithCancellation(input, cancellationSignal);
+    return ToolResultFormatter.format(
+      toolName: name,
+      input: input,
+      output: output,
+      isError: output.startsWith('Error:'),
+    );
+  }
+
+  Future<String> _executeWithCancellation(
+    Map<String, dynamic> input,
+    ToolCancellationSignal? cancellationSignal,
+  ) async {
     final filePath = (input['file_path']?.toString() ?? '').trim();
     if (filePath.isEmpty) {
       return 'Error: file_path is required for transcribe_audio.';
@@ -881,11 +1152,11 @@ class TranscribeAudioTool extends Tool {
     final prompt = input['prompt']?.toString().trim();
     final overrideModel = input['model']?.toString();
 
-    final ({String baseUrl, String apiKey, String model}) cfg;
+    final ({String baseUrl, String apiKey, List<String> candidates}) cfg;
     try {
       cfg = _MediaToolSupport.resolveConfig(
         prefs: _prefs,
-        configuredModel: _prefs.sttModel,
+        configuredModels: _prefs.sttModels,
         overrideModel: overrideModel,
         settingLabel: '语音转写（STT）',
       );
@@ -916,47 +1187,68 @@ class TranscribeAudioTool extends Tool {
         cfg.baseUrl,
         '/v1/audio/transcriptions',
       );
-      final uri = ApiValidator.validateBearerUrl(
-        url,
-        context: 'STT endpoint',
-      );
-      final request = http.MultipartRequest('POST', uri)
-        ..headers['Authorization'] = 'Bearer ${cfg.apiKey}'
-        ..fields['model'] = cfg.model;
-      if (language != null && language.isNotEmpty) {
-        request.fields['language'] = language;
-      }
-      if (prompt != null && prompt.isNotEmpty) {
-        request.fields['prompt'] = prompt;
-      }
-      request.files.add(
-        http.MultipartFile.fromBytes('file', bytes, filename: filename),
-      );
-
+      final uri = ApiValidator.validateBearerUrl(url, context: 'STT endpoint');
       final client = _httpClient ?? AppHttpClientRegistry.instance.client;
-      final streamed =
-          await client.send(request).timeout(const Duration(seconds: 120));
-      final response = await http.Response.fromStream(streamed)
-          .timeout(const Duration(seconds: 120));
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        return 'Error: 语音转写失败（HTTP ${response.statusCode}）：'
-            '${_MediaToolSupport.truncateError(response.body, cfg.apiKey)}';
-      }
 
-      String transcript;
-      try {
-        final decoded = jsonDecode(response.body);
-        if (decoded is Map && decoded['text'] != null) {
-          transcript = decoded['text'].toString();
-        } else {
-          transcript = response.body.trim();
-        }
-      } catch (_) {
-        transcript = response.body.trim();
+      final outcome = await _MediaToolSupport.runWithFallback<String>(
+        candidates: cfg.candidates,
+        apiKey: cfg.apiKey,
+        cancellationSignal: cancellationSignal,
+        attempt: (model) async {
+          final request = http.MultipartRequest('POST', uri)
+            ..headers['Authorization'] = 'Bearer ${cfg.apiKey}'
+            ..fields['model'] = model;
+          if (language != null && language.isNotEmpty) {
+            request.fields['language'] = language;
+          }
+          if (prompt != null && prompt.isNotEmpty) {
+            request.fields['prompt'] = prompt;
+          }
+          request.files.add(
+            http.MultipartFile.fromBytes('file', bytes, filename: filename),
+          );
+
+          final streamed =
+              await client.send(request).timeout(const Duration(seconds: 120));
+          final response = await http.Response.fromStream(streamed)
+              .timeout(const Duration(seconds: 120));
+          _MediaToolSupport.throwIfAuthFailure(
+            response.statusCode,
+            response.body,
+            cfg.apiKey,
+          );
+          if (response.statusCode < 200 || response.statusCode >= 300) {
+            throw Exception(
+              'HTTP ${response.statusCode}: ${_MediaToolSupport.truncateError(response.body, cfg.apiKey)}',
+            );
+          }
+          try {
+            final decoded = jsonDecode(response.body);
+            if (decoded is Map && decoded['text'] != null) {
+              return decoded['text'].toString();
+            }
+          } catch (_) {}
+          return response.body.trim();
+        },
+      );
+
+      final buf = StringBuffer()
+        ..writeln('转写结果（${outcome.usedModel}）：')
+        ..write(outcome.value);
+      if (outcome.fallbackNotes.isNotEmpty) {
+        buf
+          ..writeln()
+          ..write('自动回退记录：${outcome.fallbackNotes.join('；')}');
       }
-      return '转写结果（${cfg.model}）：\n$transcript';
+      return buf.toString();
+    } on ToolExecutionCancelledException {
+      rethrow;
     } on _MediaConfigException catch (e) {
       return 'Error: ${e.message}';
+    } on _MediaNonRetryableException catch (e) {
+      return 'Error: ${e.message}';
+    } on _MediaAllCandidatesFailedException catch (e) {
+      return 'Error: 语音转写失败（${e.failures.join('；')}）';
     } catch (e) {
       return 'Error: 语音转写异常：${_MediaToolSupport.redact(e.toString(), cfg.apiKey)}';
     }
@@ -964,8 +1256,9 @@ class TranscribeAudioTool extends Tool {
 }
 
 /// Generates videos via OpenAI-compatible Videos API (`POST /v1/videos` with
-/// fallback to `POST /v1/video/generations`), supports async polling with
-/// cancellation, and saves finished MP4 files to `/root/workspace/generated/`.
+/// fallback to `POST /v1/video/generations`), supports ordered multi-model
+/// fallback on submission failure, async polling with cancellation, and saves
+/// finished MP4 files under `/root/workspace/generated/`.
 class VideoGenTool extends Tool {
   VideoGenTool(
     this._prefs, {
@@ -989,7 +1282,8 @@ class VideoGenTool extends Tool {
       'Generate a short video from a text prompt using the configured video '
       'model (e.g. Seedance, MiniMax H3, Wan 3.0) via OpenAI-compatible '
       '/v1/videos API. Supports polling an existing task_id and saves the '
-      'resulting video under /root/workspace/generated/.';
+      'resulting video under /root/workspace/generated/.'
+      '${_MediaToolSupport.formatCandidatesHint(_prefs.videoGenModels)}';
 
   @override
   Map<String, dynamic> get inputSchema => {
@@ -1012,7 +1306,8 @@ class VideoGenTool extends Tool {
           'model': {
             'type': 'string',
             'description':
-                'Optional video model ID override. Omit to use Settings.',
+                'Optional video model ID override. Omit to use default.'
+                '${_prefs.videoGenModels.isNotEmpty ? ' Enabled: ${_prefs.videoGenModels.join(', ')}.' : ''}',
           },
           'task_id': {
             'type': 'string',
@@ -1026,8 +1321,7 @@ class VideoGenTool extends Tool {
           },
           'output_path': {
             'type': 'string',
-            'description':
-                'Optional output path under /root/workspace/.',
+            'description': 'Optional output path under /root/workspace/.',
           },
         },
       };
@@ -1060,8 +1354,8 @@ class VideoGenTool extends Tool {
     ToolCancellationSignal? cancellationSignal,
   ) async {
     final prompt = (input['prompt']?.toString() ?? '').trim();
-    var taskId = (input['task_id']?.toString() ?? '').trim();
-    if (prompt.isEmpty && taskId.isEmpty) {
+    final initialTaskId = (input['task_id']?.toString() ?? '').trim();
+    if (prompt.isEmpty && initialTaskId.isEmpty) {
       return 'Error: prompt or task_id is required for generate_video.';
     }
     final secondsRaw = input['seconds'];
@@ -1077,11 +1371,17 @@ class VideoGenTool extends Tool {
             : int.tryParse(waitRaw?.toString() ?? '') ?? 120)
         .clamp(0, 300);
 
-    final ({String baseUrl, String apiKey, String model}) cfg;
+    if (customOutput != null &&
+        customOutput.isNotEmpty &&
+        _MediaToolSupport.normalizeWorkspacePath(customOutput) == null) {
+      return 'Error: 路径不合法：文件必须位于 /root/workspace/ 目录下且不能包含路径穿越。';
+    }
+
+    final ({String baseUrl, String apiKey, List<String> candidates}) cfg;
     try {
       cfg = _MediaToolSupport.resolveConfig(
         prefs: _prefs,
-        configuredModel: _prefs.videoGenModel,
+        configuredModels: _prefs.videoGenModels,
         overrideModel: overrideModel,
         settingLabel: '视频生成',
       );
@@ -1095,171 +1395,237 @@ class VideoGenTool extends Tool {
       context: 'Video API base URL',
     );
 
-    try {
-      var endpointBase = '/v1/videos';
-      Map<String, dynamic>? lastData;
+    final effectiveCandidates = initialTaskId.isNotEmpty
+        ? [cfg.candidates.first]
+        : cfg.candidates;
 
-      if (taskId.isEmpty) {
-        final createBody = <String, dynamic>{
-          'model': cfg.model,
-          'prompt': prompt,
-          if (seconds != null && seconds > 0) 'seconds': seconds.toString(),
-          if (size != null && size.isNotEmpty) 'size': size,
-        };
-        var createUrl = LlmService.joinEndpointUrl(cfg.baseUrl, endpointBase);
-        var response = await _MediaToolSupport.sendJson(
+    try {
+      final outcome = await _MediaToolSupport.runWithFallback<String>(
+        candidates: effectiveCandidates,
+        apiKey: cfg.apiKey,
+        cancellationSignal: cancellationSignal,
+        attempt: (model) => _runSingleVideoAttempt(
+          client: client,
+          baseUrl: cfg.baseUrl,
+          apiBaseUri: apiBaseUri,
+          apiKey: cfg.apiKey,
+          model: model,
+          prompt: prompt,
+          initialTaskId: initialTaskId,
+          seconds: seconds,
+          size: size,
+          waitSeconds: waitSeconds,
+          customOutput: customOutput,
+          cancellationSignal: cancellationSignal,
+        ),
+      );
+      if (outcome.fallbackNotes.isNotEmpty) {
+        return '${outcome.value}\n自动回退记录：${outcome.fallbackNotes.join('；')}';
+      }
+      return outcome.value;
+    } on ToolExecutionCancelledException {
+      rethrow;
+    } on _MediaConfigException catch (e) {
+      return 'Error: ${e.message}';
+    } on _MediaNonRetryableException catch (e) {
+      return 'Error: ${e.message}';
+    } on _MediaAllCandidatesFailedException catch (e) {
+      return 'Error: 视频生成失败（${e.failures.join('；')}）';
+    } catch (e) {
+      return 'Error: 视频生成异常：${_MediaToolSupport.redact(e.toString(), cfg.apiKey)}';
+    }
+  }
+
+  Future<String> _runSingleVideoAttempt({
+    required http.Client client,
+    required String baseUrl,
+    required Uri apiBaseUri,
+    required String apiKey,
+    required String model,
+    required String prompt,
+    required String initialTaskId,
+    int? seconds,
+    String? size,
+    required int waitSeconds,
+    String? customOutput,
+    ToolCancellationSignal? cancellationSignal,
+  }) async {
+    var taskId = initialTaskId;
+    var endpointBase = '/v1/videos';
+    Map<String, dynamic>? lastData;
+
+    if (taskId.isEmpty) {
+      final createBody = <String, dynamic>{
+        'model': model,
+        'prompt': prompt,
+        if (seconds != null && seconds > 0) 'seconds': seconds.toString(),
+        if (size != null && size.isNotEmpty) 'size': size,
+      };
+      var createUrl = LlmService.joinEndpointUrl(baseUrl, endpointBase);
+      var response = await _MediaToolSupport.sendJson(
+        client: client,
+        method: 'POST',
+        uri: ApiValidator.validateBearerUrl(
+          createUrl,
+          context: 'Video generation endpoint',
+        ),
+        apiKey: apiKey,
+        body: createBody,
+        timeout: const Duration(seconds: 90),
+      );
+      _MediaToolSupport.throwIfAuthFailure(
+        response.statusCode,
+        response.body,
+        apiKey,
+      );
+      if (response.statusCode == 404 || response.statusCode == 405) {
+        endpointBase = '/v1/video/generations';
+        createUrl = LlmService.joinEndpointUrl(baseUrl, endpointBase);
+        response = await _MediaToolSupport.sendJson(
           client: client,
           method: 'POST',
           uri: ApiValidator.validateBearerUrl(
             createUrl,
             context: 'Video generation endpoint',
           ),
-          apiKey: cfg.apiKey,
+          apiKey: apiKey,
           body: createBody,
           timeout: const Duration(seconds: 90),
         );
-        if (response.statusCode == 404 || response.statusCode == 405) {
-          endpointBase = '/v1/video/generations';
-          createUrl = LlmService.joinEndpointUrl(cfg.baseUrl, endpointBase);
-          response = await _MediaToolSupport.sendJson(
-            client: client,
-            method: 'POST',
-            uri: ApiValidator.validateBearerUrl(
-              createUrl,
-              context: 'Video generation endpoint',
-            ),
-            apiKey: cfg.apiKey,
-            body: createBody,
-            timeout: const Duration(seconds: 90),
+        _MediaToolSupport.throwIfAuthFailure(
+          response.statusCode,
+          response.body,
+          apiKey,
+        );
+      }
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception(
+          'HTTP ${response.statusCode}: ${_MediaToolSupport.truncateError(response.body, apiKey)}',
+        );
+      }
+      final decoded = jsonDecode(response.body);
+      if (decoded is! Map<String, dynamic>) {
+        throw Exception('视频生成返回了无法解析的响应');
+      }
+      lastData = decoded;
+      taskId = decoded['id']?.toString().trim() ??
+          decoded['task_id']?.toString().trim() ??
+          '';
+    }
+
+    final deadline = DateTime.now().add(Duration(seconds: waitSeconds));
+    while (true) {
+      cancellationSignal?.throwIfCancellationRequested(
+        sideEffectsPrevented: false,
+      );
+
+      if (lastData == null && taskId.isNotEmpty) {
+        final statusUrl = LlmService.joinEndpointUrl(
+          baseUrl,
+          '$endpointBase/${Uri.encodeComponent(taskId)}',
+        );
+        final pollResp = await _MediaToolSupport.sendJson(
+          client: client,
+          method: 'GET',
+          uri: ApiValidator.validateBearerUrl(
+            statusUrl,
+            context: 'Video status endpoint',
+          ),
+          apiKey: apiKey,
+          timeout: const Duration(seconds: 30),
+        );
+        _MediaToolSupport.throwIfAuthFailure(
+          pollResp.statusCode,
+          pollResp.body,
+          apiKey,
+        );
+        if (pollResp.statusCode < 200 || pollResp.statusCode >= 300) {
+          throw Exception(
+            '查询任务 $taskId 失败（HTTP ${pollResp.statusCode}）：${_MediaToolSupport.truncateError(pollResp.body, apiKey)}',
           );
         }
-        if (response.statusCode < 200 || response.statusCode >= 300) {
-          return 'Error: 视频生成提交失败（HTTP ${response.statusCode}）：'
-              '${_MediaToolSupport.truncateError(response.body, cfg.apiKey)}';
-        }
-        final decoded = jsonDecode(response.body);
+        final decoded = jsonDecode(pollResp.body);
         if (decoded is! Map<String, dynamic>) {
-          return 'Error: 视频生成返回了无法解析的响应。';
+          throw Exception('视频状态返回了无效 JSON');
         }
         lastData = decoded;
-        taskId = decoded['id']?.toString().trim() ??
-            decoded['task_id']?.toString().trim() ??
-            '';
       }
 
-      final deadline = DateTime.now().add(Duration(seconds: waitSeconds));
-      while (true) {
-        cancellationSignal?.throwIfCancellationRequested(
+      final data = lastData ?? const <String, dynamic>{};
+      final directUrl = _extractVideoUrl(data);
+      final status = (data['status']?.toString() ?? '').toLowerCase();
+
+      if (status == 'failed' || status == 'error' || status == 'cancelled') {
+        final errDetail = data['error']?.toString() ?? '任务失败';
+        throw Exception(
+          '$status：${_MediaToolSupport.redact(errDetail, apiKey)}',
+        );
+      }
+
+      final isCompleted = status == 'completed' ||
+          status == 'succeeded' ||
+          status == 'done' ||
+          (directUrl != null &&
+              status != 'queued' &&
+              status != 'in_progress' &&
+              status != 'processing' &&
+              status != 'pending');
+
+      if (isCompleted) {
+        final downloadUrl = directUrl ??
+            (taskId.isNotEmpty
+                ? LlmService.joinEndpointUrl(
+                    baseUrl,
+                    '$endpointBase/${Uri.encodeComponent(taskId)}/content',
+                  )
+                : null);
+        if (downloadUrl == null) {
+          return '视频生成已完成（模型：$model | task_id: $taskId），但响应未提供下载地址。';
+        }
+        final bytes = await _MediaToolSupport.downloadBytes(
+          client: client,
+          rawUrl: downloadUrl,
+          apiBaseUri: apiBaseUri,
+          apiKey: apiKey,
+          maxBytes: _MediaToolSupport.maxVideoDownloadBytes,
+          timeout: const Duration(seconds: 120),
+        );
+        final targetGuestPath =
+            (customOutput != null && customOutput.isNotEmpty)
+                ? customOutput
+                : '${_MediaToolSupport.generatedDir}/video_${_MediaToolSupport.timestampSlug()}.mp4';
+        final target = await _MediaToolSupport.resolveWorkspaceFile(
+          rootfsDirProvider: _rootfsDirProvider,
+          guestPath: targetGuestPath,
+          createParents: true,
+        );
+        await target.hostFile.writeAsBytes(bytes, flush: true);
+        final mb = (bytes.length / (1024 * 1024)).toStringAsFixed(2);
+        return '视频已生成并保存至： ${target.guestPath}\n'
+            '模型：$model | 大小：$mb MB'
+            '${taskId.isNotEmpty ? ' | task_id: $taskId' : ''}';
+      }
+
+      if (taskId.isEmpty || DateTime.now().isAfter(deadline)) {
+        final progress = data['progress'];
+        final progressText = progress != null ? '（进度：$progress%）' : '';
+        return '视频正在后台生成中$progressText。\n'
+            '模型：$model | 状态：${status.isEmpty ? 'processing' : status} | task_id: $taskId\n'
+            '稍后可再次调用 generate_video 并传入 task_id="$taskId" 查询进度并下载。';
+      }
+
+      if (cancellationSignal != null) {
+        await Future.any<void>([
+          Future<void>.delayed(_pollInterval),
+          cancellationSignal.whenCancelled,
+        ]);
+        cancellationSignal.throwIfCancellationRequested(
           sideEffectsPrevented: false,
         );
-
-        if (lastData == null && taskId.isNotEmpty) {
-          final statusUrl = LlmService.joinEndpointUrl(
-            cfg.baseUrl,
-            '$endpointBase/${Uri.encodeComponent(taskId)}',
-          );
-          final pollResp = await _MediaToolSupport.sendJson(
-            client: client,
-            method: 'GET',
-            uri: ApiValidator.validateBearerUrl(
-              statusUrl,
-              context: 'Video status endpoint',
-            ),
-            apiKey: cfg.apiKey,
-            timeout: const Duration(seconds: 30),
-          );
-          if (pollResp.statusCode < 200 || pollResp.statusCode >= 300) {
-            return 'Error: 查询视频任务 $taskId 失败（HTTP ${pollResp.statusCode}）：'
-                '${_MediaToolSupport.truncateError(pollResp.body, cfg.apiKey)}';
-          }
-          final decoded = jsonDecode(pollResp.body);
-          if (decoded is! Map<String, dynamic>) {
-            return 'Error: 视频状态返回了无效 JSON。';
-          }
-          lastData = decoded;
-        }
-
-        final data = lastData ?? const <String, dynamic>{};
-        final directUrl = _extractVideoUrl(data);
-        final status = (data['status']?.toString() ?? '').toLowerCase();
-
-        if (status == 'failed' || status == 'error' || status == 'cancelled') {
-          final errDetail = data['error']?.toString() ?? '任务失败';
-          return 'Error: 视频生成失败（$status）：${_MediaToolSupport.redact(errDetail, cfg.apiKey)}';
-        }
-
-        final isCompleted = status == 'completed' ||
-            status == 'succeeded' ||
-            status == 'done' ||
-            (directUrl != null &&
-                status != 'queued' &&
-                status != 'in_progress' &&
-                status != 'processing' &&
-                status != 'pending');
-
-        if (isCompleted) {
-          final downloadUrl = directUrl ??
-              (taskId.isNotEmpty
-                  ? LlmService.joinEndpointUrl(
-                      cfg.baseUrl,
-                      '$endpointBase/${Uri.encodeComponent(taskId)}/content',
-                    )
-                  : null);
-          if (downloadUrl == null) {
-            return '视频生成已完成（task_id: $taskId），但响应未提供下载地址。';
-          }
-          final bytes = await _MediaToolSupport.downloadBytes(
-            client: client,
-            rawUrl: downloadUrl,
-            apiBaseUri: apiBaseUri,
-            apiKey: cfg.apiKey,
-            maxBytes: _MediaToolSupport.maxVideoDownloadBytes,
-            timeout: const Duration(seconds: 120),
-          );
-          final targetGuestPath =
-              (customOutput != null && customOutput.isNotEmpty)
-                  ? customOutput
-                  : '${_MediaToolSupport.generatedDir}/video_${_MediaToolSupport.timestampSlug()}.mp4';
-          final target = await _MediaToolSupport.resolveWorkspaceFile(
-            rootfsDirProvider: _rootfsDirProvider,
-            guestPath: targetGuestPath,
-            createParents: true,
-          );
-          await target.hostFile.writeAsBytes(bytes, flush: true);
-          final mb = (bytes.length / (1024 * 1024)).toStringAsFixed(2);
-          return '视频已生成并保存至：${target.guestPath}\n'
-              '模型：${cfg.model} | 大小：$mb MB'
-              '${taskId.isNotEmpty ? ' | task_id: $taskId' : ''}';
-        }
-
-        if (taskId.isEmpty || DateTime.now().isAfter(deadline)) {
-          final progress = data['progress'];
-          final progressText = progress != null ? '（进度：$progress%）' : '';
-          return '视频正在后台生成中$progressText。\n'
-              '模型：${cfg.model} | 状态：${status.isEmpty ? 'processing' : status} | task_id: $taskId\n'
-              '稍后可再次调用 generate_video 并传入 task_id="$taskId" 查询进度并下载。';
-        }
-
-        // Wait for next poll interval or abort immediately if cancelled.
-        if (cancellationSignal != null) {
-          await Future.any<void>([
-            Future<void>.delayed(_pollInterval),
-            cancellationSignal.whenCancelled,
-          ]);
-          cancellationSignal.throwIfCancellationRequested(
-            sideEffectsPrevented: false,
-          );
-        } else {
-          await Future<void>.delayed(_pollInterval);
-        }
-        lastData = null;
+      } else {
+        await Future<void>.delayed(_pollInterval);
       }
-    } on ToolExecutionCancelledException {
-      rethrow;
-    } on _MediaConfigException catch (e) {
-      return 'Error: ${e.message}';
-    } catch (e) {
-      return 'Error: 视频生成异常：${_MediaToolSupport.redact(e.toString(), cfg.apiKey)}';
+      lastData = null;
     }
   }
 

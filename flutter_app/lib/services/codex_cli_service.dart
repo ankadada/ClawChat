@@ -183,7 +183,10 @@ class CodexCliService {
 
   /// Generates `$CODEX_HOME/AGENTS.md` describing the live Android, browser,
   /// memory, skill, and multimodal tools exposed via the `clawchat` MCP server.
-  static String buildManagedAgentsMd(List<String> exposedTools) {
+  static String buildManagedAgentsMd(
+    List<String> exposedTools, {
+    Map<String, String> toolDescriptions = const {},
+  }) {
     final toolSet = exposedTools.toSet();
     final buf = StringBuffer()
       ..writeln('# ClawChat Android Environment')
@@ -247,26 +250,27 @@ class CodexCliService {
       buf.writeln('- `load_skill`: Load on-demand SKILL.md workflows.');
     }
     if (toolSet.contains('generate_image')) {
+      final desc = toolDescriptions['generate_image'];
       buf.writeln(
-        '- `generate_image`: Generate images from prompts and save to '
-        '`/root/workspace/generated/` (rendered inline in chat).',
+        '- `generate_image`: ${desc ?? 'Generate images from prompts and save to `/root/workspace/generated/` (rendered inline in chat).'}',
       );
     }
     if (toolSet.contains('text_to_speech')) {
+      final desc = toolDescriptions['text_to_speech'];
       buf.writeln(
-        '- `text_to_speech`: Synthesize speech audio files to '
-        '`/root/workspace/generated/`.',
+        '- `text_to_speech`: ${desc ?? 'Synthesize speech audio files to `/root/workspace/generated/`.'}',
       );
     }
     if (toolSet.contains('transcribe_audio')) {
+      final desc = toolDescriptions['transcribe_audio'];
       buf.writeln(
-        '- `transcribe_audio`: Transcribe audio files under `/root/workspace/`.',
+        '- `transcribe_audio`: ${desc ?? 'Transcribe audio files under `/root/workspace/`.'}',
       );
     }
     if (toolSet.contains('generate_video')) {
+      final desc = toolDescriptions['generate_video'];
       buf.writeln(
-        '- `generate_video`: Generate videos (or poll an existing `task_id`) '
-        'and save to `/root/workspace/generated/`.',
+        '- `generate_video`: ${desc ?? 'Generate videos (or poll an existing `task_id`) and save to `/root/workspace/generated/`.'}',
       );
     }
 
@@ -829,8 +833,12 @@ class CodexCliRunner {
 
         final agentsMdFile = File('${codexHomeHost.path}/AGENTS.md');
         if (toolBridge != null) {
+          final defs = toolBridge.exposedToolDefinitions;
           final agentsMd = CodexCliService.buildManagedAgentsMd(
-            toolBridge.exposedToolNames,
+            defs.map((d) => d.name).toList(growable: false),
+            toolDescriptions: {
+              for (final d in defs) d.name: d.description,
+            },
           );
           await agentsMdFile.writeAsString(agentsMd);
         } else if (agentsMdFile.existsSync()) {

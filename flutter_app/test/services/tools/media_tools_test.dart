@@ -388,4 +388,189 @@ void main() {
       ]),
     );
   });
+
+  group('Multi-model selection, fuzzy matching & ordered automatic fallback', () {
+    test('ImageGenTool automatically falls back in order and advertises candidates',
+        () async {
+      final prefs = await _buildPrefs();
+      prefs.imageGenModels = const [
+        'gpt-image-2',
+        'gemini-3-pro-image',
+        'bytedance-seed/seedream-5-5',
+      ];
+
+      final triedModels = <String>[];
+      final client = MockClient((req) async {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        final model = body['model'] as String;
+        triedModels.add(model);
+        if (model == 'gpt-image-2') {
+          return http.Response('upstream 503 overloaded', 503);
+        }
+        if (model == 'gemini-3-pro-image' &&
+            req.url.path == '/v1/chat/completions') {
+          return http.Response(
+            jsonEncode({
+              'choices': [
+                {
+                  'message': {
+                    'images': [
+                      {
+                        'image_url': {
+                          'url':
+                              'data:image/png;base64,${base64Encode(_samplePngBytes)}',
+                        },
+                      }
+                    ],
+                  },
+                }
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('not found', 404);
+      });
+
+      final tool = ImageGenTool(
+        prefs,
+        httpClient: client,
+        rootfsDirProvider: () async => tempRootfs.path,
+      );
+
+      // Tool description exposes exact enabled IDs so LLMs / Codex won't typo.
+      expect(tool.description, contains('gpt-image-2'));
+      expect(tool.description, contains('gemini-3-pro-image'));
+      expect(tool.description, contains('bytedance-seed/seedream-5-5'));
+
+      final res = await tool.execute({'prompt': 'mountain sunrise'});
+      expect(res, contains('/root/workspace/generated/img_'));
+      expect(res, contains('模型：gemini-3-pro-image'));
+      expect(res, contains('自动回退记录'));
+      expect(res, contains('gpt-image-2 失败'));
+      expect(triedModels, contains('gpt-image-2'));
+      expect(triedModels, contains('gemini-3-pro-image'));
+    });
+
+    test('resolves shorthand model name to exact enabled model ID', () async {
+      final prefs = await _buildPrefs();
+      prefs.imageGenModels = const [
+        'gpt-image-2',
+        'bytedance-seed/seedream-5-5',
+      ];
+      String? requestedModel;
+      final client = MockClient((req) async {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        requestedModel = body['model'] as String;
+        return http.Response(
+          jsonEncode({
+            'data': [
+              {'b64_json': base64Encode(_samplePngBytes)}
+            ],
+          }),
+          200,
+          headers: {'content-type': 'application/json'},
+        );
+      });
+
+      final tool = ImageGenTool(
+        prefs,
+        httpClient: client,
+        rootfsDirProvider: () async => tempRootfs.path,
+      );
+      final res = await tool.execute({
+        'prompt': 'cyberpunk alley',
+        'model': 'seedream-5-5',
+      });
+      expect(requestedModel, 'bytedance-seed/seedream-5-5');
+      expect(res, contains('模型：bytedance-seed/seedream-5-5'));
+    });
+
+    test('stops immediately on HTTP 401 auth failure without retrying backups',
+        () async {
+      final prefs = await _buildPrefs();
+      prefs.ttsModels = const [
+        'qwen/qwen-audio-3.1-tts-plus',
+        'elevenlabs/eleven_multilingual_v2',
+      ];
+      final triedModels = <String>[];
+      final client = MockClient((req) async {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        triedModels.add(body['model'] as String);
+        return http.Response('invalid key sk-media-secret-777', 401);
+      });
+
+      final tool = TextToSpeechTool(
+        prefs,
+        httpClient: client,
+        rootfsDirProvider: () async => tempRootfs.path,
+      );
+      final res = await tool.execute({'text': 'hello'});
+      expect(triedModels, ['qwen/qwen-audio-3.1-tts-plus']);
+      expect(res, contains('认证失败（HTTP 401）'));
+      expect(res, isNot(contains('sk-media-secret-777')));
+    });
+
+    test('TTS automatically falls back when primary model returns 503',
+        () async {
+      final prefs = await _buildPrefs();
+      prefs.ttsModels = const [
+        'qwen/qwen-audio-3.1-tts-plus',
+        'elevenlabs/eleven_multilingual_v2',
+      ];
+      final tried = <String>[];
+      final client = MockClient((req) async {
+        final body = jsonDecode(req.body) as Map<String, dynamic>;
+        final model = body['model'] as String;
+        tried.add(model);
+        if (model == 'qwen/qwen-audio-3.1-tts-plus') {
+          return http.Response('service unavailable', 503);
+        }
+        return http.Response.bytes(
+          [0x49, 0x44, 0x33, 0x03],
+          200,
+          headers: {'content-type': 'audio/mpeg'},
+        );
+      });
+
+      final tool = TextToSpeechTool(
+        prefs,
+        httpClient: client,
+        rootfsDirProvider: () async => tempRootfs.path,
+      );
+      final res = await tool.execute({'text': '早上好'});
+      expect(tried, [
+        'qwen/qwen-audio-3.1-tts-plus',
+        'elevenlabs/eleven_multilingual_v2',
+      ]);
+      expect(res, contains('模型：elevenlabs/eleven_multilingual_v2'));
+      expect(res, contains('自动回退记录'));
+    });
+
+    test('PreferencesService keeps default media model at head of list',
+        () async {
+      final prefs = await _buildPrefs(imageModel: 'gpt-image-2');
+      expect(prefs.imageGenModels, ['gpt-image-2']);
+
+      prefs.imageGenModels = const [
+        'gpt-image-2',
+        'gemini-3-pro-image',
+        'bytedance-seed/seedream-5-5',
+      ];
+      expect(prefs.imageGenModel, 'gpt-image-2');
+
+      // Promoting a backup moves it to index 0 while preserving order of others.
+      prefs.imageGenModel = 'gemini-3-pro-image';
+      expect(prefs.imageGenModels, [
+        'gemini-3-pro-image',
+        'gpt-image-2',
+        'bytedance-seed/seedream-5-5',
+      ]);
+
+      // Clearing default disables the category.
+      prefs.imageGenModel = '';
+      expect(prefs.imageGenModels, isEmpty);
+    });
+  });
 }

@@ -87,6 +87,10 @@ class CodexToolBridge {
       .map((d) => d.name)
       .toList(growable: false);
 
+  /// Live tool definitions currently visible and bridged to Codex CLI.
+  List<ToolDefinition> get exposedToolDefinitions =>
+      _visibleBridgedDefinitions();
+
   /// Starts a loopback-only MCP server bound to an ephemeral port.
   static Future<CodexToolBridge> start({
     required ToolRegistry tools,

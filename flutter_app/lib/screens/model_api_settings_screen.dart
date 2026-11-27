@@ -13,7 +13,7 @@ import '../services/capability_summary.dart';
 import '../services/codex_cli_service.dart';
 import '../models/provider_profile.dart';
 import '../providers/chat_provider.dart';
-import '../services/fallback_model_selection.dart';
+import '../services/fallback_model_selection.dart' show ModelListFetcher;
 import '../services/llm_service.dart';
 import '../services/preferences_service.dart';
 
@@ -64,10 +64,10 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
   bool _installingCodex = false;
   String? _codexInstallProgress;
   String? _mediaProfileId;
-  String _imageGenModel = '';
-  String _ttsModel = '';
-  String _sttModel = '';
-  String _videoGenModel = '';
+  List<String> _imageGenModels = [];
+  List<String> _ttsModels = [];
+  List<String> _sttModels = [];
+  List<String> _videoGenModels = [];
   List<String> _cachedMediaCatalog = [];
   String? _cachedMediaCatalogProfileId;
 
@@ -122,10 +122,10 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                 profiles.any((p) => p.id == savedMediaProfileId)
             ? savedMediaProfileId
             : null;
-        _imageGenModel = _prefs.imageGenModel;
-        _ttsModel = _prefs.ttsModel;
-        _sttModel = _prefs.sttModel;
-        _videoGenModel = _prefs.videoGenModel;
+        _imageGenModels = List<String>.from(_prefs.imageGenModels);
+        _ttsModels = List<String>.from(_prefs.ttsModels);
+        _sttModels = List<String>.from(_prefs.sttModels);
+        _videoGenModels = List<String>.from(_prefs.videoGenModels);
         _loadError = null;
       });
     } catch (_) {
@@ -427,147 +427,6 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
       _showProfileSaveError(e);
       await _loadSettings();
     }
-  }
-
-  Future<void> _addFallbackTarget() async {
-    final profile = _editingProfile;
-    if (profile == null) return;
-    final candidates = _profiles.where((p) => p.id != profile.id).toList();
-    if (candidates.isEmpty) {
-      _showModelFetchNotice(AppStrings.noFallbackProfilesAvailable);
-      return;
-    }
-    final target = await _showFallbackTargetDialog(candidates: candidates);
-    if (target == null) return;
-    _replaceEditingFallbackTargets([
-      ...profile.fallbackTargets,
-      target,
-    ]);
-  }
-
-  Future<void> _editFallbackTarget(int index) async {
-    final profile = _editingProfile;
-    if (profile == null ||
-        index < 0 ||
-        index >= profile.fallbackTargets.length) {
-      return;
-    }
-    final candidates = _profiles.where((p) => p.id != profile.id).toList();
-    if (candidates.isEmpty) {
-      _showModelFetchNotice(AppStrings.noFallbackProfilesAvailable);
-      return;
-    }
-    final target = await _showFallbackTargetDialog(
-      candidates: candidates,
-      initial: profile.fallbackTargets[index],
-    );
-    if (target == null) return;
-    final next = [...profile.fallbackTargets];
-    next[index] = target;
-    _replaceEditingFallbackTargets(next);
-  }
-
-  Future<ModelFallbackTarget?> _showFallbackTargetDialog({
-    required List<ProviderProfile> candidates,
-    ModelFallbackTarget? initial,
-  }) async {
-    return showDialog<ModelFallbackTarget>(
-      context: context,
-      builder: (ctx) => _FallbackTargetDialog(
-        candidates: candidates,
-        initial: initial,
-        modelFetcher: widget.modelFetcher ?? LlmService.fetchModels,
-      ),
-    );
-  }
-
-  void _replaceEditingFallbackTargets(List<ModelFallbackTarget> targets) {
-    final editingId = _editingProfileId;
-    final index = _profiles.indexWhere((profile) => profile.id == editingId);
-    if (index < 0) return;
-    setState(() {
-      _profiles[index] = _profiles[index].copyWith(
-        fallbackTargets: _sanitizeFallbackTargetsForProfile(
-          _profiles[index],
-          targets,
-        ),
-      );
-    });
-    _scheduleSave();
-  }
-
-  List<ModelFallbackTarget> _sanitizeFallbackTargetsForProfile(
-    ProviderProfile profile,
-    List<ModelFallbackTarget> targets,
-  ) {
-    final ids = _profiles.map((p) => p.id).toSet();
-    final seen = <String>{};
-    final sanitized = <ModelFallbackTarget>[];
-    for (final target in targets) {
-      final targetId = target.targetProfileId.trim();
-      if (targetId.isEmpty ||
-          targetId == profile.id ||
-          !ids.contains(targetId)) {
-        continue;
-      }
-      final modelOverride = target.modelOverride.trim();
-      final key = '$targetId\n$modelOverride';
-      if (!seen.add(key)) continue;
-      sanitized.add(target.copyWith(
-        targetProfileId: targetId,
-        modelOverride: modelOverride,
-      ));
-    }
-    return sanitized;
-  }
-
-  void _toggleAllFallbackTargets(bool enabled) {
-    final profile = _editingProfile;
-    if (profile == null || profile.fallbackTargets.isEmpty) return;
-    _replaceEditingFallbackTargets(
-      profile.fallbackTargets
-          .map((target) => target.copyWith(enabled: enabled))
-          .toList(),
-    );
-  }
-
-  void _toggleFallbackTarget(int index, bool enabled) {
-    final profile = _editingProfile;
-    if (profile == null ||
-        index < 0 ||
-        index >= profile.fallbackTargets.length) {
-      return;
-    }
-    final next = [...profile.fallbackTargets];
-    next[index] = next[index].copyWith(enabled: enabled);
-    _replaceEditingFallbackTargets(next);
-  }
-
-  void _moveFallbackTarget(int index, int delta) {
-    final profile = _editingProfile;
-    if (profile == null) return;
-    final targetIndex = index + delta;
-    if (index < 0 ||
-        index >= profile.fallbackTargets.length ||
-        targetIndex < 0 ||
-        targetIndex >= profile.fallbackTargets.length) {
-      return;
-    }
-    final next = [...profile.fallbackTargets];
-    final item = next.removeAt(index);
-    next.insert(targetIndex, item);
-    _replaceEditingFallbackTargets(next);
-  }
-
-  void _removeFallbackTarget(int index) {
-    final profile = _editingProfile;
-    if (profile == null ||
-        index < 0 ||
-        index >= profile.fallbackTargets.length) {
-      return;
-    }
-    final next = [...profile.fallbackTargets]..removeAt(index);
-    _replaceEditingFallbackTargets(next);
   }
 
   Future<void> _fetchModels() async {
@@ -1189,29 +1048,62 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
     });
   }
 
-  Future<void> _pickMediaModel(_MediaKind kind) async {
+  List<String> _mediaModelsFor(_MediaKind kind) => switch (kind) {
+        _MediaKind.image => _imageGenModels,
+        _MediaKind.tts => _ttsModels,
+        _MediaKind.stt => _sttModels,
+        _MediaKind.video => _videoGenModels,
+      };
+
+  void _saveMediaModels(_MediaKind kind, List<String> models) {
+    final normalized = ProviderProfile.normalizeSavedModels(models);
+    setState(() {
+      switch (kind) {
+        case _MediaKind.image:
+          _imageGenModels = normalized;
+          _prefs.imageGenModels = normalized;
+        case _MediaKind.tts:
+          _ttsModels = normalized;
+          _prefs.ttsModels = normalized;
+        case _MediaKind.stt:
+          _sttModels = normalized;
+          _prefs.sttModels = normalized;
+        case _MediaKind.video:
+          _videoGenModels = normalized;
+          _prefs.videoGenModels = normalized;
+      }
+    });
+    _flashSavedBadge();
+  }
+
+  void _setDefaultMediaModel(_MediaKind kind, String model) {
+    final current = _mediaModelsFor(kind);
+    final reordered = [model, ...current.where((m) => m != model)];
+    _saveMediaModels(kind, reordered);
+  }
+
+  void _removeMediaModel(_MediaKind kind, String model) {
+    final next = _mediaModelsFor(kind).where((m) => m != model).toList();
+    _saveMediaModels(kind, next);
+  }
+
+  Future<void> _pickMediaModels(_MediaKind kind) async {
     final profile = _effectiveMediaProfile();
     if (profile == null || profile.apiKey.trim().isEmpty) {
       _showModelFetchNotice('请先在上方配置包含 API Key 的代理档案');
       return;
     }
 
-    final currentModel = switch (kind) {
-      _MediaKind.image => _imageGenModel,
-      _MediaKind.tts => _ttsModel,
-      _MediaKind.stt => _sttModel,
-      _MediaKind.video => _videoGenModel,
-    };
-
     final initialCatalog = _cachedMediaCatalogProfileId == profile.id
         ? List<String>.from(_cachedMediaCatalog)
         : <String>[];
 
-    final result = await showDialog<({String model, List<String> catalog})>(
+    final result =
+        await showDialog<({List<String> models, List<String> catalog})>(
       context: context,
       builder: (_) => _MediaModelPickerDialog(
         kind: kind,
-        currentModel: currentModel,
+        initialSelected: _mediaModelsFor(kind),
         initialCatalog: initialCatalog,
         fetchCatalog: () async {
           if (widget.modelFetcher != null) {
@@ -1236,47 +1128,11 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
     );
     if (!mounted || result == null) return;
 
-    setState(() {
-      if (result.catalog.isNotEmpty) {
-        _cachedMediaCatalog = result.catalog;
-        _cachedMediaCatalogProfileId = profile.id;
-      }
-      switch (kind) {
-        case _MediaKind.image:
-          _imageGenModel = result.model;
-          _prefs.imageGenModel = result.model;
-        case _MediaKind.tts:
-          _ttsModel = result.model;
-          _prefs.ttsModel = result.model;
-        case _MediaKind.stt:
-          _sttModel = result.model;
-          _prefs.sttModel = result.model;
-        case _MediaKind.video:
-          _videoGenModel = result.model;
-          _prefs.videoGenModel = result.model;
-      }
-    });
-    _flashSavedBadge();
-  }
-
-  void _clearMediaModel(_MediaKind kind) {
-    setState(() {
-      switch (kind) {
-        case _MediaKind.image:
-          _imageGenModel = '';
-          _prefs.imageGenModel = '';
-        case _MediaKind.tts:
-          _ttsModel = '';
-          _prefs.ttsModel = '';
-        case _MediaKind.stt:
-          _sttModel = '';
-          _prefs.sttModel = '';
-        case _MediaKind.video:
-          _videoGenModel = '';
-          _prefs.videoGenModel = '';
-      }
-    });
-    _flashSavedBadge();
+    if (result.catalog.isNotEmpty) {
+      _cachedMediaCatalog = result.catalog;
+      _cachedMediaCatalogProfileId = profile.id;
+    }
+    _saveMediaModels(kind, result.models);
   }
 
   Widget _mediaModelsSettings(ThemeData theme) {
@@ -1291,7 +1147,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
         child: Text(
-          '复用上方已有代理的 Base URL 与 API Key，配置后普通对话模型与 Codex CLI 均可直接调用生图、语音合成/转写与视频生成。',
+          '复用上方已有代理的 Base URL 与 API Key，对普通对话模型与 Codex CLI 均生效。每类可多选常用模型：点选标签设默认，失败时按顺序自动回退备选模型。',
           style: theme.textTheme.bodySmall?.copyWith(
             color: cs.onSurfaceVariant,
           ),
@@ -1361,28 +1217,28 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
         kind: _MediaKind.image,
         icon: Icons.image_outlined,
         title: '图像生成',
-        model: _imageGenModel,
+        models: _imageGenModels,
       ),
       _mediaModelRow(
         theme,
         kind: _MediaKind.tts,
         icon: Icons.record_voice_over_outlined,
         title: '语音合成 (TTS)',
-        model: _ttsModel,
+        models: _ttsModels,
       ),
       _mediaModelRow(
         theme,
         kind: _MediaKind.stt,
         icon: Icons.graphic_eq_rounded,
         title: '语音转写 (STT)',
-        model: _sttModel,
+        models: _sttModels,
       ),
       _mediaModelRow(
         theme,
         kind: _MediaKind.video,
         icon: Icons.movie_creation_outlined,
         title: '视频生成',
-        model: _videoGenModel,
+        models: _videoGenModels,
       ),
     ]);
   }
@@ -1392,10 +1248,11 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
     required _MediaKind kind,
     required IconData icon,
     required String title,
-    required String model,
+    required List<String> models,
   }) {
     final cs = theme.colorScheme;
-    final configured = model.trim().isNotEmpty;
+    final configured = models.isNotEmpty;
+    final defaultModel = configured ? models.first : '';
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
@@ -1409,216 +1266,90 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                 : cs.outline.withAlpha(40),
           ),
         ),
-        child: InkWell(
-          key: ValueKey('media-row-${kind.name}'),
-          borderRadius: BorderRadius.circular(AppRadii.s),
-          onTap: () => unawaited(_pickMediaModel(kind)),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            child: Row(
-              children: [
-                Icon(
-                  icon,
-                  size: 19,
-                  color: configured ? cs.primary : cs.onSurfaceVariant,
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyMedium?.copyWith(
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        configured ? model : '未启用（点击选择模型）',
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall?.copyWith(
-                          color: configured
-                              ? cs.primary
-                              : cs.onSurfaceVariant,
-                          fontFamily: configured ? 'DejaVuSansMono' : null,
-                          fontSize: configured ? 11.5 : 12,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                if (configured)
-                  IconButton(
-                    tooltip: '清除',
-                    visualDensity: VisualDensity.compact,
-                    constraints: const BoxConstraints(
-                      minWidth: 32,
-                      minHeight: 32,
-                    ),
-                    icon: const Icon(Icons.close_rounded, size: 17),
-                    onPressed: () => _clearMediaModel(kind),
-                  )
-                else
-                  Icon(
-                    Icons.chevron_right_rounded,
-                    size: 18,
-                    color: cs.onSurfaceVariant,
-                  ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _fallbackSettings(ThemeData theme) {
-    final profile = _editingProfile;
-    if (profile == null) return const SizedBox.shrink();
-
-    final targets = profile.fallbackTargets;
-    final hasEnabledTargets = targets.any((target) => target.enabled);
-    return _settingsGroup(theme, [
-      _groupHeader(
-        theme,
-        AppStrings.modelFallback,
-        trailing: TextButton.icon(
-          onPressed: () => unawaited(_addFallbackTarget()),
-          icon: const Icon(Icons.add),
-          label: const Text(AppStrings.addFallbackTarget),
-        ),
-      ),
-      SwitchListTile(
-        title: const Text(AppStrings.modelFallbackEnabled),
-        subtitle: Text(targets.isEmpty
-            ? AppStrings.modelFallbackDisabled
-            : AppStrings.modelFallbackSubtitle),
-        value: targets.isNotEmpty && hasEnabledTargets,
-        onChanged: targets.isEmpty ? null : _toggleAllFallbackTargets,
-      ),
-      Padding(
-        padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-        child: Text(
-          AppStrings.modelFallbackPrivacyNotice,
-          style: theme.textTheme.bodySmall?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-          ),
-        ),
-      ),
-      if (targets.isEmpty)
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
-          child: Text(
-            AppStrings.modelFallbackDisabled,
-            style: theme.textTheme.bodyMedium?.copyWith(
-              color: theme.colorScheme.onSurfaceVariant,
-            ),
-          ),
-        )
-      else
-        for (var i = 0; i < targets.length; i++)
-          _fallbackTargetTile(theme, targets[i], i, targets.length),
-    ]);
-  }
-
-  Widget _fallbackTargetTile(
-    ThemeData theme,
-    ModelFallbackTarget target,
-    int index,
-    int count,
-  ) {
-    ProviderProfile? targetProfile;
-    for (final profile in _profiles) {
-      if (profile.id == target.targetProfileId) {
-        targetProfile = profile;
-        break;
-      }
-    }
-    if (targetProfile == null) return const SizedBox.shrink();
-    final model = target.effectiveModelFor(targetProfile);
-    final summary = CapabilitySummary.resolve(
-      targetProfile.copyWith(model: model),
-    );
-
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: theme.colorScheme.surface,
-          borderRadius: BorderRadius.circular(AppRadii.s),
-          border: Border.all(color: theme.colorScheme.outline.withAlpha(40)),
-        ),
-        child: ListTile(
-          leading: CircleAvatar(
-            backgroundColor: target.enabled
-                ? theme.colorScheme.primary.withAlpha(20)
-                : theme.colorScheme.surfaceContainerHighest,
-            foregroundColor: target.enabled
-                ? theme.colorScheme.primary
-                : theme.colorScheme.onSurfaceVariant,
-            child: Text('${index + 1}'),
-          ),
-          title: Text(
-            targetProfile.displayName,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(fontWeight: FontWeight.w700),
-          ),
-          subtitle: Text(
-            '$model\n${summary.detailLabel}',
-            maxLines: 3,
-            overflow: TextOverflow.ellipsis,
-          ),
-          isThreeLine: true,
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 8, 10),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Switch(
-                value: target.enabled,
-                onChanged: (value) => _toggleFallbackTarget(index, value),
-              ),
-              PopupMenuButton<String>(
-                tooltip: AppStrings.editFallbackTarget,
-                onSelected: (value) {
-                  switch (value) {
-                    case 'edit':
-                      unawaited(_editFallbackTarget(index));
-                    case 'up':
-                      _moveFallbackTarget(index, -1);
-                    case 'down':
-                      _moveFallbackTarget(index, 1);
-                    case 'remove':
-                      _removeFallbackTarget(index);
-                  }
-                },
-                itemBuilder: (context) => [
-                  const PopupMenuItem(
-                    value: 'edit',
-                    child: Text(AppStrings.editFallbackTarget),
+              Row(
+                children: [
+                  Icon(
+                    icon,
+                    size: 18,
+                    color: configured ? cs.primary : cs.onSurfaceVariant,
                   ),
-                  PopupMenuItem(
-                    value: 'up',
-                    enabled: index > 0,
-                    child: const Text(AppStrings.moveFallbackTargetUp),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      configured ? '$title（${models.length}）' : title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
                   ),
-                  PopupMenuItem(
-                    value: 'down',
-                    enabled: index < count - 1,
-                    child: const Text(AppStrings.moveFallbackTargetDown),
-                  ),
-                  const PopupMenuItem(
-                    value: 'remove',
-                    child: Text(AppStrings.removeFallbackTarget),
+                  TextButton.icon(
+                    key: ValueKey('media-row-${kind.name}'),
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () => unawaited(_pickMediaModels(kind)),
+                    icon: const Icon(Icons.playlist_add_rounded, size: 17),
+                    label: Text(configured ? '管理' : '选择'),
                   ),
                 ],
               ),
+              if (!configured)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    '未启用 · 点击「选择」添加常用模型',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: cs.onSurfaceVariant,
+                      fontSize: 12,
+                    ),
+                  ),
+                )
+              else ...[
+                const SizedBox(height: 6),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (var i = 0; i < models.length; i++)
+                      InputChip(
+                        selected: models[i] == defaultModel,
+                        showCheckmark: false,
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        label: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 230),
+                          child: Text(
+                            i == 0 ? '默认 · ${models[i]}' : models[i],
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: i == 0
+                                  ? FontWeight.w600
+                                  : FontWeight.w400,
+                            ),
+                          ),
+                        ),
+                        onPressed: i == 0
+                            ? null
+                            : () => _setDefaultMediaModel(kind, models[i]),
+                        onDeleted: () => _removeMediaModel(kind, models[i]),
+                      ),
+                  ],
+                ),
+              ],
             ],
           ),
-          onTap: () => unawaited(_editFallbackTarget(index)),
         ),
       ),
     );
@@ -1966,7 +1697,6 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                                         children: [
                                           _profileList(theme),
                                           _mediaModelsSettings(theme),
-                                          _fallbackSettings(theme),
                                         ],
                                       ),
                                     ),
@@ -2002,7 +1732,6 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                         _profileList(theme),
                         _profileForm(theme),
                         _mediaModelsSettings(theme),
-                        _fallbackSettings(theme),
                         _advancedSettings(theme),
                       ],
                     );
@@ -2021,369 +1750,6 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
     _baseUrlController.dispose();
     _modelController.dispose();
     super.dispose();
-  }
-}
-
-class _FallbackTargetDialog extends StatefulWidget {
-  final List<ProviderProfile> candidates;
-  final ModelFallbackTarget? initial;
-  final ModelListFetcher modelFetcher;
-
-  const _FallbackTargetDialog({
-    required this.candidates,
-    this.initial,
-    required this.modelFetcher,
-  });
-
-  @override
-  State<_FallbackTargetDialog> createState() => _FallbackTargetDialogState();
-}
-
-class _FallbackTargetDialogState extends State<_FallbackTargetDialog> {
-  late String _selectedProfileId;
-  late TextEditingController _customModelController;
-  late bool _enabled;
-  var _knownModels = <String>[];
-  var _selectedModel = const FallbackModelSelection.targetDefault();
-  var _fetchingModels = false;
-  var _modelFetchGeneration = 0;
-
-  ProviderProfile get _selectedProfile {
-    return widget.candidates.firstWhere(
-      (profile) => profile.id == _selectedProfileId,
-      orElse: () => widget.candidates.first,
-    );
-  }
-
-  @override
-  void initState() {
-    super.initState();
-    final initial = widget.initial;
-    _selectedProfileId = widget.candidates.any(
-      (profile) => profile.id == initial?.targetProfileId,
-    )
-        ? initial!.targetProfileId
-        : widget.candidates.first.id;
-    _customModelController = TextEditingController(
-      text: initial?.modelOverride.trim() ?? '',
-    );
-    _enabled = initial?.enabled ?? true;
-    _selectedModel = FallbackModelSelection.selectedValueForOverride(
-      modelOverride: _customModelController.text,
-      knownModels: _knownModels,
-    );
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_fetchTargetModels(silent: true));
-    });
-  }
-
-  @override
-  void dispose() {
-    _customModelController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _fetchTargetModels({bool silent = false}) async {
-    final profile = _selectedProfile;
-    final profileId = profile.id;
-    final requestGeneration = ++_modelFetchGeneration;
-    final apiKey = profile.apiKey.trim();
-    if (apiKey.isEmpty &&
-        profile.apiFormat != ProviderProfile.anthropicFormat) {
-      if (!silent) _showNotice(AppStrings.apiKeyRequiredToUse);
-      setState(() {
-        _knownModels = const [];
-        _fetchingModels = false;
-        _syncSelectionWithKnownModels();
-      });
-      return;
-    }
-
-    setState(() => _fetchingModels = true);
-    try {
-      final models = await widget.modelFetcher(
-        apiFormat: profile.apiFormat,
-        apiKey: apiKey,
-        baseUrl:
-            profile.baseUrl.trim().isNotEmpty ? profile.baseUrl.trim() : null,
-      );
-      if (!_isCurrentModelFetch(requestGeneration, profileId)) return;
-      setState(() {
-        _knownModels = FallbackModelSelection.normalizeKnownModels(models);
-        _fetchingModels = false;
-        _syncSelectionWithKnownModels();
-      });
-      if (!silent && models.any(LlmService.isPresetModel)) {
-        _showNotice(AppStrings.modelFetchPresetNotice);
-      }
-    } catch (e) {
-      if (!_isCurrentModelFetch(requestGeneration, profileId)) return;
-      setState(() {
-        _knownModels = const [];
-        _fetchingModels = false;
-        _syncSelectionWithKnownModels();
-      });
-      if (!silent) _showNotice(AppStrings.modelFetchFailed(_briefError(e)));
-    }
-  }
-
-  bool _isCurrentModelFetch(int requestGeneration, String profileId) {
-    return mounted &&
-        requestGeneration == _modelFetchGeneration &&
-        _selectedProfileId == profileId;
-  }
-
-  void _syncSelectionWithKnownModels() {
-    if (_selectedModel.kind == FallbackModelSelectionKind.custom) {
-      final customModel = _customModelController.text.trim();
-      if (_knownModels.contains(customModel)) {
-        _selectedModel = FallbackModelSelection.known(customModel);
-      }
-      return;
-    }
-    _selectedModel = FallbackModelSelection.selectedValueForOverride(
-      modelOverride: _customModelController.text,
-      knownModels: _knownModels,
-    );
-  }
-
-  void _selectProfile(String profileId) {
-    setState(() {
-      _selectedProfileId = profileId;
-      _knownModels = const [];
-      _customModelController.clear();
-      _selectedModel = const FallbackModelSelection.targetDefault();
-    });
-    unawaited(_fetchTargetModels(silent: true));
-  }
-
-  void _selectModel(FallbackModelSelection value) {
-    setState(() {
-      _selectedModel = value;
-      switch (value.kind) {
-        case FallbackModelSelectionKind.targetDefault:
-          _customModelController.clear();
-        case FallbackModelSelectionKind.known:
-          _customModelController.text = value.modelId!;
-        case FallbackModelSelectionKind.custom:
-          if (_knownModels.contains(_customModelController.text.trim())) {
-            _customModelController.clear();
-          }
-      }
-    });
-  }
-
-  FallbackModelSelection get _dropdownSelection {
-    if (_selectedModel.kind != FallbackModelSelectionKind.known ||
-        _knownModels.contains(_selectedModel.modelId)) {
-      return _selectedModel;
-    }
-    return const FallbackModelSelection.custom();
-  }
-
-  void _save() {
-    Navigator.pop(
-      context,
-      ModelFallbackTarget(
-        targetProfileId: _selectedProfileId,
-        modelOverride: FallbackModelSelection.modelOverrideForSelection(
-          selection: _dropdownSelection,
-          customModel: _customModelController.text,
-        ),
-        enabled: _enabled,
-      ),
-    );
-  }
-
-  void _showNotice(String message) {
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(content: Text(message)),
-    );
-  }
-
-  String _briefError(Object error) {
-    final text = error.toString().replaceFirst('Exception: ', '');
-    return text.length > 160 ? '${text.substring(0, 160)}...' : text;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final selectedProfile = _selectedProfile;
-    final dropdownSelection = _dropdownSelection;
-    final showCustomField =
-        dropdownSelection.kind == FallbackModelSelectionKind.custom;
-
-    return AlertDialog(
-      title: Text(
-        widget.initial == null
-            ? AppStrings.addFallbackTarget
-            : AppStrings.editFallbackTarget,
-      ),
-      content: SizedBox(
-        width: 420,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            DropdownButtonFormField<String>(
-              key: const ValueKey('fallback_target_profile_selector'),
-              value: _selectedProfileId,
-              isExpanded: true,
-              decoration: const InputDecoration(
-                labelText: AppStrings.fallbackTargetProfile,
-              ),
-              items: [
-                for (final profile in widget.candidates)
-                  DropdownMenuItem(
-                    value: profile.id,
-                    child: Text(
-                      profile.displayName,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-              ],
-              onChanged: (value) {
-                if (value != null) _selectProfile(value);
-              },
-            ),
-            const SizedBox(height: 12),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: DropdownButtonFormField<FallbackModelSelection>(
-                    key: const ValueKey('fallback_model_selector'),
-                    value: dropdownSelection,
-                    isExpanded: true,
-                    itemHeight: null,
-                    menuMaxHeight: 360,
-                    decoration: const InputDecoration(
-                      labelText: AppStrings.fallbackModelSelection,
-                      helperText: AppStrings.fallbackModelSelectHelper,
-                    ),
-                    selectedItemBuilder: (context) => [
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          '${AppStrings.fallbackUseTargetDefault}: '
-                          '${selectedProfile.effectiveModel}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                      for (final model in _knownModels)
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: Text(
-                            model,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      const Align(
-                        alignment: Alignment.centerLeft,
-                        child: Text(
-                          AppStrings.fallbackCustomModel,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ],
-                    items: [
-                      DropdownMenuItem(
-                        value: const FallbackModelSelection.targetDefault(),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(vertical: 6),
-                          child: Text(
-                            '${AppStrings.fallbackUseTargetDefault}: '
-                            '${selectedProfile.effectiveModel}',
-                            maxLines: 2,
-                            softWrap: true,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      ),
-                      for (final model in _knownModels)
-                        DropdownMenuItem(
-                          value: FallbackModelSelection.known(model),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 6),
-                            child: Text(
-                              model,
-                              maxLines: 2,
-                              softWrap: true,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                        ),
-                      const DropdownMenuItem(
-                        value: FallbackModelSelection.custom(),
-                        child: Text(
-                          AppStrings.fallbackCustomModel,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ],
-                    onChanged: (value) {
-                      if (value != null) _selectModel(value);
-                    },
-                  ),
-                ),
-                const SizedBox(width: 8),
-                IconButton(
-                  tooltip: AppStrings.fetchModelsButton,
-                  onPressed: _fetchingModels
-                      ? null
-                      : () => unawaited(_fetchTargetModels()),
-                  icon: _fetchingModels
-                      ? const SizedBox(
-                          width: 20,
-                          height: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.refresh),
-                ),
-              ],
-            ),
-            if (_knownModels.isEmpty && !_fetchingModels)
-              Align(
-                alignment: Alignment.centerLeft,
-                child: Padding(
-                  padding: const EdgeInsets.only(top: 6),
-                  child: Text(
-                    AppStrings.fallbackNoModelCatalog,
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                          color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        ),
-                  ),
-                ),
-              ),
-            if (showCustomField) ...[
-              const SizedBox(height: 12),
-              TextField(
-                key: const ValueKey('fallback_custom_model_input'),
-                controller: _customModelController,
-                decoration: const InputDecoration(
-                  labelText: AppStrings.fallbackCustomModelLabel,
-                  helperText: AppStrings.manualModelHint,
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
-      actions: [
-        TextButton(
-          onPressed: () => Navigator.pop(context),
-          child: const Text(AppStrings.cancel),
-        ),
-        FilledButton(
-          key: const ValueKey('fallback_target_save'),
-          onPressed: _save,
-          child: const Text(AppStrings.save),
-        ),
-      ],
-    );
   }
 }
 
@@ -2683,13 +2049,13 @@ enum _MediaKind {
 
 class _MediaModelPickerDialog extends StatefulWidget {
   final _MediaKind kind;
-  final String currentModel;
+  final List<String> initialSelected;
   final List<String> initialCatalog;
   final Future<List<String>> Function() fetchCatalog;
 
   const _MediaModelPickerDialog({
     required this.kind,
-    required this.currentModel,
+    required this.initialSelected,
     required this.initialCatalog,
     required this.fetchCatalog,
   });
@@ -2701,9 +2067,10 @@ class _MediaModelPickerDialog extends StatefulWidget {
 
 class _MediaModelPickerDialogState extends State<_MediaModelPickerDialog> {
   final _searchController = TextEditingController();
-  late final TextEditingController _customController;
+  final _customController = TextEditingController();
   late List<String> _catalog;
-  late String _selected;
+  late List<String> _selectedOrder;
+  late Set<String> _selectedSet;
   bool _recommendedOnly = true;
   bool _fetching = false;
   String? _fetchError;
@@ -2711,8 +2078,10 @@ class _MediaModelPickerDialogState extends State<_MediaModelPickerDialog> {
   @override
   void initState() {
     super.initState();
-    _selected = widget.currentModel.trim();
-    _customController = TextEditingController(text: _selected);
+    _selectedOrder = ProviderProfile.normalizeSavedModels(
+      widget.initialSelected,
+    );
+    _selectedSet = _selectedOrder.toSet();
     _catalog = List<String>.from(widget.initialCatalog);
     if (_catalog.isEmpty) {
       unawaited(_loadCatalog());
@@ -2736,23 +2105,53 @@ class _MediaModelPickerDialogState extends State<_MediaModelPickerDialog> {
       final fetched = await widget.fetchCatalog();
       if (!mounted) return;
       setState(() {
-        _catalog = fetched;
+        _catalog = List<String>.from(fetched);
         _fetching = false;
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
         _fetching = false;
-        _fetchError = '拉取失败，可直接手动输入模型 ID';
+        _fetchError = '拉取失败，可直接手动添加模型 ID';
       });
     }
   }
 
-  void _confirm(String model) {
-    final trimmed = model.trim();
+  void _toggleModel(String model) {
+    setState(() {
+      if (_selectedSet.contains(model)) {
+        _selectedSet.remove(model);
+        _selectedOrder.remove(model);
+      } else {
+        _selectedSet.add(model);
+        _selectedOrder.add(model);
+      }
+    });
+  }
+
+  void _addCustomModel() {
+    final id = _customController.text.trim();
+    if (id.isEmpty) return;
+    setState(() {
+      if (_selectedSet.add(id)) {
+        _selectedOrder.add(id);
+      }
+      if (!_catalog.contains(id)) {
+        _catalog.insert(0, id);
+      }
+      _customController.clear();
+    });
+  }
+
+  void _confirm() {
+    final pendingCustom = _customController.text.trim();
+    final result = List<String>.from(_selectedOrder);
+    if (pendingCustom.isNotEmpty && !result.contains(pendingCustom)) {
+      result.add(pendingCustom);
+    }
     Navigator.pop(
       context,
-      (model: trimmed, catalog: _catalog),
+      (models: result, catalog: _catalog),
     );
   }
 
@@ -2763,8 +2162,14 @@ class _MediaModelPickerDialogState extends State<_MediaModelPickerDialog> {
         .where((m) => widget.kind.matchesCategory(m))
         .toList(growable: false);
     final baseList = (_recommendedOnly && recommended.isNotEmpty)
-        ? recommended
-        : _catalog;
+        ? ProviderProfile.normalizeSavedModels([
+            ..._selectedOrder,
+            ...recommended,
+          ])
+        : ProviderProfile.normalizeSavedModels([
+            ..._selectedOrder,
+            ..._catalog,
+          ]);
     final filtered = query.isEmpty
         ? baseList
         : baseList.where((m) => m.toLowerCase().contains(query)).toList();
@@ -2794,25 +2199,10 @@ class _MediaModelPickerDialogState extends State<_MediaModelPickerDialog> {
       ),
       content: SizedBox(
         width: 440,
-        height: 410,
+        height: 430,
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            TextField(
-              key: const ValueKey('media-model-custom-input'),
-              controller: _customController,
-              textInputAction: TextInputAction.done,
-              onChanged: (v) => setState(() => _selected = v.trim()),
-              onSubmitted: (v) {
-                if (v.trim().isNotEmpty) _confirm(v);
-              },
-              decoration: InputDecoration(
-                isDense: true,
-                labelText: '模型 ID（可直接输入或从下方点选）',
-                hintText: widget.kind.hint,
-              ),
-            ),
-            const SizedBox(height: 8),
             TextField(
               key: const ValueKey('media-model-search-input'),
               controller: _searchController,
@@ -2831,6 +2221,30 @@ class _MediaModelPickerDialogState extends State<_MediaModelPickerDialog> {
                         },
                       ),
               ),
+            ),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    key: const ValueKey('media-model-custom-input'),
+                    controller: _customController,
+                    textInputAction: TextInputAction.done,
+                    onSubmitted: (_) => _addCustomModel(),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      hintText: '手动添加（${widget.kind.hint}）',
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                IconButton.filledTonal(
+                  key: const ValueKey('media-model-custom-add'),
+                  tooltip: '添加模型',
+                  onPressed: _addCustomModel,
+                  icon: const Icon(Icons.add_rounded, size: 18),
+                ),
+              ],
             ),
             if (recommended.isNotEmpty) ...[
               const SizedBox(height: 8),
@@ -2866,7 +2280,7 @@ class _MediaModelPickerDialogState extends State<_MediaModelPickerDialog> {
               child: filtered.isEmpty
                   ? Center(
                       child: Text(
-                        _fetching ? '正在拉取模型列表...' : '暂无匹配模型，请在上方直接输入模型 ID',
+                        _fetching ? '正在拉取模型列表...' : '暂无匹配模型，可在上方手动添加',
                         style: Theme.of(context).textTheme.bodySmall,
                       ),
                     )
@@ -2874,32 +2288,36 @@ class _MediaModelPickerDialogState extends State<_MediaModelPickerDialog> {
                       itemCount: filtered.length,
                       itemBuilder: (_, index) {
                         final model = filtered[index];
-                        final isSelected = model == _selected;
-                        return ListTile(
+                        final checked = _selectedSet.contains(model);
+                        final orderIndex = _selectedOrder.indexOf(model);
+                        return CheckboxListTile(
                           dense: true,
                           contentPadding:
-                              const EdgeInsets.symmetric(horizontal: 6),
-                          leading: Icon(
-                            isSelected
-                                ? Icons.radio_button_checked_rounded
-                                : Icons.radio_button_off_rounded,
-                            size: 18,
-                            color: isSelected
-                                ? Theme.of(context).colorScheme.primary
-                                : null,
-                          ),
+                              const EdgeInsets.symmetric(horizontal: 4),
+                          controlAffinity: ListTileControlAffinity.leading,
+                          value: checked,
                           title: Text(
                             model,
                             maxLines: 2,
                             overflow: TextOverflow.ellipsis,
                             style: const TextStyle(fontSize: 13),
                           ),
-                          onTap: () {
-                            setState(() {
-                              _selected = model;
-                              _customController.text = model;
-                            });
-                          },
+                          subtitle: orderIndex == 0
+                              ? Text(
+                                  '默认首选',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color:
+                                        Theme.of(context).colorScheme.primary,
+                                  ),
+                                )
+                              : orderIndex > 0
+                                  ? Text(
+                                      '备选 #$orderIndex（失败自动回退）',
+                                      style: const TextStyle(fontSize: 11),
+                                    )
+                                  : null,
+                          onChanged: (_) => _toggleModel(model),
                         );
                       },
                     ),
@@ -2914,8 +2332,8 @@ class _MediaModelPickerDialogState extends State<_MediaModelPickerDialog> {
         ),
         FilledButton(
           key: const ValueKey('media-model-confirm-button'),
-          onPressed: () => _confirm(_customController.text),
-          child: const Text('确定'),
+          onPressed: _confirm,
+          child: Text('确定（已选 ${_selectedOrder.length}）'),
         ),
       ],
     );

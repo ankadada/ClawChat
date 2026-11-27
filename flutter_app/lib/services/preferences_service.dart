@@ -112,6 +112,10 @@ class PreferencesService {
   static const _keyTtsModel = 'tts_model';
   static const _keySttModel = 'stt_model';
   static const _keyVideoGenModel = 'video_gen_model';
+  static const _keyImageGenModels = 'image_gen_models';
+  static const _keyTtsModels = 'tts_models';
+  static const _keySttModels = 'stt_models';
+  static const _keyVideoGenModels = 'video_gen_models';
   static const _keyProviderProfiles = 'provider_profiles';
   static const _keyActiveProfileId = 'active_provider_profile_id';
   static const _keyModelGroups = 'model_groups';
@@ -1287,29 +1291,132 @@ class PreferencesService {
     }
   }
 
-  String get imageGenModel =>
-      _initialized ? (_prefs.getString(_keyImageGenModel) ?? '').trim() : '';
-  set imageGenModel(String v) {
-    if (_initialized) _prefs.setString(_keyImageGenModel, v.trim());
+  List<String> _readMediaModelList(String listKey, String defaultKey) {
+    if (!_initialized) return const [];
+    final defaultModel = (_prefs.getString(defaultKey) ?? '').trim();
+    final stored = _prefs.getStringList(listKey) ?? const [];
+    final seen = <String>{};
+    final result = <String>[];
+    if (defaultModel.isNotEmpty && seen.add(defaultModel)) {
+      result.add(defaultModel);
+    }
+    for (final raw in stored) {
+      final id = raw.trim();
+      if (id.isNotEmpty && seen.add(id)) {
+        result.add(id);
+      }
+    }
+    return List<String>.unmodifiable(result);
   }
 
-  String get ttsModel =>
-      _initialized ? (_prefs.getString(_keyTtsModel) ?? '').trim() : '';
-  set ttsModel(String v) {
-    if (_initialized) _prefs.setString(_keyTtsModel, v.trim());
+  void _writeMediaModelList(
+    String listKey,
+    String defaultKey,
+    List<String> models, {
+    String? preferredDefault,
+  }) {
+    if (!_initialized) return;
+    final seen = <String>{};
+    final cleaned = <String>[];
+    final pref = preferredDefault?.trim();
+    if (pref != null && pref.isNotEmpty && seen.add(pref)) {
+      cleaned.add(pref);
+    }
+    for (final raw in models) {
+      final id = raw.trim();
+      if (id.isNotEmpty && seen.add(id)) {
+        cleaned.add(id);
+      }
+    }
+    if (cleaned.isEmpty) {
+      _prefs.remove(listKey);
+      _prefs.setString(defaultKey, '');
+    } else {
+      _prefs.setStringList(listKey, cleaned);
+      _prefs.setString(defaultKey, cleaned.first);
+    }
   }
 
-  String get sttModel =>
-      _initialized ? (_prefs.getString(_keySttModel) ?? '').trim() : '';
-  set sttModel(String v) {
-    if (_initialized) _prefs.setString(_keySttModel, v.trim());
+  void _setDefaultMediaModel(String listKey, String defaultKey, String value) {
+    if (!_initialized) return;
+    final trimmed = value.trim();
+    if (trimmed.isEmpty) {
+      _prefs.remove(listKey);
+      _prefs.setString(defaultKey, '');
+      return;
+    }
+    final existing = _readMediaModelList(listKey, defaultKey);
+    _writeMediaModelList(
+      listKey,
+      defaultKey,
+      existing,
+      preferredDefault: trimmed,
+    );
   }
 
-  String get videoGenModel =>
-      _initialized ? (_prefs.getString(_keyVideoGenModel) ?? '').trim() : '';
-  set videoGenModel(String v) {
-    if (_initialized) _prefs.setString(_keyVideoGenModel, v.trim());
+  /// Primary (default) image generation model, or empty if disabled.
+  String get imageGenModel {
+    final list = imageGenModels;
+    return list.isEmpty ? '' : list.first;
   }
+
+  set imageGenModel(String v) =>
+      _setDefaultMediaModel(_keyImageGenModels, _keyImageGenModel, v);
+
+  /// Ordered image generation models (first = default, rest = fallbacks).
+  List<String> get imageGenModels =>
+      _readMediaModelList(_keyImageGenModels, _keyImageGenModel);
+
+  set imageGenModels(List<String> models) =>
+      _writeMediaModelList(_keyImageGenModels, _keyImageGenModel, models);
+
+  /// Primary (default) TTS model, or empty if disabled.
+  String get ttsModel {
+    final list = ttsModels;
+    return list.isEmpty ? '' : list.first;
+  }
+
+  set ttsModel(String v) =>
+      _setDefaultMediaModel(_keyTtsModels, _keyTtsModel, v);
+
+  /// Ordered TTS models (first = default, rest = fallbacks).
+  List<String> get ttsModels =>
+      _readMediaModelList(_keyTtsModels, _keyTtsModel);
+
+  set ttsModels(List<String> models) =>
+      _writeMediaModelList(_keyTtsModels, _keyTtsModel, models);
+
+  /// Primary (default) STT model, or empty if disabled.
+  String get sttModel {
+    final list = sttModels;
+    return list.isEmpty ? '' : list.first;
+  }
+
+  set sttModel(String v) =>
+      _setDefaultMediaModel(_keySttModels, _keySttModel, v);
+
+  /// Ordered STT models (first = default, rest = fallbacks).
+  List<String> get sttModels =>
+      _readMediaModelList(_keySttModels, _keySttModel);
+
+  set sttModels(List<String> models) =>
+      _writeMediaModelList(_keySttModels, _keySttModel, models);
+
+  /// Primary (default) video generation model, or empty if disabled.
+  String get videoGenModel {
+    final list = videoGenModels;
+    return list.isEmpty ? '' : list.first;
+  }
+
+  set videoGenModel(String v) =>
+      _setDefaultMediaModel(_keyVideoGenModels, _keyVideoGenModel, v);
+
+  /// Ordered video generation models (first = default, rest = fallbacks).
+  List<String> get videoGenModels =>
+      _readMediaModelList(_keyVideoGenModels, _keyVideoGenModel);
+
+  set videoGenModels(List<String> models) =>
+      _writeMediaModelList(_keyVideoGenModels, _keyVideoGenModel, models);
 
   /// Resolves the provider profile supplying Base URL + API Key for media tools.
   ProviderProfile? resolveMediaProfile() {
