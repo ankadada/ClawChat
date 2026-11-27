@@ -1,4 +1,7 @@
 import 'dart:io';
+import 'dart:isolate';
+
+import 'package:flutter/foundation.dart';
 
 import 'native_bridge.dart';
 
@@ -54,11 +57,13 @@ final class MachineHealthProbe {
   MachineHealthProbe({
     Future<String> Function()? filesDir,
     Future<Map<String, dynamic>> Function()? bootstrapStatus,
-  })  : _filesDir = filesDir ?? NativeBridge.getFilesDir,
+  })  : _usesDefaultProviders = filesDir == null && bootstrapStatus == null,
+        _filesDir = filesDir ?? NativeBridge.getFilesDir,
         _bootstrapStatus = bootstrapStatus ?? NativeBridge.getBootstrapStatus;
 
   final Future<String> Function() _filesDir;
   final Future<Map<String, dynamic>> Function() _bootstrapStatus;
+  final bool _usesDefaultProviders;
 
   /// Hard cap so a damaged or huge rootfs cannot jank the shell thread.
   static const int maxWalkEntries = 20000;
@@ -67,7 +72,32 @@ final class MachineHealthProbe {
   /// package comfortably, so the tile asks the user to act.
   static const int lowFreeSpaceBytes = 64 * 1024 * 1024;
 
-  Future<MachineDiskUsage> diskUsage() async {
+  static const Duration _cacheTtl = Duration(seconds: 60);
+  static MachineDiskUsage? _cachedDiskUsage;
+  static MachineDnsStatus? _cachedDnsStatus;
+  static DateTime? _cachedDiskAt;
+  static DateTime? _cachedDnsAt;
+
+  static MachineDiskUsage? get cachedDiskUsage => _cachedDiskUsage;
+  static MachineDnsStatus? get cachedDnsStatus => _cachedDnsStatus;
+
+  @visibleForTesting
+  static void clearCacheForTesting() {
+    _cachedDiskUsage = null;
+    _cachedDnsStatus = null;
+    _cachedDiskAt = null;
+    _cachedDnsAt = null;
+  }
+
+  Future<MachineDiskUsage> diskUsage({bool force = false}) async {
+    if (!force &&
+        _usesDefaultProviders &&
+        _cachedDiskUsage != null &&
+        _cachedDiskAt != null &&
+        DateTime.now().difference(_cachedDiskAt!) < _cacheTtl) {
+      return _cachedDiskUsage!;
+    }
+
     String rootfsPath;
     int? freeBytes;
     try {
@@ -87,44 +117,79 @@ final class MachineHealthProbe {
     }
 
     try {
-      final rootfs = _measureDirectory(rootfsPath);
-      if (rootfs.truncated) {
-        return MachineDiskUsage(
-          rootfsBytes: null,
-          workspaceBytes: null,
-          freeBytes: freeBytes,
-          truncated: true,
-        );
-      }
-      final workspace = _measureDirectory('$rootfsPath/root/workspace');
-      return MachineDiskUsage(
-        rootfsBytes: rootfs.bytes,
-        workspaceBytes: workspace.bytes,
-        freeBytes: freeBytes,
+      // Offload recursive filesystem traversal to a worker isolate so opening
+      // Settings never blocks the Flutter UI thread or drops transition frames.
+      final measured = await Isolate.run(
+        () => _measureRootfsAndWorkspace(rootfsPath),
       );
+      final usage = measured.rootfsTruncated
+          ? MachineDiskUsage(
+              rootfsBytes: null,
+              workspaceBytes: null,
+              freeBytes: freeBytes,
+              truncated: true,
+            )
+          : MachineDiskUsage(
+              rootfsBytes: measured.rootfsBytes,
+              workspaceBytes: measured.workspaceBytes,
+              freeBytes: freeBytes,
+            );
+      if (_usesDefaultProviders) {
+        _cachedDiskUsage = usage;
+        _cachedDiskAt = DateTime.now();
+      }
+      return usage;
     } catch (_) {
       return MachineDiskUsage(truncated: false, freeBytes: freeBytes);
     }
   }
 
-  Future<MachineDnsStatus> dnsStatus() async {
+  Future<MachineDnsStatus> dnsStatus({bool force = false}) async {
+    if (!force &&
+        _usesDefaultProviders &&
+        _cachedDnsStatus != null &&
+        _cachedDnsAt != null &&
+        DateTime.now().difference(_cachedDnsAt!) < _cacheTtl) {
+      return _cachedDnsStatus!;
+    }
+
     try {
       final base = await _filesDir();
       final candidates = <String>[
         '$base/config/resolv.conf',
         '$base/rootfs/alpine/etc/resolv.conf',
       ];
+      MachineDnsStatus result = MachineDnsStatus.missing;
       for (final path in candidates) {
         final file = File(path);
-        if (!file.existsSync()) continue;
-        if (_hasUsableNameserver(file.readAsStringSync())) {
-          return MachineDnsStatus.ready;
+        if (!await file.exists()) continue;
+        if (_hasUsableNameserver(await file.readAsString())) {
+          result = MachineDnsStatus.ready;
+          break;
         }
       }
-      return MachineDnsStatus.missing;
+      if (_usesDefaultProviders) {
+        _cachedDnsStatus = result;
+        _cachedDnsAt = DateTime.now();
+      }
+      return result;
     } catch (_) {
       return MachineDnsStatus.unknown;
     }
+  }
+
+  static ({int rootfsBytes, int workspaceBytes, bool rootfsTruncated})
+      _measureRootfsAndWorkspace(String rootfsPath) {
+    final rootfs = _measureDirectory(rootfsPath);
+    if (rootfs.truncated) {
+      return (rootfsBytes: 0, workspaceBytes: 0, rootfsTruncated: true);
+    }
+    final workspace = _measureDirectory('$rootfsPath/root/workspace');
+    return (
+      rootfsBytes: rootfs.bytes,
+      workspaceBytes: workspace.bytes,
+      rootfsTruncated: false,
+    );
   }
 
   static ({int bytes, bool truncated}) _measureDirectory(String path) {

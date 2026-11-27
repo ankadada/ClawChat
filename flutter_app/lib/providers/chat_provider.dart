@@ -209,8 +209,16 @@ class ChatProvider extends ChangeNotifier {
   List<SkillInfo> get skills => _skillService.skills;
 
   Future<void> reloadSkills() async {
+    final before = _skillService.skills
+        .map((s) => '${s.id}|${s.enabled}|${s.name}|${s.guestPath}')
+        .join('\n');
     await _skillService.loadSkills(forceReload: true);
-    _safeNotify();
+    final after = _skillService.skills
+        .map((s) => '${s.id}|${s.enabled}|${s.name}|${s.guestPath}')
+        .join('\n');
+    if (before != after) {
+      _safeNotify();
+    }
   }
 
   Future<void> setSkillEnabled(String id, bool enabled) async {
@@ -326,8 +334,9 @@ class ChatProvider extends ChangeNotifier {
   }
 
   Future<void> refreshAccessibilityStatus() async {
-    _accessibilityServiceEnabled =
-        await NativeBridge.isAccessibilityServiceEnabled();
+    final enabled = await NativeBridge.isAccessibilityServiceEnabled();
+    if (enabled == _accessibilityServiceEnabled) return;
+    _accessibilityServiceEnabled = enabled;
     _safeNotify();
   }
 

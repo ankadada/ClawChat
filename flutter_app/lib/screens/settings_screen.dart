@@ -40,17 +40,48 @@ class _SettingsScreenState extends State<SettingsScreen>
   MachineDiskUsage? _diskUsage;
   MachineDnsStatus? _dnsStatus;
   bool _loadingHealth = false;
+  bool _scheduledPostTransitionRefresh = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _loadHealth();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
-        context.read<ChatProvider>().refreshAccessibilityStatus();
+    // Display cached health values immediately without triggering any I/O or
+    // setState during the route push transition animation.
+    _diskUsage = MachineHealthProbe.cachedDiskUsage;
+    _dnsStatus = MachineHealthProbe.cachedDnsStatus;
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_scheduledPostTransitionRefresh) return;
+    _scheduledPostTransitionRefresh = true;
+    final routeAnim = ModalRoute.of(context)?.animation;
+    if (routeAnim == null || routeAnim.status == AnimationStatus.completed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _runPostTransitionRefresh();
+      });
+    } else {
+      void listener(AnimationStatus status) {
+        if (status == AnimationStatus.completed ||
+            status == AnimationStatus.dismissed) {
+          routeAnim.removeStatusListener(listener);
+          if (status == AnimationStatus.completed && mounted) {
+            _runPostTransitionRefresh();
+          }
+        }
       }
-    });
+      routeAnim.addStatusListener(listener);
+    }
+  }
+
+  void _runPostTransitionRefresh() {
+    if (!mounted) return;
+    final provider = context.read<ChatProvider>();
+    provider.refreshAccessibilityStatus();
+    provider.reloadSkills();
+    _loadHealth();
   }
 
   @override
@@ -66,13 +97,17 @@ class _SettingsScreenState extends State<SettingsScreen>
     }
   }
 
-  Future<void> _loadHealth() async {
+  Future<void> _loadHealth({bool force = false}) async {
     if (_loadingHealth) return;
-    setState(() => _loadingHealth = true);
+    if (force || (_diskUsage == null && _dnsStatus == null)) {
+      setState(() => _loadingHealth = true);
+    } else {
+      _loadingHealth = true;
+    }
     try {
       final probe = MachineHealthProbe();
-      final disk = await probe.diskUsage();
-      final dns = await probe.dnsStatus();
+      final disk = await probe.diskUsage(force: force);
+      final dns = await probe.dnsStatus(force: force);
       if (!mounted) return;
       setState(() {
         _diskUsage = disk;
@@ -81,7 +116,11 @@ class _SettingsScreenState extends State<SettingsScreen>
     } catch (_) {
       // Host tests or non-Android environment.
     } finally {
-      if (mounted) setState(() => _loadingHealth = false);
+      if (mounted) {
+        setState(() => _loadingHealth = false);
+      } else {
+        _loadingHealth = false;
+      }
     }
   }
 
@@ -195,7 +234,9 @@ class _SettingsScreenState extends State<SettingsScreen>
                 ],
               ),
               Text(
-                '${skill.id} · ${skill.source.name}',
+                skill.guestPath != null
+                    ? '${skill.id} · ${skill.guestPath}'
+                    : '${skill.id} · ${skill.source.name}',
                 style: const TextStyle(fontSize: 12, color: AppColors.mutedText),
               ),
               const SizedBox(height: 12),
@@ -660,7 +701,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                 trailing: IconButton(
                   tooltip: '刷新状态',
                   icon: const Icon(Icons.refresh_rounded, size: 18),
-                  onPressed: _loadHealth,
+                  onPressed: () => _loadHealth(force: true),
                 ),
               ),
               const Divider(),

@@ -182,6 +182,14 @@ class ClawChatApp extends StatefulWidget {
 class _ClawChatAppState extends State<ClawChatApp> {
   late final ChatProvider _chatProvider;
   late final bool _ownsProvider;
+  final Map<String, ThemeData> _lightThemeCache = {};
+  final Map<String, ThemeData> _darkThemeCache = {};
+
+  ThemeData _lightThemeFor(String accentPreset) =>
+      _lightThemeCache.putIfAbsent(accentPreset, () => _buildLightTheme(accentPreset));
+
+  ThemeData _darkThemeFor(String accentPreset) =>
+      _darkThemeCache.putIfAbsent(accentPreset, () => _buildDarkTheme(accentPreset));
 
   @override
   void initState() {
@@ -381,8 +389,8 @@ class _ClawChatAppState extends State<ClawChatApp> {
                     title: 'ClawChat',
                     debugShowCheckedModeBanner: false,
                     themeMode: mode,
-                    theme: _buildLightTheme(accentPreset),
-                    darkTheme: _buildDarkTheme(accentPreset),
+                    theme: _lightThemeFor(accentPreset),
+                    darkTheme: _darkThemeFor(accentPreset),
                 builder: (context, child) {
                   final mq = MediaQuery.of(context);
                   return MediaQuery(

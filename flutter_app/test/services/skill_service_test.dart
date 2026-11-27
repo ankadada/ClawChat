@@ -1,5 +1,6 @@
 import 'dart:io';
 
+import 'package:clawchat/services/machine_health_probe.dart';
 import 'package:clawchat/services/preferences_service.dart';
 import 'package:clawchat/services/skill_service.dart';
 import 'package:clawchat/services/tools/load_skill_tool.dart';
@@ -108,5 +109,86 @@ description: Summarize top stories from Hacker News
       () => service.importSkill(id: '../escape', markdownContent: '# bad'),
       throwsArgumentError,
     );
+  });
+
+  test('discovers legacy v2.x skills, .agents/skills, nested dirs, and symlinks while skipping .system', () async {
+    final rootfs = Directory('${tempDir.path}/rootfs/alpine')..createSync(recursive: true);
+    const nativeChannel = MethodChannel('com.anka.clawbot/native');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      if (call.method == 'getBootstrapStatus') {
+        return {'rootfsPath': rootfs.path};
+      }
+      if (call.method == 'getFilesDir') {
+        return tempDir.path;
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(nativeChannel, null));
+
+    // 1. Legacy v2.x /root/workspace/skills/<id>/SKILL.md
+    final legacyDir = Directory('${rootfs.path}/root/workspace/skills/jira-helper')
+      ..createSync(recursive: true);
+    File('${legacyDir.path}/SKILL.md').writeAsStringSync(
+      '---\nname: Jira Helper\ndescription: Query Jira issues\n---\nUse JIRA_API_TOKEN.\n',
+    );
+
+    // 2. Legacy xd-skill CLI /root/workspace/.agents/skills/<id> via PRoot-style symlink
+    final realTarget = Directory('${rootfs.path}/root/workspace/.xd_store/xds-query')
+      ..createSync(recursive: true);
+    File('${realTarget.path}/SKILL.md').writeAsStringSync(
+      '---\nname: XDS Query\ndescription: Query XDS data\n---\nRun query.\n',
+    );
+    final agentsSkills = Directory('${rootfs.path}/root/workspace/.agents/skills')
+      ..createSync(recursive: true);
+    Link('${agentsSkills.path}/xds-query').createSync('/root/workspace/.xd_store/xds-query');
+
+    // 3. Nested skill folder under /root/workspace/skills/<group>/<skill>/SKILL.md
+    final nestedDir = Directory('${rootfs.path}/root/workspace/skills/team/ops-runbook')
+      ..createSync(recursive: true);
+    File('${nestedDir.path}/SKILL.md').writeAsStringSync(
+      '---\nname: Ops Runbook\ndescription: Team runbook\n---\nCheck logs.\n',
+    );
+
+    // 4. Codex built-in .system skill must be ignored.
+    final sysImgGen = Directory('${rootfs.path}/root/.clawchat/codex_home/skills/.system/imagegen')
+      ..createSync(recursive: true);
+    File('${sysImgGen.path}/SKILL.md').writeAsStringSync(
+      '---\nname: imagegen\ndescription: Internal codex imagegen\n---\nIgnore me.\n',
+    );
+
+    final userDir = Directory('${tempDir.path}/user')..createSync();
+    final service = SkillService(
+      prefs: prefs,
+      userSkillsDirProvider: () async => userDir,
+      assetLoader: (_) async => throw StateError('skip bundled'),
+    );
+
+    final loaded = await service.loadSkills();
+    final ids = loaded.map((s) => s.id).toSet();
+    expect(ids, containsAll(['jira-helper', 'xds-query', 'ops-runbook']));
+    expect(ids, isNot(contains('imagegen')));
+
+    final jiraBody = await service.loadSkillContent('jira-helper');
+    expect(jiraBody, contains('Skill directory: /root/workspace/skills/jira-helper'));
+    expect(jiraBody, contains('Use JIRA_API_TOKEN.'));
+  });
+
+  test('MachineHealthProbe measures rootfs and workspace off UI thread via isolate', () async {
+    final rootfs = Directory('${tempDir.path}/rootfs/alpine')..createSync(recursive: true);
+    final ws = Directory('${rootfs.path}/root/workspace')..createSync(recursive: true);
+    File('${rootfs.path}/base.bin').writeAsBytesSync(List<int>.filled(1024, 1));
+    File('${ws.path}/note.txt').writeAsBytesSync(List<int>.filled(256, 2));
+
+    final probe = MachineHealthProbe(
+      filesDir: () async => tempDir.path,
+      bootstrapStatus: () async => {'rootfsPath': rootfs.path, 'availableBytes': 999999},
+    );
+    final usage = await probe.diskUsage();
+    expect(usage.known, isTrue);
+    expect(usage.rootfsBytes, 1280);
+    expect(usage.workspaceBytes, 256);
+    expect(usage.freeBytes, 999999);
   });
 }
