@@ -810,22 +810,55 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                           )
                               ? _modelController.text
                               : null,
+                          isExpanded: true,
+                          itemHeight: null,
+                          menuMaxHeight: 360,
                           decoration: const InputDecoration(
                             labelText: AppStrings.selectModel,
                           ),
+                          selectedItemBuilder: (context) => [
+                            ..._availableModels.map(
+                              (m) => Align(
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  m,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ),
+                            const Align(
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                AppStrings.manualInput,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
                           items: [
                             ..._availableModels.map(
                               (m) => DropdownMenuItem(
                                 value: m,
-                                child: Text(
-                                  m,
-                                  overflow: TextOverflow.ellipsis,
+                                child: Padding(
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 6),
+                                  child: Text(
+                                    m,
+                                    maxLines: 2,
+                                    softWrap: true,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
                                 ),
                               ),
                             ),
                             const DropdownMenuItem(
                               value: '__manual__',
-                              child: Text(AppStrings.manualInput),
+                              child: Text(
+                                AppStrings.manualInput,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
                             ),
                           ],
                           onChanged: (v) {
@@ -1540,30 +1573,74 @@ class _FallbackTargetDialogState extends State<_FallbackTargetDialog> {
                     key: const ValueKey('fallback_model_selector'),
                     value: dropdownSelection,
                     isExpanded: true,
+                    itemHeight: null,
+                    menuMaxHeight: 360,
                     decoration: const InputDecoration(
                       labelText: AppStrings.fallbackModelSelection,
                       helperText: AppStrings.fallbackModelSelectHelper,
                     ),
-                    items: [
-                      DropdownMenuItem(
-                        value: const FallbackModelSelection.targetDefault(),
+                    selectedItemBuilder: (context) => [
+                      Align(
+                        alignment: Alignment.centerLeft,
                         child: Text(
                           '${AppStrings.fallbackUseTargetDefault}: '
                           '${selectedProfile.effectiveModel}',
+                          maxLines: 1,
                           overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      for (final model in _knownModels)
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: Text(
+                            model,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      const Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          AppStrings.fallbackCustomModel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                    items: [
+                      DropdownMenuItem(
+                        value: const FallbackModelSelection.targetDefault(),
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 6),
+                          child: Text(
+                            '${AppStrings.fallbackUseTargetDefault}: '
+                            '${selectedProfile.effectiveModel}',
+                            maxLines: 2,
+                            softWrap: true,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         ),
                       ),
                       for (final model in _knownModels)
                         DropdownMenuItem(
                           value: FallbackModelSelection.known(model),
-                          child: Text(
-                            model,
-                            overflow: TextOverflow.ellipsis,
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(vertical: 6),
+                            child: Text(
+                              model,
+                              maxLines: 2,
+                              softWrap: true,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         ),
                       const DropdownMenuItem(
                         value: FallbackModelSelection.custom(),
-                        child: Text(AppStrings.fallbackCustomModel),
+                        child: Text(
+                          AppStrings.fallbackCustomModel,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
                       ),
                     ],
                     onChanged: (value) {

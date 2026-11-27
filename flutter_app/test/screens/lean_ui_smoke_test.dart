@@ -249,4 +249,54 @@ void main() {
     expect(find.byKey(const ValueKey('responsive-dual-pane-shell')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('ModelApiSettingsScreen handles long proxy-prefixed model names without overflow on 353dp screen', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    const longModelA =
+        'company-ai-gateway/prod-region-us-east/anthropic/claude-sonnet-4-20250514-enterprise';
+    const longModelB =
+        'company-ai-gateway/prod-region-us-east/openai/gpt-5-codex-preview-2026-04';
+
+    final provider = (await tester.runAsync(() async {
+      final p = await buildReadyProvider();
+      await p.prefs.updateActiveProfile(
+        p.activeProfile.copyWith(
+          apiKey: 'sk-test-key',
+          model: longModelA,
+        ),
+      );
+      return p;
+    }))!;
+    addTearDown(provider.dispose);
+
+    await tester.pumpWidget(
+      wrapWithProviders(
+        provider,
+        ModelApiSettingsScreen(
+          modelFetcher: ({
+            required String apiFormat,
+            required String apiKey,
+            String? baseUrl,
+          }) async =>
+              const [longModelA, longModelB],
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    // Tap refresh icon to load the dropdown with long prefixed model IDs.
+    final refreshBtn = find.byIcon(Icons.refresh).first;
+    await tester.ensureVisible(refreshBtn);
+    await tester.tap(refreshBtn);
+    await tester.pumpAndSettle();
+
+    expect(find.byType(DropdownButtonFormField<String>), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }
