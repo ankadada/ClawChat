@@ -810,4 +810,59 @@ void main() {
     expect(find.byKey(const ValueKey('import-skill-save-button')), findsNothing);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('ChatScreen always displays mic button and supports system speech recognition with setup fallback on 353dp screen', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    const nativeChannel = MethodChannel('com.anka.clawbot/native');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var speechUnavailable = false;
+    messenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      if (call.method == 'startSpeechRecognition') {
+        if (speechUnavailable) {
+          throw PlatformException(
+            code: 'SPEECH_UNAVAILABLE',
+            message: 'No speech recognition available',
+          );
+        }
+        return '帮我总结今天的待办事项';
+      }
+      return null;
+    });
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(nativeChannel, null);
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      provider.dispose();
+    });
+
+    // Even without an STT API model configured, the mic button is visible.
+    expect(provider.prefs.sttModel, isEmpty);
+    await tester.pumpWidget(wrapWithProviders(provider, const ChatScreen()));
+    await tester.pumpAndSettle();
+
+    final voiceBtn = find.byKey(const ValueKey('composer-voice-button'));
+    expect(voiceBtn, findsOneWidget);
+
+    await tester.tap(voiceBtn);
+    await tester.pumpAndSettle();
+
+    expect(find.text('帮我总结今天的待办事项'), findsOneWidget);
+    expect(
+      provider.draftForSession(provider.currentSessionId!),
+      '帮我总结今天的待办事项',
+    );
+
+    // When system speech recognition is unavailable, show a SnackBar with a
+    // direct "去配置" shortcut to configure an STT model.
+    speechUnavailable = true;
+    await tester.tap(voiceBtn);
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('语音转写模型'), findsOneWidget);
+    expect(find.text('去配置'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }

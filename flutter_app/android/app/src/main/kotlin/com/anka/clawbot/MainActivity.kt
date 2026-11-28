@@ -25,7 +25,10 @@ import android.os.Environment
 import android.util.Log
 import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.os.Bundle
+import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -131,6 +134,7 @@ class MainActivity : FlutterActivity() {
         Thread(task, "clawchat-secure-import").apply { isDaemon = true }
     }
     private var pendingSpeechResult: MethodChannel.Result? = null
+    private var speechRecognizer: SpeechRecognizer? = null
     private var mediaRecorder: MediaRecorder? = null
     private var recordingPath: String? = null
     private var recordingOperationId: String? = null
@@ -1888,10 +1892,12 @@ class MainActivity : FlutterActivity() {
                             result.error("SPEECH_BUSY", "Speech recognition already in progress", null)
                             return@setMethodCallHandler
                         }
+                        val language = call.argument<String>("language") ?: "zh-CN"
                         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, call.argument<String>("language") ?: "zh-CN")
+                            putExtra(RecognizerIntent.EXTRA_LANGUAGE, language)
                             putExtra(RecognizerIntent.EXTRA_PROMPT, "请说话...")
+                            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
                         }
                         if (intent.resolveActivity(packageManager) != null) {
                             pendingSpeechResult = result
@@ -1901,16 +1907,79 @@ class MainActivity : FlutterActivity() {
                                 pendingSpeechResult = null
                                 result.error("SPEECH_ERROR", e.message, null)
                             }
+                        } else if (SpeechRecognizer.isRecognitionAvailable(this)) {
+                            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+                                != PackageManager.PERMISSION_GRANTED
+                            ) {
+                                result.error("AUDIO_PERMISSION_REQUIRED", "Microphone permission required", null)
+                                return@setMethodCallHandler
+                            }
+                            destroySpeechRecognizer()
+                            val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+                            speechRecognizer = recognizer
+                            pendingSpeechResult = result
+                            recognizer.setRecognitionListener(object : RecognitionListener {
+                                override fun onReadyForSpeech(params: Bundle?) {}
+                                override fun onBeginningOfSpeech() {}
+                                override fun onRmsChanged(rmsdB: Float) {}
+                                override fun onBufferReceived(buffer: ByteArray?) {}
+                                override fun onEndOfSpeech() {}
+                                override fun onPartialResults(partialResults: Bundle?) {}
+                                override fun onEvent(eventType: Int, params: Bundle?) {}
+
+                                override fun onResults(results: Bundle?) {
+                                    val pending = pendingSpeechResult
+                                    pendingSpeechResult = null
+                                    destroySpeechRecognizer()
+                                    val text = results
+                                        ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                                        ?.firstOrNull()
+                                        .orEmpty()
+                                    pending?.success(text)
+                                }
+
+                                override fun onError(error: Int) {
+                                    val pending = pendingSpeechResult
+                                    pendingSpeechResult = null
+                                    destroySpeechRecognizer()
+                                    when (error) {
+                                        SpeechRecognizer.ERROR_NO_MATCH,
+                                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+                                        SpeechRecognizer.ERROR_CLIENT -> pending?.success("")
+                                        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ->
+                                            pending?.error("AUDIO_PERMISSION_REQUIRED", "Microphone permission required", null)
+                                        else ->
+                                            pending?.error("SPEECH_ERROR", "Speech recognizer error ($error)", null)
+                                    }
+                                }
+                            })
+                            try {
+                                recognizer.startListening(intent)
+                            } catch (e: Exception) {
+                                pendingSpeechResult = null
+                                destroySpeechRecognizer()
+                                result.error("SPEECH_ERROR", e.message, null)
+                            }
                         } else {
                             result.error("SPEECH_UNAVAILABLE", "No speech recognition available", null)
                         }
                     } catch (e: Exception) {
                         pendingSpeechResult = null
+                        destroySpeechRecognizer()
                         result.error("SPEECH_ERROR", e.message, null)
+                    }
+                }
+                "stopSpeechRecognition" -> {
+                    try {
+                        speechRecognizer?.stopListening()
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("SPEECH_STOP_ERROR", e.message, null)
                     }
                 }
                 "cancelSpeechRecognition" -> {
                     try {
+                        destroySpeechRecognizer()
                         pendingSpeechResult?.success("")
                         pendingSpeechResult = null
                         result.success(true)
@@ -2714,6 +2783,7 @@ class MainActivity : FlutterActivity() {
         for (engine in agentCallbackOwners.keys.toList()) {
             detachAgentCallbackChannel(engine)
         }
+        destroySpeechRecognizer()
         try { pendingSpeechResult?.success("") } catch (_: Exception) {}
         pendingSpeechResult = null
         val abandonedRecordingPath = recordingPath
@@ -2732,6 +2802,15 @@ class MainActivity : FlutterActivity() {
         mediaPlaybackOperationId = null
         secureImportExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun destroySpeechRecognizer() {
+        val sr = speechRecognizer
+        speechRecognizer = null
+        if (sr != null) {
+            try { sr.cancel() } catch (_: Exception) {}
+            try { sr.destroy() } catch (_: Exception) {}
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

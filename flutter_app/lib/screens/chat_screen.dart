@@ -47,6 +47,7 @@ class _ChatScreenState extends State<ChatScreen> {
   String? _loadedDraftSessionId;
   bool _recordingVoice = false;
   bool _transcribingVoice = false;
+  bool _listeningSystemSpeech = false;
   String? _voiceOperationId;
 
   @override
@@ -66,14 +67,57 @@ class _ChatScreenState extends State<ChatScreen> {
     if (activeVoiceOp != null) {
       NativeBridge.stopRecording(activeVoiceOp).catchError((_) => null);
     }
+    if (_listeningSystemSpeech) {
+      NativeBridge.cancelSpeechRecognition().catchError((_) => false);
+    }
     _inputController.dispose();
     _scrollController.dispose();
     _inputFocus.dispose();
     super.dispose();
   }
 
+  void _appendVoiceText(ChatProvider provider, String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return;
+    final existing = _inputController.text;
+    final next = existing.trim().isEmpty ? trimmed : '$existing $trimmed';
+    _inputController.text = next;
+    _inputController.selection = TextSelection.collapsed(offset: next.length);
+    final sid = provider.currentSessionId;
+    if (sid != null) {
+      provider.saveDraft(sid, next);
+    }
+    _inputFocus.requestFocus();
+  }
+
+  void _showSttSetupHint(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        duration: const Duration(seconds: 5),
+        action: SnackBarAction(
+          label: '去配置',
+          onPressed: () {
+            if (!mounted) return;
+            Navigator.push(
+              context,
+              MaterialPageRoute(
+                builder: (_) => const ModelApiSettingsScreen(),
+              ),
+            );
+          },
+        ),
+      ),
+    );
+  }
+
   Future<void> _toggleVoiceInput(ChatProvider provider) async {
     if (_transcribingVoice) return;
+    if (_listeningSystemSpeech) {
+      await NativeBridge.stopSpeechRecognition();
+      return;
+    }
     if (_recordingVoice) {
       final opId = _voiceOperationId;
       _voiceOperationId = null;
@@ -100,15 +144,7 @@ class _ChatScreenState extends State<ChatScreen> {
           );
           return;
         }
-        final existing = _inputController.text;
-        final next = existing.trim().isEmpty ? text : '$existing $text';
-        _inputController.text = next;
-        _inputController.selection = TextSelection.collapsed(offset: next.length);
-        final sid = provider.currentSessionId;
-        if (sid != null) {
-          provider.saveDraft(sid, next);
-        }
-        _inputFocus.requestFocus();
+        _appendVoiceText(provider, text);
       } catch (e) {
         if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(
@@ -120,36 +156,70 @@ class _ChatScreenState extends State<ChatScreen> {
       return;
     }
 
-    if (provider.prefs.sttModel.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('请先在「设置 → 模型与 API → 多模态模型」选择语音转写模型'),
-        ),
-      );
+    // 1) Configured STT model -> high-accuracy recording + API transcription.
+    if (provider.prefs.sttModel.isNotEmpty) {
+      final granted = await NativeBridge.hasAudioPermission();
+      if (!granted) {
+        await NativeBridge.requestAudioPermission();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('请允许麦克风权限后再次点击开始录音')),
+        );
+        return;
+      }
+      final opId = _uuid.v4();
+      try {
+        await NativeBridge.startRecording(opId);
+        if (!mounted) return;
+        setState(() {
+          _recordingVoice = true;
+          _voiceOperationId = opId;
+        });
+      } catch (e) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('无法启动录音：$e')),
+        );
+      }
       return;
     }
-    final granted = await NativeBridge.hasAudioPermission();
-    if (!granted) {
-      await NativeBridge.requestAudioPermission();
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请允许麦克风权限后再次点击开始录音')),
-      );
-      return;
-    }
-    final opId = _uuid.v4();
+
+    // 2) No STT model configured -> fall back to Android system speech recognition.
+    setState(() => _listeningSystemSpeech = true);
     try {
-      await NativeBridge.startRecording(opId);
+      final recognized =
+          (await NativeBridge.startSpeechRecognition(language: 'zh-CN') ?? '')
+              .trim();
       if (!mounted) return;
-      setState(() {
-        _recordingVoice = true;
-        _voiceOperationId = opId;
-      });
+      if (recognized.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('未识别到语音内容')),
+        );
+        return;
+      }
+      _appendVoiceText(provider, recognized);
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      if (e.code == 'AUDIO_PERMISSION_REQUIRED') {
+        await NativeBridge.requestAudioPermission();
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('请允许麦克风权限后再次点击语音输入')),
+        );
+      } else if (e.code == 'SPEECH_UNAVAILABLE') {
+        _showSttSetupHint(
+          '当前系统未提供语音识别服务，可在「模型与 API」配置语音转写模型（如 whisper-1）',
+        );
+      } else if (e.code != 'SPEECH_BUSY') {
+        _showSttSetupHint(
+          '系统语音识别失败（${e.message ?? e.code}），可改用语音转写模型',
+        );
+      }
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('无法启动录音：$e')),
-      );
+      _showSttSetupHint('系统语音识别不可用，可在「模型与 API」配置语音转写模型');
+    } finally {
+      if (mounted) setState(() => _listeningSystemSpeech = false);
     }
   }
 
@@ -956,36 +1026,43 @@ class _ChatScreenState extends State<ChatScreen> {
                 IconButton(
                   tooltip: '添加附件',
                   visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                   icon: const Icon(Icons.attach_file_rounded),
                   onPressed:
                       provider.isRunning ? null : () => _pickAttachment(provider),
                 ),
-                if (hasStt || _recordingVoice || _transcribingVoice)
-                  IconButton(
-                    key: const ValueKey('composer-voice-button'),
-                    tooltip: _recordingVoice
-                        ? '停止录音并转写'
-                        : (_transcribingVoice ? '正在转写...' : '语音输入'),
-                    visualDensity: VisualDensity.compact,
-                    icon: _transcribingVoice
-                        ? SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: cs.primary,
-                            ),
-                          )
-                        : Icon(
-                            _recordingVoice
-                                ? Icons.stop_circle_rounded
-                                : Icons.mic_none_rounded,
-                            color: _recordingVoice ? AppColors.statusRed : null,
+                IconButton(
+                  key: const ValueKey('composer-voice-button'),
+                  tooltip: _recordingVoice
+                      ? '停止录音并转写'
+                      : (_listeningSystemSpeech
+                          ? '结束系统语音识别'
+                          : (_transcribingVoice
+                              ? '正在转写...'
+                              : (hasStt ? '语音输入（STT 模型转写）' : '语音输入'))),
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                  icon: _transcribingVoice
+                      ? SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: cs.primary,
                           ),
-                    onPressed: _transcribingVoice
-                        ? null
-                        : () => _toggleVoiceInput(provider),
-                  ),
+                        )
+                      : Icon(
+                          (_recordingVoice || _listeningSystemSpeech)
+                              ? Icons.stop_circle_rounded
+                              : Icons.mic_none_rounded,
+                          color: (_recordingVoice || _listeningSystemSpeech)
+                              ? AppColors.statusRed
+                              : null,
+                        ),
+                  onPressed: _transcribingVoice
+                      ? null
+                      : () => _toggleVoiceInput(provider),
+                ),
                 Expanded(
                   child: ComposerFieldMarker(
                     child: TextField(
@@ -1003,9 +1080,11 @@ class _ChatScreenState extends State<ChatScreen> {
                       decoration: InputDecoration(
                         hintText: _recordingVoice
                             ? '正在录音，点击麦克风停止并转写...'
-                            : (provider.isRunning
-                                ? '生成中，可输入下一条排队或插话...'
-                                : '给 Agent 下达任务（/image 直出生图）...'),
+                            : (_listeningSystemSpeech
+                                ? '请说话，正在系统语音识别...'
+                                : (provider.isRunning
+                                    ? '生成中，可输入下一条排队或插话...'
+                                    : '给 Agent 下达任务（/image 直出生图）...')),
                         contentPadding: const EdgeInsets.symmetric(
                           horizontal: 14,
                           vertical: 11,

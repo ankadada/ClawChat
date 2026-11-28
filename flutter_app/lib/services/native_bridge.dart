@@ -1055,6 +1055,15 @@ class NativeBridge {
     });
   }
 
+  static Future<bool> stopSpeechRecognition() async {
+    try {
+      return await _channel.invokeMethod<bool>('stopSpeechRecognition') ??
+          false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
   static Future<bool> cancelSpeechRecognition() async {
     try {
       return await _channel.invokeMethod<bool>('cancelSpeechRecognition') ??
