@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -12,6 +13,7 @@ import '../models/provider_profile.dart';
 import '../models/workspace.dart';
 import '../services/agent_service.dart';
 import '../services/browser_service.dart';
+import '../services/chat_context_utils.dart';
 import '../services/codex_cli_service.dart';
 import '../services/codex_tool_bridge.dart';
 import '../services/context_manager.dart';
@@ -32,6 +34,57 @@ import '../services/tools/tool_registry.dart';
 import '../services/tools/untrusted_data_policy.dart';
 
 export '../models/agent_state.dart' show AgentStatus, QueuedMessage;
+
+/// Estimated context window composition plus actual last-turn token & prompt
+/// cache telemetry for a session.
+class ContextBreakdown {
+  final int systemPromptTokens;
+  final int skillsCatalogTokens;
+  final int toolDefinitionsTokens;
+  final int conversationTokens;
+  final int toolResultsTokens;
+  final int budgetTokens;
+  final int? lastInputTokens;
+  final int? lastOutputTokens;
+  final int? lastCacheReadTokens;
+  final int? lastCacheCreationTokens;
+
+  const ContextBreakdown({
+    required this.systemPromptTokens,
+    required this.skillsCatalogTokens,
+    required this.toolDefinitionsTokens,
+    required this.conversationTokens,
+    required this.toolResultsTokens,
+    required this.budgetTokens,
+    this.lastInputTokens,
+    this.lastOutputTokens,
+    this.lastCacheReadTokens,
+    this.lastCacheCreationTokens,
+  });
+
+  int get estimatedTotalTokens =>
+      systemPromptTokens +
+      skillsCatalogTokens +
+      toolDefinitionsTokens +
+      conversationTokens +
+      toolResultsTokens;
+
+  double get budgetUsageRatio => budgetTokens <= 0
+      ? 0.0
+      : (estimatedTotalTokens / budgetTokens).clamp(0.0, 1.0);
+
+  /// Real Prompt Cache hit percentage from the last completed assistant reply,
+  /// or `null` when cache read telemetry is unavailable.
+  int? get cacheHitPercent {
+    final read = lastCacheReadTokens;
+    if (read == null || read <= 0) return null;
+    final input = lastInputTokens ?? 0;
+    final denom =
+        input >= read ? input : input + read + (lastCacheCreationTokens ?? 0);
+    if (denom <= 0) return null;
+    return ((read / denom) * 100).round().clamp(0, 100);
+  }
+}
 
 /// Pending user approval request for a moderate/dangerous tool call.
 class PendingToolApproval {
@@ -58,12 +111,63 @@ class PendingToolApproval {
   ToolRisk get risk => request.risk;
 }
 
+class _SessionRunState {
+  AgentStatus status = AgentStatus.idle;
+  String? errorMessage;
+  String streamingText = '';
+  String streamingReasoning = '';
+  String? activeToolName;
+  bool activeToolBackgrounded = false;
+  DateTime? activeToolStartedAt;
+  Timer? longToolTimer;
+
+  AgentService? activeAgent;
+  LlmService? activeLlm;
+  CodexCliRunner? activeCodexRunner;
+  ToolCancellationSignal? activeDirectMediaSignal;
+  PendingToolApproval? pendingApproval;
+  final Set<String> sessionApprovedTools = {};
+
+  int runToken = 0;
+  DateTime? lastNotificationProgressAt;
+  String? lastNotificationStatusKey;
+  final StreamFlushScheduler streamFlusher = StreamFlushScheduler();
+
+  bool get isRunning =>
+      status == AgentStatus.thinking ||
+      status == AgentStatus.streaming ||
+      status == AgentStatus.tooling;
+
+  void cancelLongToolTimer() {
+    longToolTimer?.cancel();
+    longToolTimer = null;
+    activeToolBackgrounded = false;
+    activeToolStartedAt = null;
+  }
+
+  void dispose() {
+    cancelLongToolTimer();
+    streamFlusher.cancel();
+    activeAgent?.cancel();
+    activeLlm?.dispose();
+    activeCodexRunner?.cancel();
+    activeDirectMediaSignal?.cancel();
+    final pending = pendingApproval;
+    if (pending != null && !pending.completer.isCompleted) {
+      pending.completer.complete(false);
+    }
+    pendingApproval = null;
+  }
+}
+
 /// Lean, single-responsibility state coordinator for ClawChat.
 ///
-/// Owns local sessions, active agent run streaming/cancellation, tool approval,
-/// workspaces, drafts, skills, and the shared live WebView [BrowserService].
+/// Owns local sessions, concurrent per-session agent streaming/cancellation,
+/// tool approval, workspaces, drafts, skills, offline TTS playback, and the
+/// shared live WebView [BrowserService].
 class ChatProvider extends ChangeNotifier {
   static const Uuid _uuid = Uuid();
+  static const TokenEstimator _tokenEstimator = TokenEstimator();
 
   final PreferencesService _prefs;
   final SessionStorage _storage;
@@ -72,36 +176,22 @@ class ChatProvider extends ChangeNotifier {
   final DraftStore _draftStore;
   final ContextManager _contextManager;
   final CodexCliRunner Function() _codexRunnerFactory;
+  final LlmService Function(LlmConfig config) _llmFactory;
+  final Duration _longCommandThreshold;
 
   List<ChatSession> _sessions = [];
   String? _currentSessionId;
   bool _initialized = false;
   bool _disposed = false;
 
-  AgentStatus _agentStatus = AgentStatus.idle;
-  String? _errorMessage;
-  String _streamingText = '';
-  String _streamingReasoning = '';
-  String? _activeToolName;
-
-  AgentService? _activeAgent;
-  LlmService? _activeLlm;
-  CodexCliRunner? _activeCodexRunner;
-  ToolCancellationSignal? _activeDirectMediaSignal;
-  int _activeRunToken = 0;
-  String? _activeRunSessionId;
-
-  PendingToolApproval? _pendingApproval;
-  final Set<String> _sessionApprovedTools = {};
+  final Map<String, _SessionRunState> _sessionRuns = {};
   Map<String, String> _drafts = {};
   final Map<String, String> _queuedMessages = {};
   List<PreparedAttachment> _pendingAttachments = [];
   bool _accessibilityServiceEnabled = false;
   bool _isAppInBackground = false;
-  DateTime? _lastNotificationProgressAt;
-  String? _lastNotificationStatusKey;
-
-  final StreamFlushScheduler _streamFlusher = StreamFlushScheduler();
+  bool _isSpeaking = false;
+  Timer? _speakingTimer;
 
   ChatProvider({
     PreferencesService? prefs,
@@ -111,13 +201,23 @@ class ChatProvider extends ChangeNotifier {
     DraftStore? draftStore,
     ContextManager? contextManager,
     CodexCliRunner Function()? codexRunnerFactory,
+    LlmService Function(LlmConfig config)? llmFactory,
+    Duration longCommandThreshold = const Duration(seconds: 10),
   })  : _prefs = prefs ?? PreferencesService(),
         _storage = storage ?? SessionStorage(),
         _skillService = skillService ?? SkillService(prefs: prefs),
         _browserService = browserService ?? BrowserService.instance,
         _draftStore = draftStore ?? DraftStore(),
         _contextManager = contextManager ?? ContextManager(),
-        _codexRunnerFactory = codexRunnerFactory ?? CodexCliRunner.new;
+        _codexRunnerFactory = codexRunnerFactory ?? CodexCliRunner.new,
+        _llmFactory = llmFactory ?? LlmService.new,
+        _longCommandThreshold = longCommandThreshold;
+
+  _SessionRunState _runStateFor(String sessionId) =>
+      _sessionRuns.putIfAbsent(sessionId, _SessionRunState.new);
+
+  _SessionRunState? _existingRunState(String? sessionId) =>
+      sessionId == null ? null : _sessionRuns[sessionId];
 
   // ── Public getters ──────────────────────────────────────────────
 
@@ -138,16 +238,94 @@ class ChatProvider extends ChangeNotifier {
     return _sessions.isEmpty ? null : _sessions.first;
   }
 
-  AgentStatus get agentStatus => _agentStatus;
+  AgentStatus get agentStatus =>
+      _existingRunState(_currentSessionId)?.status ?? AgentStatus.idle;
   bool get isRunning =>
-      _agentStatus == AgentStatus.thinking ||
-      _agentStatus == AgentStatus.streaming ||
-      _agentStatus == AgentStatus.tooling;
-  String? get errorMessage => _errorMessage;
-  String get streamingText => _streamingText;
-  String get streamingReasoning => _streamingReasoning;
-  String? get activeToolName => _activeToolName;
-  PendingToolApproval? get pendingApproval => _pendingApproval;
+      _existingRunState(_currentSessionId)?.isRunning ?? false;
+  String? get errorMessage =>
+      _existingRunState(_currentSessionId)?.errorMessage;
+  String get streamingText =>
+      _existingRunState(_currentSessionId)?.streamingText ?? '';
+  String get streamingReasoning =>
+      _existingRunState(_currentSessionId)?.streamingReasoning ?? '';
+  String? get activeToolName =>
+      _existingRunState(_currentSessionId)?.activeToolName;
+  bool get activeToolBackgrounded =>
+      _existingRunState(_currentSessionId)?.activeToolBackgrounded ?? false;
+  PendingToolApproval? get pendingApproval =>
+      _existingRunState(_currentSessionId)?.pendingApproval;
+
+  AgentStatus statusForSession(String sessionId) =>
+      _sessionRuns[sessionId]?.status ?? AgentStatus.idle;
+
+  bool isSessionRunning(String sessionId) =>
+      _sessionRuns[sessionId]?.isRunning ?? false;
+
+  PendingToolApproval? pendingApprovalForSession(String sessionId) =>
+      _sessionRuns[sessionId]?.pendingApproval;
+
+  String? errorForSession(String sessionId) =>
+      _sessionRuns[sessionId]?.errorMessage;
+
+  String? activeToolForSession(String sessionId) =>
+      _sessionRuns[sessionId]?.activeToolName;
+
+  bool isToolBackgroundedForSession(String sessionId) =>
+      _sessionRuns[sessionId]?.activeToolBackgrounded ?? false;
+
+  bool sessionNeedsAttention(String sessionId) {
+    final run = _sessionRuns[sessionId];
+    if (run == null) return false;
+    return run.pendingApproval != null || run.status == AgentStatus.error;
+  }
+
+  int get runningSessionCount =>
+      _sessionRuns.values.where((r) => r.isRunning).length;
+
+  int get sessionsNeedingAttentionCount =>
+      _sessions.where((s) => sessionNeedsAttention(s.id)).length;
+
+  int get otherSessionsNeedingAttentionCount => _sessions
+      .where((s) => s.id != _currentSessionId && sessionNeedsAttention(s.id))
+      .length;
+
+  int get otherRunningSessionCount => _sessions
+      .where((s) => s.id != _currentSessionId && isSessionRunning(s.id))
+      .length;
+
+  bool get voiceConversationMode => _prefs.voiceConversationMode;
+  bool get isSpeaking => _isSpeaking;
+
+  void setVoiceConversationMode(bool enabled) {
+    _prefs.voiceConversationMode = enabled;
+    if (!enabled && _isSpeaking) {
+      unawaited(stopSpeaking());
+    }
+    _safeNotify();
+  }
+
+  List<String> get bashCommandAllowPrefixes => _prefs.bashCommandAllowPrefixes;
+
+  void addAllowedBashPrefix(String commandOrPrefix) {
+    final safe = ToolPolicy.extractSafeBashPrefix(commandOrPrefix);
+    if (safe == null) return;
+    final current = _prefs.bashCommandAllowPrefixes;
+    if (current.contains(safe)) return;
+    _prefs.bashCommandAllowPrefixes = [...current, safe];
+    _safeNotify();
+  }
+
+  void removeAllowedBashPrefix(String prefix) {
+    final current = _prefs.bashCommandAllowPrefixes;
+    final next = current.where((p) => p != prefix).toList();
+    if (next.length == current.length) return;
+    _prefs.bashCommandAllowPrefixes = next;
+    _safeNotify();
+  }
+
+  /// Returns and clears any corrupt local data filenames isolated during init.
+  List<String> consumeQuarantinedFiles() =>
+      _storage.consumeQuarantinedFileNames();
 
   AgentRunRecoveryMarker? get currentInterruptedAgentRun =>
       currentSession?.inFlightAgentRun;
@@ -166,9 +344,13 @@ class ChatProvider extends ChangeNotifier {
   void setAppInBackground(bool inBackground) {
     if (_isAppInBackground == inBackground) return;
     _isAppInBackground = inBackground;
-    final pending = _pendingApproval;
-    if (inBackground && pending != null && !pending.completer.isCompleted) {
-      unawaited(_showPendingApprovalNotification(pending));
+    if (inBackground) {
+      for (final run in _sessionRuns.values) {
+        final pending = run.pendingApproval;
+        if (pending != null && !pending.completer.isCompleted) {
+          unawaited(_showPendingApprovalNotification(pending));
+        }
+      }
     }
   }
 
@@ -330,8 +512,17 @@ class ChatProvider extends ChangeNotifier {
     try {
       NativeBridge.setAgentStopRequestedHandler(({String? sessionId}) {
         if (_disposed) return;
-        if (sessionId == null || sessionId == _activeRunSessionId) {
-          cancelAgent();
+        if (sessionId != null && sessionId.isNotEmpty) {
+          if (isSessionRunning(sessionId) ||
+              pendingApprovalForSession(sessionId) != null) {
+            cancelAgent(sessionId: sessionId);
+          }
+        } else {
+          for (final sid in _sessionRuns.keys.toList()) {
+            if (isSessionRunning(sid) || pendingApprovalForSession(sid) != null) {
+              cancelAgent(sessionId: sid);
+            }
+          }
         }
       });
       NativeBridge.setToolApprovalDecisionHandler(({
@@ -476,7 +667,10 @@ class ChatProvider extends ChangeNotifier {
     if (session.messages.isNotEmpty) return false;
     if (session.workspaceId != targetWorkspaceId) return false;
     if (session.title != '新对话') return false;
-    if (session.id == _activeRunSessionId) return false;
+    if (isSessionRunning(session.id) ||
+        pendingApprovalForSession(session.id) != null) {
+      return false;
+    }
     if (session.codexThreadId != null || session.inFlightAgentRun != null) {
       return false;
     }
@@ -506,7 +700,11 @@ class ChatProvider extends ChangeNotifier {
             targetWorkspaceId,
             allowDraft: true,
           )) {
-        _errorMessage = null;
+        final run = _existingRunState(current.id);
+        if (run != null && !run.isRunning) {
+          run.errorMessage = null;
+          if (run.status == AgentStatus.error) run.status = AgentStatus.idle;
+        }
         _safeNotify();
         return current;
       }
@@ -523,8 +721,11 @@ class ChatProvider extends ChangeNotifier {
         existing.updatedAt = DateTime.now();
         _sessions.insert(0, existing);
         _currentSessionId = existing.id;
-        _sessionApprovedTools.clear();
-        _errorMessage = null;
+        final run = _existingRunState(existing.id);
+        if (run != null && !run.isRunning) {
+          run.errorMessage = null;
+          if (run.status == AgentStatus.error) run.status = AgentStatus.idle;
+        }
         await _storage.saveSession(existing);
         _safeNotify();
         return existing;
@@ -537,8 +738,6 @@ class ChatProvider extends ChangeNotifier {
     );
     _sessions.insert(0, session);
     _currentSessionId = session.id;
-    _sessionApprovedTools.clear();
-    _errorMessage = null;
     await _storage.saveSession(session);
     _safeNotify();
     return session;
@@ -547,8 +746,6 @@ class ChatProvider extends ChangeNotifier {
   void selectSession(String sessionId) {
     if (_sessions.any((s) => s.id == sessionId)) {
       _currentSessionId = sessionId;
-      _sessionApprovedTools.clear();
-      _errorMessage = null;
       _safeNotify();
     }
   }
@@ -559,15 +756,60 @@ class ChatProvider extends ChangeNotifier {
     final idx = _sessions.indexWhere((s) => s.id == sessionId);
     if (idx < 0) return;
     _sessions[idx].title = trimmed;
+    _sessions[idx].userRenamed = true;
     _sessions[idx].updatedAt = DateTime.now();
     await _storage.saveSession(_sessions[idx]);
     _safeNotify();
   }
 
-  Future<void> deleteSession(String sessionId) async {
-    if (_activeRunSessionId == sessionId) {
-      cancelAgent();
+  /// Creates an independent branched session cloned up to [messageIndex]
+  /// (inclusive) without modifying the source session or its Codex thread.
+  Future<ChatSession?> forkSessionFromMessage(
+    String sessionId,
+    int messageIndex,
+  ) async {
+    final source = _sessions.where((s) => s.id == sessionId).firstOrNull;
+    if (source == null) return null;
+    if (messageIndex < 0 || messageIndex >= source.messages.length) {
+      return null;
     }
+    final clonedMessages = source.messages
+        .sublist(0, messageIndex + 1)
+        .map((m) => ChatMessage.fromJson(m.toJson()))
+        .toList();
+    final baseTitle = source.title
+        .replaceFirst(RegExp(r'\s*\(分支(?:\s*\d+)?\)$'), '')
+        .trim();
+    final forked = ChatSession(
+      id: _uuid.v4(),
+      title: '${baseTitle.isEmpty ? '新对话' : baseTitle} (分支)',
+      messages: clonedMessages,
+      systemPrompt: source.systemPrompt,
+      modelOverride: source.modelOverride,
+      baseUrlOverride: source.baseUrlOverride,
+      apiFormatOverride: source.apiFormatOverride,
+      contextSummary: source.contextSummary,
+      workspaceId: source.workspaceId,
+      codexThreadId: null,
+      parentSessionId: source.id,
+      parentSessionTitle: source.title,
+      forkedFromMessageIndex: messageIndex,
+      userRenamed: true,
+    );
+    _sessions.insert(0, forked);
+    _currentSessionId = forked.id;
+    await _storage.saveSession(forked);
+    _safeNotify();
+    return forked;
+  }
+
+  Future<void> deleteSession(String sessionId) async {
+    if (isSessionRunning(sessionId) ||
+        pendingApprovalForSession(sessionId) != null) {
+      cancelAgent(sessionId: sessionId);
+    }
+    _sessionRuns.remove(sessionId)?.dispose();
+    _queuedMessages.remove(sessionId);
     _sessions.removeWhere((s) => s.id == sessionId);
     await _storage.deleteSession(sessionId);
     await _draftStore.remove(sessionId);
@@ -586,16 +828,181 @@ class ChatProvider extends ChangeNotifier {
   Future<void> clearCurrentSession() async {
     final session = currentSession;
     if (session == null) return;
-    if (_activeRunSessionId == session.id) cancelAgent();
+    if (isSessionRunning(session.id) ||
+        pendingApprovalForSession(session.id) != null) {
+      cancelAgent(sessionId: session.id);
+    }
+    final run = _existingRunState(session.id);
+    if (run != null) {
+      run.errorMessage = null;
+      run.status = AgentStatus.idle;
+      run.sessionApprovedTools.clear();
+    }
     session.messages.clear();
     session.contextSummary = null;
     session.codexThreadId = null;
     session.inFlightAgentRun = null;
     session.title = '新对话';
+    session.userRenamed = false;
     session.updatedAt = DateTime.now();
-    _errorMessage = null;
     await _storage.saveSession(session);
     _safeNotify();
+  }
+
+  // ── Context Breakdown & Native Offline TTS ──────────────────────
+
+  /// Computes an estimated context composition breakdown plus actual last-turn
+  /// token & Prompt Cache usage for [session] (or [currentSession]).
+  ContextBreakdown estimateContextBreakdown([ChatSession? session]) {
+    final target = session ?? currentSession;
+    final systemPrompt = (target?.systemPrompt?.trim().isNotEmpty == true)
+        ? target!.systemPrompt!
+        : (_prefs.systemPrompt?.trim().isNotEmpty == true
+            ? _prefs.systemPrompt!
+            : AppConstants.defaultSystemPrompt);
+    final systemPromptTokens = _tokenEstimator.estimateText(systemPrompt);
+
+    final skillsCatalog = _skillService.buildSkillCatalogPrompt();
+    final skillsCatalogTokens = skillsCatalog.isEmpty
+        ? 0
+        : _tokenEstimator.estimateText(skillsCatalog);
+
+    final tools = ToolRegistry.withDefaults(
+      prefs: _prefs,
+      skillService: _skillService,
+      browserService: _browserService,
+    );
+    final toolDefsJson = jsonEncode(
+      tools
+          .getToolDefinitions()
+          .map((t) => {
+                'name': t.name,
+                'description': t.description,
+                'input_schema': t.inputSchema,
+              })
+          .toList(),
+    );
+    final toolDefinitionsTokens = _tokenEstimator.estimateText(toolDefsJson);
+
+    var conversationTokens = 0;
+    var toolResultsTokens = 0;
+    int? lastInputTokens;
+    int? lastOutputTokens;
+    int? lastCacheReadTokens;
+    int? lastCacheCreationTokens;
+
+    if (target != null) {
+      final summaryText = target.contextSummary?.text ?? '';
+      if (summaryText.trim().isNotEmpty) {
+        conversationTokens += _tokenEstimator.estimateText(summaryText);
+      }
+      for (final msg in target.messages) {
+        if (msg.isSystemNotice || msg.hasAssistantError) continue;
+        if (msg.role == 'assistant' &&
+            (msg.inputTokens != null ||
+                msg.outputTokens != null ||
+                msg.cacheReadInputTokens != null)) {
+          lastInputTokens = msg.inputTokens;
+          lastOutputTokens = msg.outputTokens;
+          lastCacheReadTokens = msg.cacheReadInputTokens;
+          lastCacheCreationTokens = msg.cacheCreationInputTokens;
+        }
+        for (final block in msg.content) {
+          if (block is TextContent) {
+            conversationTokens += _tokenEstimator.estimateText(block.text);
+            if (block.reasoningContent != null &&
+                block.reasoningContent!.isNotEmpty) {
+              conversationTokens +=
+                  _tokenEstimator.estimateText(block.reasoningContent!);
+            }
+          } else if (block is ToolUseContent) {
+            conversationTokens += _tokenEstimator.estimateText(
+              '${block.name} ${jsonEncode(block.input)}',
+            );
+          } else if (block is ToolResultContent) {
+            toolResultsTokens += _tokenEstimator.estimateText(block.output);
+          } else if (block is ImageContent) {
+            conversationTokens += 256;
+          }
+        }
+      }
+    }
+
+    return ContextBreakdown(
+      systemPromptTokens: systemPromptTokens,
+      skillsCatalogTokens: skillsCatalogTokens,
+      toolDefinitionsTokens: toolDefinitionsTokens,
+      conversationTokens: conversationTokens,
+      toolResultsTokens: toolResultsTokens,
+      budgetTokens: _prefs.contextTokenBudget,
+      lastInputTokens: lastInputTokens,
+      lastOutputTokens: lastOutputTokens,
+      lastCacheReadTokens: lastCacheReadTokens,
+      lastCacheCreationTokens: lastCacheCreationTokens,
+    );
+  }
+
+  /// Strips Markdown formatting and fenced code blocks so offline Android TTS
+  /// reads natural prose cleanly without spelling out syntax tokens.
+  @visibleForTesting
+  static String stripMarkdownForSpeech(String raw) {
+    var text = raw.replaceAll(RegExp(r'```[\s\S]*?```'), '（代码略）');
+    text = text.replaceAllMapped(
+      RegExp(r'\[([^\]]+)\]\([^)]+\)'),
+      (m) => m.group(1) ?? '',
+    );
+    text = text.replaceAll(RegExp(r'https?://\S+'), '');
+    text = text.replaceAll(RegExp(r'`([^`]+)`'), r'$1');
+    text = text.replaceAll(RegExp(r'^[#>\-\*\+\s]+', multiLine: true), '');
+    text = text.replaceAll(RegExp(r'[\*_~]+'), '');
+    text = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    if (text.length > 1800) {
+      return '${text.substring(0, 1800)}。后续内容略。';
+    }
+    return text;
+  }
+
+  /// Speaks assistant reply prose aloud via Android's built-in offline TTS.
+  Future<bool> speakAssistantText(String markdown) async {
+    final cleaned = stripMarkdownForSpeech(markdown);
+    if (cleaned.isEmpty || _disposed) return false;
+    _speakingTimer?.cancel();
+    _speakingTimer = null;
+    _isSpeaking = true;
+    _safeNotify();
+
+    var started = false;
+    try {
+      started = await NativeBridge.speakText(cleaned);
+    } catch (_) {
+      started = false;
+    }
+    if (_disposed) return false;
+    if (!started) {
+      _isSpeaking = false;
+      _safeNotify();
+      return false;
+    }
+    final estimatedMs = (cleaned.length * 165 + 2200).clamp(3000, 90000);
+    _speakingTimer = Timer(Duration(milliseconds: estimatedMs), () {
+      if (_disposed) return;
+      _isSpeaking = false;
+      _speakingTimer = null;
+      _safeNotify();
+    });
+    return true;
+  }
+
+  /// Stops active offline TTS playback immediately.
+  Future<void> stopSpeaking() async {
+    _speakingTimer?.cancel();
+    _speakingTimer = null;
+    final wasSpeaking = _isSpeaking;
+    _isSpeaking = false;
+    if (wasSpeaking) _safeNotify();
+    try {
+      await NativeBridge.stopSpeaking();
+    } catch (_) {}
   }
 
   // ── Drafts & Attachments ────────────────────────────────────────
@@ -644,13 +1051,21 @@ class ChatProvider extends ChangeNotifier {
   void respondToToolApproval(
     bool approved, {
     bool allowForSession = false,
+    bool allowBashPrefix = false,
+    String? sessionId,
     bool fromNative = false,
   }) {
-    final pending = _pendingApproval;
-    if (pending == null) return;
-    _pendingApproval = null;
+    final targetId = sessionId ?? _currentSessionId;
+    final run = _existingRunState(targetId);
+    final pending = run?.pendingApproval;
+    if (run == null || pending == null) return;
+    run.pendingApproval = null;
     if (approved && allowForSession) {
-      _sessionApprovedTools.add(pending.toolName);
+      run.sessionApprovedTools.add(pending.toolName);
+    }
+    if (approved && allowBashPrefix && pending.toolName == 'bash') {
+      final cmd = pending.arguments['command']?.toString() ?? '';
+      addAllowedBashPrefix(cmd);
     }
     if (!fromNative &&
         pending.notificationShown &&
@@ -678,12 +1093,12 @@ class ChatProvider extends ChangeNotifier {
     required String approvalId,
     required bool approved,
   }) {
-    final pending = _pendingApproval;
+    final pending = _existingRunState(sessionId)?.pendingApproval;
     if (pending == null) return false;
     if (pending.sessionId != sessionId || pending.approvalId != approvalId) {
       return false;
     }
-    respondToToolApproval(approved, fromNative: true);
+    respondToToolApproval(approved, sessionId: sessionId, fromNative: true);
     return true;
   }
 
@@ -692,19 +1107,19 @@ class ChatProvider extends ChangeNotifier {
     String? sessionId,
     String? sessionTitle,
   }) async {
+    final resolvedSessionId = sessionId ?? _currentSessionId ?? 'default';
+    final run = _runStateFor(resolvedSessionId);
     final policyMode = _prefs.toolApprovalPolicy;
     if (policyMode == PreferencesService.toolApprovalAuto &&
         request.risk != ToolRisk.dangerous) {
       return true;
     }
     if (policyMode == PreferencesService.toolApprovalSessionFirst &&
-        _sessionApprovedTools.contains(request.toolName) &&
+        run.sessionApprovedTools.contains(request.toolName) &&
         request.toolName != 'phone_send') {
       return true;
     }
 
-    final resolvedSessionId =
-        sessionId ?? _activeRunSessionId ?? _currentSessionId ?? 'default';
     final resolvedSessionTitle = sessionTitle ??
         _sessions
             .where((s) => s.id == resolvedSessionId)
@@ -722,7 +1137,7 @@ class ChatProvider extends ChangeNotifier {
       sessionTitle: resolvedSessionTitle,
       approvalId: approvalId,
     );
-    _pendingApproval = pending;
+    run.pendingApproval = pending;
     _safeNotify();
     if (_isAppInBackground) {
       unawaited(_showPendingApprovalNotification(pending));
@@ -843,28 +1258,27 @@ class ChatProvider extends ChangeNotifier {
 
   void _pushAgentNotificationProgress(
     ChatSession session, {
+    required _SessionRunState run,
     required int runToken,
     required String status,
     String previewText = '',
     String? toolName,
     bool throttle = false,
   }) {
-    if (_disposed ||
-        runToken != _activeRunToken ||
-        _activeRunSessionId != session.id) {
+    if (_disposed || run.runToken != runToken) {
       return;
     }
     final now = DateTime.now();
     final statusKey = '$status:${toolName ?? ''}';
     if (throttle &&
-        _lastNotificationStatusKey == statusKey &&
-        _lastNotificationProgressAt != null &&
-        now.difference(_lastNotificationProgressAt!) <
+        run.lastNotificationStatusKey == statusKey &&
+        run.lastNotificationProgressAt != null &&
+        now.difference(run.lastNotificationProgressAt!) <
             const Duration(milliseconds: 1200)) {
       return;
     }
-    _lastNotificationStatusKey = statusKey;
-    _lastNotificationProgressAt = now;
+    run.lastNotificationStatusKey = statusKey;
+    run.lastNotificationProgressAt = now;
     final safePreview = previewText.trim().isEmpty
         ? ''
         : _redactNotificationText(
@@ -1003,39 +1417,56 @@ class ChatProvider extends ChangeNotifier {
   Future<void> sendMessage(
     String text, {
     List<PreparedAttachment>? attachments,
+    String? sessionId,
   }) async {
     final trimmed = text.trim();
     final files = attachments ?? _pendingAttachments;
     if (trimmed.isEmpty && files.isEmpty) return;
-    if (isRunning) {
+    if (_isSpeaking) {
+      unawaited(stopSpeaking());
+    }
+
+    final targetSession = sessionId != null
+        ? _sessions.where((s) => s.id == sessionId).firstOrNull
+        : (currentSession ?? await createNewSession());
+    if (targetSession == null) return;
+
+    if (isSessionRunning(targetSession.id)) {
       if (trimmed.isNotEmpty) {
-        queueMessage(trimmed);
-        final sid = _currentSessionId;
-        if (sid != null) {
-          await saveDraft(sid, '');
-        }
+        _queuedMessages[targetSession.id] = trimmed;
+        await saveDraft(targetSession.id, '');
+        _safeNotify();
       }
       return;
     }
 
-    final session = currentSession ?? await createNewSession();
+    if (runningSessionCount >= _prefs.maxConcurrentAgents) {
+      final run = _runStateFor(targetSession.id);
+      run.status = AgentStatus.error;
+      run.errorMessage =
+          '当前已有 $runningSessionCount 个会话正在运行（上限 ${_prefs.maxConcurrentAgents}），请等待完成或先停止其中一个会话。';
+      _safeNotify();
+      return;
+    }
+
     final directMedia = files.isEmpty
         ? parseDirectMediaSlashCommand(trimmed)
         : null;
     if (directMedia != null) {
-      session.messages.add(ChatMessage(
+      targetSession.messages.add(ChatMessage(
         role: 'user',
         content: [TextContent(trimmed)],
       ));
-      if (session.messages.where((m) => m.role == 'user').length == 1) {
-        session.autoTitle();
+      if (!targetSession.userRenamed &&
+          targetSession.messages.where((m) => m.role == 'user').length == 1) {
+        targetSession.autoTitle();
       }
-      session.updatedAt = DateTime.now();
-      await saveDraft(session.id, '');
-      await _storage.saveSession(session);
+      targetSession.updatedAt = DateTime.now();
+      await saveDraft(targetSession.id, '');
+      await _storage.saveSession(targetSession);
       _safeNotify();
       await _runDirectMediaCommand(
-        session,
+        targetSession,
         kind: directMedia.kind,
         prompt: directMedia.prompt,
       );
@@ -1046,8 +1477,9 @@ class ChatProvider extends ChangeNotifier {
     final needsApiKey = profile.apiFormat != ProviderProfile.codexCliFormat ||
         profile.baseUrl.trim().isNotEmpty;
     if (needsApiKey && profile.apiKey.trim().isEmpty) {
-      _agentStatus = AgentStatus.error;
-      _errorMessage = '请先在「设置 → 模型与 API」配置 API Key。';
+      final run = _runStateFor(targetSession.id);
+      run.status = AgentStatus.error;
+      run.errorMessage = '请先在「设置 → 模型与 API」配置 API Key。';
       _safeNotify();
       return;
     }
@@ -1071,18 +1503,21 @@ class ChatProvider extends ChangeNotifier {
       role: 'user',
       content: userBlocks,
     );
-    session.messages.add(userMessage);
-    if (session.messages.where((m) => m.role == 'user').length == 1) {
-      session.autoTitle();
+    targetSession.messages.add(userMessage);
+    if (!targetSession.userRenamed &&
+        targetSession.messages.where((m) => m.role == 'user').length == 1) {
+      targetSession.autoTitle();
     }
-    session.updatedAt = DateTime.now();
+    targetSession.updatedAt = DateTime.now();
 
-    _pendingAttachments = [];
-    await saveDraft(session.id, '');
-    await _storage.saveSession(session);
+    if (targetSession.id == _currentSessionId) {
+      _pendingAttachments = [];
+    }
+    await saveDraft(targetSession.id, '');
+    await _storage.saveSession(targetSession);
     _safeNotify();
 
-    await _runAgentForSession(session);
+    await _runAgentForSession(targetSession);
   }
 
   Future<void> _runDirectMediaCommand(
@@ -1090,17 +1525,19 @@ class ChatProvider extends ChangeNotifier {
     required String kind,
     required String prompt,
   }) async {
-    final runToken = ++_activeRunToken;
+    final run = _runStateFor(session.id);
+    final runToken = ++run.runToken;
     final toolName = kind == 'video' ? 'generate_video' : 'generate_image';
     final toolUseId = _uuid.v4();
     final signal = ToolCancellationSignal();
-    _activeDirectMediaSignal = signal;
-    _activeRunSessionId = session.id;
-    _agentStatus = AgentStatus.tooling;
-    _activeToolName = toolName;
-    _errorMessage = null;
-    _streamingText = '';
-    _streamingReasoning = '';
+    run.activeDirectMediaSignal = signal;
+    run.status = AgentStatus.tooling;
+    run.activeToolName = toolName;
+    run.errorMessage = null;
+    run.streamingText = '';
+    run.streamingReasoning = '';
+    run.lastNotificationStatusKey = null;
+    run.lastNotificationProgressAt = null;
     _safeNotify();
 
     final toolInput = <String, dynamic>{'prompt': prompt};
@@ -1108,8 +1545,6 @@ class ChatProvider extends ChangeNotifier {
         ? VideoGenTool(_prefs)
         : ImageGenTool(_prefs);
     final mediaStatusText = kind == 'video' ? '正在生成视频...' : '正在生成图片...';
-    _lastNotificationStatusKey = null;
-    _lastNotificationProgressAt = null;
 
     // Protect long-running /image and /video generation with Android
     // ForegroundService + WakeLock so backgrounding won't freeze network I/O.
@@ -1119,7 +1554,7 @@ class ChatProvider extends ChangeNotifier {
         sessionTitle: session.title,
         text: mediaStatusText,
       );
-      if (!_disposed && runToken == _activeRunToken) {
+      if (!_disposed && runToken == run.runToken) {
         await NativeBridge.updateAgentNotification(
           sessionId: session.id,
           sessionTitle: session.title,
@@ -1139,7 +1574,7 @@ class ChatProvider extends ChangeNotifier {
         operationId: toolUseId,
         cancellationSignal: signal,
       );
-      if (_disposed || runToken != _activeRunToken) return;
+      if (_disposed || runToken != run.runToken) return;
       final output = resultPayload.forUser;
       final isErr = output.startsWith('Error:') ||
           resultPayload.metadata['status'] == 'error';
@@ -1180,9 +1615,9 @@ class ChatProvider extends ChangeNotifier {
     } on ToolExecutionCancelledException {
       // User cancelled directly.
     } catch (e) {
-      if (!_disposed && runToken == _activeRunToken) {
-        _errorMessage = '$e';
-        _agentStatus = AgentStatus.error;
+      if (!_disposed && runToken == run.runToken) {
+        run.errorMessage = '$e';
+        run.status = AgentStatus.error;
         completionPreview = '任务出错：$e';
         session.messages.add(ChatMessage(
           role: 'assistant',
@@ -1192,17 +1627,17 @@ class ChatProvider extends ChangeNotifier {
         await _storage.saveSession(session);
       }
     } finally {
-      if (identical(_activeDirectMediaSignal, signal)) {
-        _activeDirectMediaSignal = null;
+      if (identical(run.activeDirectMediaSignal, signal)) {
+        run.activeDirectMediaSignal = null;
       }
-      final isCurrentRun = runToken == _activeRunToken;
+      final isCurrentRun = runToken == run.runToken;
       if (isCurrentRun) {
-        _activeRunSessionId = null;
-        _activeToolName = null;
-        _lastNotificationStatusKey = null;
-        _lastNotificationProgressAt = null;
-        if (_agentStatus != AgentStatus.error) {
-          _agentStatus = AgentStatus.idle;
+        run.activeToolName = null;
+        run.cancelLongToolTimer();
+        run.lastNotificationStatusKey = null;
+        run.lastNotificationProgressAt = null;
+        if (run.status != AgentStatus.error) {
+          run.status = AgentStatus.idle;
         }
         _safeNotify();
       }
@@ -1225,16 +1660,26 @@ class ChatProvider extends ChangeNotifier {
       if (willRunQueuedFollowUp) {
         final nextQueued = _queuedMessages.remove(session.id);
         if (nextQueued != null && nextQueued.trim().isNotEmpty) {
-          unawaited(sendMessage(nextQueued));
+          unawaited(sendMessage(nextQueued, sessionId: session.id));
         }
       }
     }
   }
 
-  Future<void> regenerateLastResponse() async {
-    final session = currentSession;
-    if (session == null || isRunning) return;
+  Future<void> regenerateLastResponse({String? sessionId}) async {
+    final session = sessionId != null
+        ? _sessions.where((s) => s.id == sessionId).firstOrNull
+        : currentSession;
+    if (session == null || isSessionRunning(session.id)) return;
     if (session.messages.isEmpty) return;
+    if (runningSessionCount >= _prefs.maxConcurrentAgents) {
+      final run = _runStateFor(session.id);
+      run.status = AgentStatus.error;
+      run.errorMessage =
+          '当前已有 $runningSessionCount 个会话正在运行（上限 ${_prefs.maxConcurrentAgents}），请等待完成或先停止其中一个会话。';
+      _safeNotify();
+      return;
+    }
     // Drop trailing assistant/tool messages back to the last user text turn.
     while (session.messages.isNotEmpty) {
       final last = session.messages.last;
@@ -1253,15 +1698,29 @@ class ChatProvider extends ChangeNotifier {
     await _runAgentForSession(session);
   }
 
-  void cancelAgent() {
-    _activeRunToken++;
-    _activeAgent?.cancel();
-    _activeLlm?.dispose();
-    _activeCodexRunner?.cancel();
-    _activeCodexRunner = null;
-    _activeDirectMediaSignal?.cancel();
-    _activeDirectMediaSignal = null;
-    final pending = _pendingApproval;
+  /// Retries an errored or interrupted session from the sessions sidebar.
+  Future<void> retrySession(String sessionId) =>
+      regenerateLastResponse(sessionId: sessionId);
+
+  void cancelAgent({String? sessionId}) {
+    final targetId = sessionId ?? _currentSessionId;
+    if (targetId == null) return;
+    final run = _existingRunState(targetId);
+    if (run == null) return;
+
+    run.runToken++;
+    run.cancelLongToolTimer();
+    run.streamFlusher.cancel();
+    run.activeAgent?.cancel();
+    run.activeAgent = null;
+    run.activeLlm?.dispose();
+    run.activeLlm = null;
+    run.activeCodexRunner?.cancel();
+    run.activeCodexRunner = null;
+    run.activeDirectMediaSignal?.cancel();
+    run.activeDirectMediaSignal = null;
+
+    final pending = run.pendingApproval;
     if (pending != null) {
       if (pending.notificationShown &&
           pending.sessionId.isNotEmpty &&
@@ -1277,37 +1736,153 @@ class ChatProvider extends ChangeNotifier {
         pending.completer.complete(false);
       }
     }
-    _pendingApproval = null;
-    _agentStatus = AgentStatus.idle;
-    _activeToolName = null;
-    _streamingText = '';
-    _streamingReasoning = '';
-    _lastNotificationStatusKey = null;
-    _lastNotificationProgressAt = null;
-    final sid = _activeRunSessionId;
-    _activeRunSessionId = null;
-    if (sid != null) {
-      unawaited(NativeBridge.stopAgentServiceForSession(sid).catchError((_) => false));
-      final session = _sessions.where((s) => s.id == sid).firstOrNull;
-      if (session != null && session.inFlightAgentRun != null) {
-        session.inFlightAgentRun = null;
-        unawaited(_storage.saveSession(session).catchError((_) {}));
-      }
+    run.pendingApproval = null;
+    run.status = AgentStatus.idle;
+    run.activeToolName = null;
+    run.streamingText = '';
+    run.streamingReasoning = '';
+    run.lastNotificationStatusKey = null;
+    run.lastNotificationProgressAt = null;
+
+    unawaited(
+      NativeBridge.stopAgentServiceForSession(targetId).catchError((_) => false),
+    );
+    final session = _sessions.where((s) => s.id == targetId).firstOrNull;
+    if (session != null && session.inFlightAgentRun != null) {
+      session.inFlightAgentRun = null;
+      unawaited(_storage.saveSession(session).catchError((_) {}));
     }
     _safeNotify();
   }
 
+  /// Returns true when a model failure kind should automatically roll over to
+  /// the next configured fallback model (before any partial output or tool
+  /// side-effects have happened).
+  @visibleForTesting
+  static bool isFallbackEligibleError(ProviderErrorKind kind) {
+    return kind == ProviderErrorKind.rateLimited ||
+        kind == ProviderErrorKind.serverError ||
+        kind == ProviderErrorKind.timeout ||
+        kind == ProviderErrorKind.networkUnreachable ||
+        kind == ProviderErrorKind.offline;
+  }
+
+  /// Resolves deduplicated ordered model candidates: primary followed by any
+  /// configured fallback models.
+  @visibleForTesting
+  static List<String> resolveModelCandidates(
+    String primaryModel,
+    List<String> fallbackModels,
+  ) {
+    final ordered = <String>[];
+    final seen = <String>{};
+    void add(String raw) {
+      final trimmed = raw.trim();
+      if (trimmed.isEmpty || !seen.add(trimmed)) return;
+      ordered.add(trimmed);
+    }
+
+    add(primaryModel);
+    for (final fb in fallbackModels) {
+      add(fb);
+    }
+    return ordered;
+  }
+
+  Future<void> _maybeGenerateAuxTitle(
+    ChatSession session, {
+    required ProviderProfile profile,
+    required String baseUrl,
+    required ApiFormat apiFormat,
+  }) async {
+    if (_disposed || session.userRenamed) return;
+    final auxModel = _prefs.auxModel?.trim();
+    if (auxModel == null || auxModel.isEmpty) return;
+    if (profile.apiFormat == ProviderProfile.codexCliFormat) return;
+    if (profile.apiKey.trim().isEmpty) return;
+
+    final userMessages = session.messages
+        .where((m) =>
+            m.role == 'user' && !m.content.any((c) => c is ToolResultContent))
+        .toList();
+    if (userMessages.length != 1) return;
+    final firstUser = userMessages.first.textContent.trim();
+    if (firstUser.isEmpty) return;
+
+    String firstAssistant = '';
+    for (final m in session.messages.reversed) {
+      if (m.role == 'assistant' && !m.isSystemNotice) {
+        final t = m.textContent.trim();
+        if (t.isNotEmpty) {
+          firstAssistant = t;
+          break;
+        }
+      }
+    }
+    if (firstAssistant.isEmpty) return;
+
+    final clippedUser =
+        firstUser.length > 260 ? firstUser.substring(0, 260) : firstUser;
+    final clippedReply = firstAssistant.length > 260
+        ? firstAssistant.substring(0, 260)
+        : firstAssistant;
+
+    final auxLlm = _llmFactory(LlmConfig(
+      apiKey: profile.apiKey,
+      baseUrl: baseUrl,
+      model: auxModel,
+      format: apiFormat,
+      maxTokens: 32,
+      thinkingBudget: 0,
+      temperature: 0.2,
+    ));
+    try {
+      final response = await auxLlm.chat(
+        system:
+            '请根据下面的问答生成一个简短准确的会话标题：不超过14个字，只返回标题本身，不要加引号、书名号、标点或前缀。',
+        messages: [
+          {
+            'role': 'user',
+            'content': '用户：$clippedUser\n助手：$clippedReply',
+          },
+        ],
+        tools: const [],
+      );
+      if (_disposed || session.userRenamed) return;
+      final rawTitle = response.content
+          .where((b) => b.type == 'text' && b.text != null)
+          .map((b) => b.text!)
+          .join(' ')
+          .trim();
+      final cleaned = rawTitle
+          .replaceAll(RegExp(r'[\r\n]+'), ' ')
+          .replaceAll(RegExp(r'^["「『《\s]+|["」』》\s。！？.!?:：]+$'), '')
+          .trim();
+      if (cleaned.isEmpty) return;
+      session.title =
+          cleaned.length > 24 ? '${cleaned.substring(0, 23)}…' : cleaned;
+      session.updatedAt = DateTime.now();
+      await _storage.saveSession(session);
+      _safeNotify();
+    } catch (_) {
+      // Auxiliary titling is strictly best-effort and must never interrupt chat.
+    } finally {
+      auxLlm.dispose();
+    }
+  }
+
   Future<void> _runAgentForSession(ChatSession session) async {
-    final runToken = ++_activeRunToken;
+    final run = _runStateFor(session.id);
+    final runToken = ++run.runToken;
     final runAttemptId = _uuid.v4();
-    _activeRunSessionId = session.id;
-    _agentStatus = AgentStatus.thinking;
-    _errorMessage = null;
-    _streamingText = '';
-    _streamingReasoning = '';
-    _activeToolName = null;
-    _lastNotificationStatusKey = null;
-    _lastNotificationProgressAt = null;
+    run.status = AgentStatus.thinking;
+    run.errorMessage = null;
+    run.streamingText = '';
+    run.streamingReasoning = '';
+    run.activeToolName = null;
+    run.cancelLongToolTimer();
+    run.lastNotificationStatusKey = null;
+    run.lastNotificationProgressAt = null;
 
     final now = DateTime.now();
     session.inFlightAgentRun = AgentRunRecoveryMarker(
@@ -1336,7 +1911,7 @@ class ChatProvider extends ChangeNotifier {
     final baseUrl = (session.baseUrlOverride?.isNotEmpty == true)
         ? session.baseUrlOverride!
         : profile.baseUrl;
-    final model = (session.modelOverride?.isNotEmpty == true)
+    final primaryModel = (session.modelOverride?.isNotEmpty == true)
         ? session.modelOverride!
         : profile.model;
 
@@ -1362,283 +1937,391 @@ class ChatProvider extends ChangeNotifier {
       ),
       deniedToolNames: _prefs.deniedToolNames,
       bashCommandDenyPatterns: _prefs.bashCommandDenyPatterns,
+      bashCommandAllowPrefixes: _prefs.bashCommandAllowPrefixes,
     );
 
+    final modelCandidates = isCodexCli
+        ? <String>[primaryModel]
+        : resolveModelCandidates(primaryModel, _prefs.fallbackModels);
+
     CodexToolBridge? codexBridge;
-    Stream<AgentEvent> eventStream;
-
-    if (isCodexCli) {
-      final runner = _codexRunnerFactory();
-      _activeCodexRunner = runner;
-      final prompt = _buildCodexPrompt(session);
-      final workspaceRoot = workspaceForSession(session).rootPath;
-      try {
-        codexBridge = await CodexToolBridge.start(
-          tools: tools,
-          policy: policy,
-          sessionId: session.id,
-          runAttemptId: runAttemptId,
-          userPromptText: prompt,
-          secretValues: {
-            ..._prefs.envVars,
-            if (profile.apiKey.trim().isNotEmpty)
-              '_codex_api_key': profile.apiKey.trim(),
-          },
-        );
-        NativeBridge.logDiagnostic(
-          'bridge_start ok port=${codexBridge.port} '
-          'tools=[${codexBridge.exposedToolNames.join(',')}]',
-          reset: true,
-        );
-      } catch (e) {
-        NativeBridge.logDiagnostic('bridge_start FAILED: $e', reset: true);
-        debugPrint('Failed to start CodexToolBridge: $e');
-      }
-      eventStream = runner.run(
-        prompt: prompt,
-        model: model,
-        apiKey: profile.apiKey,
-        baseUrl: baseUrl,
-        thinkingBudget: profile.thinkingBudget,
-        cwd: workspaceRoot,
-        threadId: session.codexThreadId,
-        envVars: _prefs.envVars,
-        toolBridge: codexBridge,
-        onThreadId: (tid) {
-          if (_disposed || runToken != _activeRunToken) return;
-          session.codexThreadId = tid;
-          unawaited(_storage.saveSession(session).catchError((_) {}));
-        },
-      );
-    } else {
-      final llmConfig = LlmConfig(
-        apiKey: profile.apiKey,
-        baseUrl: baseUrl,
-        model: model,
-        format: apiFormat,
-        maxTokens: profile.maxTokens,
-        thinkingBudget: profile.thinkingBudget,
-        temperature: profile.temperature,
-      );
-
-      final llm = LlmService(llmConfig);
-
-      final agent = AgentService(
-        llm: llm,
-        tools: tools,
-        policy: policy,
-        skillService: _skillService,
-      );
-      _activeLlm = llm;
-      _activeAgent = agent;
-
-      final systemPrompt = (session.systemPrompt?.trim().isNotEmpty == true)
-          ? session.systemPrompt!
-          : (_prefs.systemPrompt?.trim().isNotEmpty == true
-              ? _prefs.systemPrompt!
-              : AppConstants.defaultSystemPrompt);
-
-      final apiMessages = buildCrossEngineApiMessages(session.messages);
-      eventStream = agent.run(
-        messages: apiMessages,
-        systemPrompt: systemPrompt,
-        maxIterations: _prefs.agentMaxIterations,
-        sessionId: session.id,
-        runAttemptId: runAttemptId,
-        envVars: _prefs.envVars,
-        memoryEnabled: _prefs.memoryEnabled,
-        historyMessages: session.messages,
-      );
-    }
-
-    // Track per-iteration assistant/tool messages cleanly.
-    final currentTurnText = StringBuffer();
-    final currentTurnReasoning = StringBuffer();
-    final currentTurnToolUses = <ToolUseContent>[];
-    final currentTurnToolResults = <ToolResultContent>[];
-
-    Future<void> flushAssistantAndTools() async {
-      if (currentTurnText.isNotEmpty || currentTurnToolUses.isNotEmpty) {
-        final blocks = <MessageContent>[
-          if (currentTurnText.isNotEmpty)
-            TextContent(
-              currentTurnText.toString(),
-              reasoningContent: currentTurnReasoning.isEmpty
-                  ? null
-                  : currentTurnReasoning.toString(),
-            ),
-          ...currentTurnToolUses,
-        ];
-        session.messages.add(ChatMessage(role: 'assistant', content: blocks));
-        currentTurnText.clear();
-        currentTurnReasoning.clear();
-        currentTurnToolUses.clear();
-      }
-      if (currentTurnToolResults.isNotEmpty) {
-        session.messages.add(ChatMessage(
-          role: 'user',
-          content: List<MessageContent>.from(currentTurnToolResults),
-        ));
-        currentTurnToolResults.clear();
-      }
-      session.updatedAt = DateTime.now();
-      await _storage.saveSession(session);
-    }
-
     var completedNormally = false;
     var hadError = false;
-    try {
-      await for (final event in eventStream) {
-        if (_disposed || runToken != _activeRunToken) break;
+    String? completedAssistantText;
 
-        if (event is AgentThinking) {
-          _agentStatus = AgentStatus.thinking;
-          _activeToolName = null;
-          _pushAgentNotificationProgress(
-            session,
-            runToken: runToken,
-            status: 'thinking',
-            previewText: '正在思考…',
-          );
-          _safeNotify();
-        } else if (event is AgentStreamReset) {
-          currentTurnText.clear();
-          currentTurnReasoning.clear();
-          _streamingText = '';
-          _streamingReasoning = '';
-          _safeNotify();
-        } else if (event is AgentReasoningDelta) {
-          currentTurnReasoning.write(event.text);
-          _streamingReasoning = currentTurnReasoning.toString();
-          _agentStatus = AgentStatus.streaming;
-          _streamFlusher.schedule(delta: event.text, flush: _safeNotify);
-        } else if (event is AgentTextDelta) {
-          currentTurnText.write(event.text);
-          _streamingText = currentTurnText.toString();
-          _agentStatus = AgentStatus.streaming;
-          _pushAgentNotificationProgress(
-            session,
-            runToken: runToken,
-            status: 'streaming',
-            previewText: _streamingText,
-            throttle: true,
-          );
-          _streamFlusher.schedule(delta: event.text, flush: _safeNotify);
-        } else if (event is AgentToolStart) {
-          _agentStatus = AgentStatus.tooling;
-          _activeToolName = event.toolName;
-          currentTurnToolUses.add(ToolUseContent(
-            id: event.toolUseId,
-            name: event.toolName,
-            input: event.input,
-          ));
-          final startTime = session.inFlightAgentRun?.startedAt ?? DateTime.now();
-          session.inFlightAgentRun = AgentRunRecoveryMarker(
-            runAttemptId: runAttemptId,
-            startedAt: startTime,
-            updatedAt: DateTime.now(),
-            phase: AgentRunRecoveryPhase.toolInFlight,
-          );
-          _pushAgentNotificationProgress(
-            session,
-            runToken: runToken,
-            status: 'tooling',
-            toolName: event.toolName,
-            previewText: _formatToolProgressPreview(event.toolName, event.input),
-          );
-          _safeNotify();
-        } else if (event is AgentToolDone) {
-          currentTurnToolResults.add(ToolResultContent(
-            toolUseId: event.toolUseId,
-            output: event.output,
-            isError: event.isError,
-            trust: event.metadata['trust']?.toString() ?? ToolResultTrust.trusted,
-          ));
-          _activeToolName = null;
-          _safeNotify();
-        } else if (event is AgentIterationDone) {
-          await flushAssistantAndTools();
-          _streamingText = '';
-          _streamingReasoning = '';
-          _safeNotify();
-        } else if (event is AgentComplete) {
-          await flushAssistantAndTools();
-          if (session.messages.isNotEmpty &&
-              session.messages.last.role == 'assistant') {
-            final last = session.messages.last;
-            session.messages[session.messages.length - 1] = ChatMessage(
-              role: last.role,
-              content: last.content,
-              timestamp: last.timestamp,
-              inputTokens: event.inputTokens,
-              outputTokens: event.outputTokens,
-              cacheReadInputTokens: event.usage?.cacheReadInputTokens,
-              cacheCreationInputTokens: event.usage?.cacheCreationInputTokens,
+    try {
+      for (var candidateIdx = 0;
+          candidateIdx < modelCandidates.length;
+          candidateIdx++) {
+        if (_disposed || runToken != run.runToken) break;
+        final activeModel = modelCandidates[candidateIdx];
+        final hasNextFallback =
+            !isCodexCli && candidateIdx + 1 < modelCandidates.length;
+
+        Stream<AgentEvent> eventStream;
+        if (isCodexCli) {
+          final runner = _codexRunnerFactory();
+          run.activeCodexRunner = runner;
+          final prompt = _buildCodexPrompt(session);
+          final workspaceRoot = workspaceForSession(session).rootPath;
+          try {
+            codexBridge = await CodexToolBridge.start(
+              tools: tools,
+              policy: policy,
+              sessionId: session.id,
+              runAttemptId: runAttemptId,
+              userPromptText: prompt,
+              secretValues: {
+                ..._prefs.envVars,
+                if (profile.apiKey.trim().isNotEmpty)
+                  '_codex_api_key': profile.apiKey.trim(),
+              },
             );
+            NativeBridge.logDiagnostic(
+              'bridge_start ok port=${codexBridge.port} '
+              'tools=[${codexBridge.exposedToolNames.join(',')}]',
+              reset: true,
+            );
+          } catch (e) {
+            NativeBridge.logDiagnostic('bridge_start FAILED: $e', reset: true);
+            debugPrint('Failed to start CodexToolBridge: $e');
           }
-          _agentStatus = AgentStatus.idle;
-          _streamingText = '';
-          _streamingReasoning = '';
-          _activeToolName = null;
-          completedNormally = true;
-          _safeNotify();
-        } else if (event is AgentError) {
-          await flushAssistantAndTools();
-          if (isCodexCli && session.codexThreadId != null) {
-            final lower = event.message.toLowerCase();
-            if (lower.contains('not found') ||
-                lower.contains('no rollout') ||
-                lower.contains('invalid thread')) {
-              session.codexThreadId = null;
+          eventStream = runner.run(
+            prompt: prompt,
+            model: activeModel,
+            apiKey: profile.apiKey,
+            baseUrl: baseUrl,
+            thinkingBudget: profile.thinkingBudget,
+            cwd: workspaceRoot,
+            threadId: session.codexThreadId,
+            envVars: _prefs.envVars,
+            toolBridge: codexBridge,
+            onThreadId: (tid) {
+              if (_disposed || runToken != run.runToken) return;
+              session.codexThreadId = tid;
+              unawaited(_storage.saveSession(session).catchError((_) {}));
+            },
+          );
+        } else {
+          final llmConfig = LlmConfig(
+            apiKey: profile.apiKey,
+            baseUrl: baseUrl,
+            model: activeModel,
+            format: apiFormat,
+            maxTokens: profile.maxTokens,
+            thinkingBudget: profile.thinkingBudget,
+            temperature: profile.temperature,
+          );
+
+          final llm = _llmFactory(llmConfig);
+          final agent = AgentService(
+            llm: llm,
+            tools: tools,
+            policy: policy,
+            skillService: _skillService,
+          );
+          run.activeLlm = llm;
+          run.activeAgent = agent;
+
+          final systemPrompt = (session.systemPrompt?.trim().isNotEmpty == true)
+              ? session.systemPrompt!
+              : (_prefs.systemPrompt?.trim().isNotEmpty == true
+                  ? _prefs.systemPrompt!
+                  : AppConstants.defaultSystemPrompt);
+
+          final apiMessages = buildCrossEngineApiMessages(session.messages);
+          eventStream = agent.run(
+            messages: apiMessages,
+            systemPrompt: systemPrompt,
+            maxIterations: _prefs.agentMaxIterations,
+            sessionId: session.id,
+            runAttemptId: runAttemptId,
+            envVars: _prefs.envVars,
+            memoryEnabled: _prefs.memoryEnabled,
+            historyMessages: session.messages,
+          );
+        }
+
+        // Track per-iteration assistant/tool messages cleanly.
+        final currentTurnText = StringBuffer();
+        final currentTurnReasoning = StringBuffer();
+        final currentTurnToolUses = <ToolUseContent>[];
+        final currentTurnToolResults = <ToolResultContent>[];
+        var producedOutputInAttempt = false;
+        var shouldFallbackNext = false;
+
+        Future<void> flushAssistantAndTools() async {
+          if (currentTurnText.isNotEmpty || currentTurnToolUses.isNotEmpty) {
+            final blocks = <MessageContent>[
+              if (currentTurnText.isNotEmpty)
+                TextContent(
+                  currentTurnText.toString(),
+                  reasoningContent: currentTurnReasoning.isEmpty
+                      ? null
+                      : currentTurnReasoning.toString(),
+                ),
+              ...currentTurnToolUses,
+            ];
+            session.messages.add(ChatMessage(role: 'assistant', content: blocks));
+            currentTurnText.clear();
+            currentTurnReasoning.clear();
+            currentTurnToolUses.clear();
+          }
+          if (currentTurnToolResults.isNotEmpty) {
+            session.messages.add(ChatMessage(
+              role: 'user',
+              content: List<MessageContent>.from(currentTurnToolResults),
+            ));
+            currentTurnToolResults.clear();
+          }
+          session.updatedAt = DateTime.now();
+          await _storage.saveSession(session);
+        }
+
+        try {
+          await for (final event in eventStream) {
+            if (_disposed || runToken != run.runToken) break;
+
+            if (event is AgentThinking) {
+              run.status = AgentStatus.thinking;
+              run.activeToolName = null;
+              run.cancelLongToolTimer();
+              _pushAgentNotificationProgress(
+                session,
+                run: run,
+                runToken: runToken,
+                status: 'thinking',
+                previewText: '正在思考…',
+              );
+              _safeNotify();
+            } else if (event is AgentStreamReset) {
+              currentTurnText.clear();
+              currentTurnReasoning.clear();
+              run.streamingText = '';
+              run.streamingReasoning = '';
+              _safeNotify();
+            } else if (event is AgentReasoningDelta) {
+              currentTurnReasoning.write(event.text);
+              run.streamingReasoning = currentTurnReasoning.toString();
+              run.status = AgentStatus.streaming;
+              run.streamFlusher.schedule(delta: event.text, flush: _safeNotify);
+            } else if (event is AgentTextDelta) {
+              producedOutputInAttempt = true;
+              currentTurnText.write(event.text);
+              run.streamingText = currentTurnText.toString();
+              run.status = AgentStatus.streaming;
+              _pushAgentNotificationProgress(
+                session,
+                run: run,
+                runToken: runToken,
+                status: 'streaming',
+                previewText: run.streamingText,
+                throttle: true,
+              );
+              run.streamFlusher.schedule(delta: event.text, flush: _safeNotify);
+            } else if (event is AgentToolStart) {
+              producedOutputInAttempt = true;
+              run.status = AgentStatus.tooling;
+              run.activeToolName = event.toolName;
+              run.cancelLongToolTimer();
+              run.activeToolStartedAt = DateTime.now();
+              run.longToolTimer = Timer(_longCommandThreshold, () {
+                if (_disposed || run.runToken != runToken) return;
+                run.activeToolBackgrounded = true;
+                _pushAgentNotificationProgress(
+                  session,
+                  run: run,
+                  runToken: runToken,
+                  status: 'tooling',
+                  toolName: event.toolName,
+                  previewText: '长任务后台持续运行：${event.toolName}',
+                );
+                _safeNotify();
+              });
+              currentTurnToolUses.add(ToolUseContent(
+                id: event.toolUseId,
+                name: event.toolName,
+                input: event.input,
+              ));
+              final startTime =
+                  session.inFlightAgentRun?.startedAt ?? DateTime.now();
+              session.inFlightAgentRun = AgentRunRecoveryMarker(
+                runAttemptId: runAttemptId,
+                startedAt: startTime,
+                updatedAt: DateTime.now(),
+                phase: AgentRunRecoveryPhase.toolInFlight,
+              );
+              _pushAgentNotificationProgress(
+                session,
+                run: run,
+                runToken: runToken,
+                status: 'tooling',
+                toolName: event.toolName,
+                previewText:
+                    _formatToolProgressPreview(event.toolName, event.input),
+              );
+              _safeNotify();
+            } else if (event is AgentToolDone) {
+              run.cancelLongToolTimer();
+              currentTurnToolResults.add(ToolResultContent(
+                toolUseId: event.toolUseId,
+                output: event.output,
+                isError: event.isError,
+                trust: event.metadata['trust']?.toString() ??
+                    ToolResultTrust.trusted,
+              ));
+              run.activeToolName = null;
+              _safeNotify();
+            } else if (event is AgentIterationDone) {
+              await flushAssistantAndTools();
+              run.streamingText = '';
+              run.streamingReasoning = '';
+              _safeNotify();
+            } else if (event is AgentComplete) {
+              producedOutputInAttempt = true;
+              run.cancelLongToolTimer();
+              await flushAssistantAndTools();
+              if (session.messages.isNotEmpty &&
+                  session.messages.last.role == 'assistant') {
+                final last = session.messages.last;
+                completedAssistantText = last.textContent;
+                session.messages[session.messages.length - 1] = ChatMessage(
+                  role: last.role,
+                  content: last.content,
+                  timestamp: last.timestamp,
+                  inputTokens: event.inputTokens,
+                  outputTokens: event.outputTokens,
+                  cacheReadInputTokens: event.usage?.cacheReadInputTokens,
+                  cacheCreationInputTokens:
+                      event.usage?.cacheCreationInputTokens,
+                );
+              }
+              run.status = AgentStatus.idle;
+              run.streamingText = '';
+              run.streamingReasoning = '';
+              run.activeToolName = null;
+              completedNormally = true;
+              _safeNotify();
+            } else if (event is AgentError) {
+              run.cancelLongToolTimer();
+              var classified = ProviderErrorClassifier.classify(
+                event.cause ?? event.message,
+              );
+              if (classified.kind == ProviderErrorKind.unknown &&
+                  event.cause != null) {
+                classified = ProviderErrorClassifier.classify(event.message);
+              }
+              if (hasNextFallback &&
+                  !producedOutputInAttempt &&
+                  isFallbackEligibleError(classified.kind)) {
+                final nextModel = modelCandidates[candidateIdx + 1];
+                session.messages.add(ChatMessage(
+                  role: 'assistant',
+                  content: [
+                    TextContent(
+                      '主模型 $activeModel 暂不可用（${classified.message}），已自动切换备用模型 $nextModel 继续',
+                    ),
+                  ],
+                  isSystemNotice: true,
+                ));
+                session.updatedAt = DateTime.now();
+                await _storage.saveSession(session);
+                run.streamingText = '';
+                run.streamingReasoning = '';
+                run.activeToolName = null;
+                run.status = AgentStatus.thinking;
+                _safeNotify();
+                shouldFallbackNext = true;
+                break;
+              }
+
+              await flushAssistantAndTools();
+              if (isCodexCli && session.codexThreadId != null) {
+                final lower = event.message.toLowerCase();
+                if (lower.contains('not found') ||
+                    lower.contains('no rollout') ||
+                    lower.contains('invalid thread')) {
+                  session.codexThreadId = null;
+                }
+              }
+              final hint = classified.retryHint;
+              final friendly = classified.kind == ProviderErrorKind.unknown
+                  ? event.message
+                  : (hint != null && hint.isNotEmpty
+                      ? '${classified.message}（$hint）'
+                      : classified.message);
+              run.errorMessage = friendly;
+              run.status = AgentStatus.error;
+              hadError = true;
+              session.messages.add(ChatMessage(
+                role: 'assistant',
+                content: [TextContent('⚠️ $friendly')],
+                isSystemNotice: true,
+              ));
+              run.streamingText = '';
+              run.streamingReasoning = '';
+              run.activeToolName = null;
+              _safeNotify();
             }
           }
-          final classified =
-              ProviderErrorClassifier.classify(event.cause ?? event.message);
-          final hint = classified.retryHint;
-          final friendly = classified.kind == ProviderErrorKind.unknown
-              ? event.message
-              : (hint != null && hint.isNotEmpty
+        } catch (e) {
+          if (!_disposed && runToken == run.runToken) {
+            final classified = ProviderErrorClassifier.classify(e);
+            if (hasNextFallback &&
+                !producedOutputInAttempt &&
+                isFallbackEligibleError(classified.kind)) {
+              final nextModel = modelCandidates[candidateIdx + 1];
+              session.messages.add(ChatMessage(
+                role: 'assistant',
+                content: [
+                  TextContent(
+                    '主模型 $activeModel 暂不可用（${classified.message}），已自动切换备用模型 $nextModel 继续',
+                  ),
+                ],
+                isSystemNotice: true,
+              ));
+              session.updatedAt = DateTime.now();
+              await _storage.saveSession(session);
+              run.streamingText = '';
+              run.streamingReasoning = '';
+              run.activeToolName = null;
+              run.status = AgentStatus.thinking;
+              _safeNotify();
+              shouldFallbackNext = true;
+            } else {
+              final hint = classified.retryHint;
+              run.errorMessage = hint != null && hint.isNotEmpty
                   ? '${classified.message}（$hint）'
-                  : classified.message);
-          _errorMessage = friendly;
-          _agentStatus = AgentStatus.error;
-          hadError = true;
-          session.messages.add(ChatMessage(
-            role: 'assistant',
-            content: [TextContent('⚠️ $friendly')],
-            isSystemNotice: true,
-          ));
-          _streamingText = '';
-          _streamingReasoning = '';
-          _activeToolName = null;
-          _safeNotify();
+                  : classified.message;
+              run.status = AgentStatus.error;
+              hadError = true;
+              _safeNotify();
+            }
+          }
+        } finally {
+          run.activeLlm?.dispose();
+          run.activeLlm = null;
+          run.activeAgent = null;
+        }
+
+        if (!shouldFallbackNext) {
+          break;
         }
       }
-    } catch (e) {
-      if (!_disposed && runToken == _activeRunToken) {
-        final classified = ProviderErrorClassifier.classify(e);
-        final hint = classified.retryHint;
-        _errorMessage = hint != null && hint.isNotEmpty
-            ? '${classified.message}（$hint）'
-            : classified.message;
-        _agentStatus = AgentStatus.error;
-        hadError = true;
-        _safeNotify();
-      }
     } finally {
-      _streamFlusher.cancel();
-      final isCurrentRun = runToken == _activeRunToken;
+      run.streamFlusher.cancel();
+      run.cancelLongToolTimer();
+      final isCurrentRun = runToken == run.runToken;
       if (isCurrentRun) {
         session.inFlightAgentRun = null;
         await _storage.saveSession(session);
-        _activeAgent = null;
-        _activeLlm = null;
-        _activeCodexRunner = null;
-        _activeRunSessionId = null;
-        _lastNotificationStatusKey = null;
-        _lastNotificationProgressAt = null;
-        if (_agentStatus != AgentStatus.error) {
-          _agentStatus = AgentStatus.idle;
+        run.activeAgent = null;
+        run.activeLlm = null;
+        run.activeCodexRunner = null;
+        run.lastNotificationStatusKey = null;
+        run.lastNotificationProgressAt = null;
+        if (run.status != AgentStatus.error) {
+          run.status = AgentStatus.idle;
         }
         _safeNotify();
       }
@@ -1647,24 +2330,41 @@ class ChatProvider extends ChangeNotifier {
       } catch (_) {}
       await codexBridge?.close();
       await tools.dispose();
+
+      if (completedNormally && !_disposed && isCurrentRun) {
+        unawaited(_maybeGenerateAuxTitle(
+          session,
+          profile: profile,
+          baseUrl: baseUrl,
+          apiFormat: apiFormat,
+        ));
+        final spokenText = completedAssistantText;
+        if (voiceConversationMode &&
+            !_isAppInBackground &&
+            _currentSessionId == session.id &&
+            spokenText != null &&
+            spokenText.trim().isNotEmpty) {
+          unawaited(speakAssistantText(spokenText));
+        }
+      }
+
       final willRunQueuedFollowUp = completedNormally &&
           !_disposed &&
           isCurrentRun &&
-          _currentSessionId == session.id &&
           (_queuedMessages[session.id]?.trim().isNotEmpty ?? false);
       if (!willRunQueuedFollowUp &&
           !_disposed &&
           isCurrentRun &&
           (completedNormally || hadError)) {
         final preview = hadError
-            ? '任务出错：${_errorMessage ?? '请打开应用查看详情'}'
+            ? '任务出错：${run.errorMessage ?? '请打开应用查看详情'}'
             : _latestAssistantCompletionPreview(session);
         await _notifyBackgroundTaskFinished(session, preview: preview);
       }
       if (willRunQueuedFollowUp) {
         final nextQueued = _queuedMessages.remove(session.id);
         if (nextQueued != null && nextQueued.trim().isNotEmpty) {
-          unawaited(sendMessage(nextQueued));
+          unawaited(sendMessage(nextQueued, sessionId: session.id));
         }
       }
     }
@@ -1785,13 +2485,12 @@ class ChatProvider extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
-    _streamFlusher.cancel();
-    _activeAgent?.cancel();
-    _activeLlm?.dispose();
-    _activeCodexRunner?.cancel();
-    if (_pendingApproval != null && !_pendingApproval!.completer.isCompleted) {
-      _pendingApproval!.completer.complete(false);
+    _speakingTimer?.cancel();
+    _speakingTimer = null;
+    for (final run in _sessionRuns.values) {
+      run.dispose();
     }
+    _sessionRuns.clear();
     _draftStore.dispose();
     super.dispose();
   }

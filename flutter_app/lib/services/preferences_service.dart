@@ -106,6 +106,10 @@ class PreferencesService {
   static const _keyToolApprovalPolicy = 'tool_approval_policy';
   static const _keyDeniedToolNames = 'denied_tool_names';
   static const _keyBashCommandDenyPatterns = 'bash_command_deny_patterns';
+  static const _keyBashCommandAllowPrefixes = 'bash_command_allow_prefixes';
+  static const _keyAuxModel = 'aux_model';
+  static const _keyFallbackModels = 'fallback_models';
+  static const _keyVoiceConversationMode = 'voice_conversation_mode';
   static const _keyDualPaneSidebarWidth = 'dual_pane_sidebar_width';
   static const _keyTerminalFontSize = 'terminal_font_size';
   static const _keyAllowAccessibilityUi = 'allow_accessibility_ui';
@@ -1255,6 +1259,91 @@ class PreferencesService {
           .where((value) => value.isNotEmpty)
           .toList(growable: false),
     );
+  }
+
+  /// Safe shell command prefixes explicitly allowed by the user (e.g. `git`,
+  /// `ls`, `python3`). Always evaluated *after* deny patterns and only for
+  /// single simple commands without shell chaining/redirection operators.
+  List<String> get bashCommandAllowPrefixes {
+    if (!_initialized) return const [];
+    final values =
+        _prefs.getStringList(_keyBashCommandAllowPrefixes) ?? const [];
+    return values
+        .map((value) => value.trim())
+        .where((value) => value.isNotEmpty)
+        .toList(growable: false);
+  }
+
+  set bashCommandAllowPrefixes(List<String> values) {
+    if (!_initialized) return;
+    final normalized = values
+        .map((value) => value.trim())
+        .where((value) => value.isNotEmpty)
+        .toSet()
+        .toList()
+      ..sort();
+    _prefs.setStringList(_keyBashCommandAllowPrefixes, normalized);
+  }
+
+  /// Optional lightweight auxiliary model used for background session titles
+  /// and context summarization so cheap housekeeping doesn't burn primary quota.
+  String? get auxModel {
+    if (!_initialized) return null;
+    final v = _prefs.getString(_keyAuxModel)?.trim();
+    return (v == null || v.isEmpty) ? null : v;
+  }
+
+  set auxModel(String? model) {
+    if (!_initialized) return;
+    final trimmed = model?.trim();
+    if (trimmed == null || trimmed.isEmpty) {
+      _prefs.remove(_keyAuxModel);
+    } else {
+      _prefs.setString(_keyAuxModel, trimmed);
+    }
+  }
+
+  /// Ordered backup model IDs tried sequentially when the primary model fails
+  /// due to rate limits (429), server errors (5xx), or transient timeouts.
+  List<String> get fallbackModels {
+    if (!_initialized) return const [];
+    final raw = _prefs.getStringList(_keyFallbackModels) ?? const [];
+    final seen = <String>{};
+    final out = <String>[];
+    for (final item in raw) {
+      final trimmed = item.trim();
+      if (trimmed.isNotEmpty && seen.add(trimmed)) {
+        out.add(trimmed);
+      }
+    }
+    return List.unmodifiable(out);
+  }
+
+  set fallbackModels(List<String> models) {
+    if (!_initialized) return;
+    final seen = <String>{};
+    final out = <String>[];
+    for (final item in models) {
+      final trimmed = item.trim();
+      if (trimmed.isNotEmpty && seen.add(trimmed)) {
+        out.add(trimmed);
+      }
+    }
+    if (out.isEmpty) {
+      _prefs.remove(_keyFallbackModels);
+    } else {
+      _prefs.setStringList(_keyFallbackModels, out);
+    }
+  }
+
+  /// Hands-free voice conversation mode: recognized speech auto-submits and
+  /// completed assistant replies are read aloud automatically.
+  bool get voiceConversationMode => _initialized
+      ? (_prefs.getBool(_keyVoiceConversationMode) ?? false)
+      : false;
+
+  set voiceConversationMode(bool v) {
+    if (_initialized) _prefs.setBool(_keyVoiceConversationMode, v);
   }
 
   static String normalizeToolApprovalPolicy(String? value) {

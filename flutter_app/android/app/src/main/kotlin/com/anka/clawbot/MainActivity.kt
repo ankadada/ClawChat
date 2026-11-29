@@ -29,6 +29,8 @@ import android.os.Bundle
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import java.util.Locale
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -135,6 +137,9 @@ class MainActivity : FlutterActivity() {
     }
     private var pendingSpeechResult: MethodChannel.Result? = null
     private var speechRecognizer: SpeechRecognizer? = null
+    private var textToSpeech: TextToSpeech? = null
+    private var ttsReady = false
+    private var pendingTtsUtterance: Pair<String, String>? = null
     private var mediaRecorder: MediaRecorder? = null
     private var recordingPath: String? = null
     private var recordingOperationId: String? = null
@@ -1988,6 +1993,30 @@ class MainActivity : FlutterActivity() {
                         result.error("SPEECH_CANCEL_ERROR", e.message, null)
                     }
                 }
+                "speakText" -> {
+                    val rawText = call.argument<String>("text")?.trim().orEmpty()
+                    val language = call.argument<String>("language") ?: "zh-CN"
+                    if (rawText.isEmpty()) {
+                        result.success(false)
+                    } else {
+                        val bounded = rawText.take(2000)
+                        try {
+                            speakWithNativeTts(bounded, language)
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.success(false)
+                        }
+                    }
+                }
+                "stopSpeaking" -> {
+                    try {
+                        pendingTtsUtterance = null
+                        textToSpeech?.stop()
+                        result.success(true)
+                    } catch (_: Exception) {
+                        result.success(false)
+                    }
+                }
                 "shareText" -> {
                     val text = call.argument<String>("text") ?: ""
                     val subject = call.argument<String>("subject") ?: "ClawChat"
@@ -2784,6 +2813,7 @@ class MainActivity : FlutterActivity() {
             detachAgentCallbackChannel(engine)
         }
         destroySpeechRecognizer()
+        destroyTextToSpeech()
         try { pendingSpeechResult?.success("") } catch (_: Exception) {}
         pendingSpeechResult = null
         val abandonedRecordingPath = recordingPath
@@ -2802,6 +2832,50 @@ class MainActivity : FlutterActivity() {
         mediaPlaybackOperationId = null
         secureImportExecutor.shutdownNow()
         super.onDestroy()
+    }
+
+    private fun speakWithNativeTts(text: String, language: String) {
+        val locale = Locale.forLanguageTag(language.replace('_', '-'))
+        val existing = textToSpeech
+        if (existing != null && ttsReady) {
+            try { existing.language = locale } catch (_: Exception) {}
+            existing.speak(text, TextToSpeech.QUEUE_FLUSH, null, "clawchat-${System.currentTimeMillis()}")
+            return
+        }
+        pendingTtsUtterance = text to language
+        if (existing != null) return
+        textToSpeech = TextToSpeech(applicationContext) { status ->
+            if (status == TextToSpeech.SUCCESS) {
+                ttsReady = true
+                val pending = pendingTtsUtterance
+                pendingTtsUtterance = null
+                if (pending != null) {
+                    val tts = textToSpeech ?: return@TextToSpeech
+                    val pendingLocale = Locale.forLanguageTag(pending.second.replace('_', '-'))
+                    try { tts.language = pendingLocale } catch (_: Exception) {}
+                    tts.speak(
+                        pending.first,
+                        TextToSpeech.QUEUE_FLUSH,
+                        null,
+                        "clawchat-${System.currentTimeMillis()}",
+                    )
+                }
+            } else {
+                ttsReady = false
+                pendingTtsUtterance = null
+            }
+        }
+    }
+
+    private fun destroyTextToSpeech() {
+        pendingTtsUtterance = null
+        ttsReady = false
+        val tts = textToSpeech
+        textToSpeech = null
+        if (tts != null) {
+            try { tts.stop() } catch (_: Exception) {}
+            try { tts.shutdown() } catch (_: Exception) {}
+        }
     }
 
     private fun destroySpeechRecognizer() {

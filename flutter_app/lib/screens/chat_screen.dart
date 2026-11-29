@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -48,6 +49,7 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _recordingVoice = false;
   bool _transcribingVoice = false;
   bool _listeningSystemSpeech = false;
+  bool _checkedQuarantine = false;
   String? _voiceOperationId;
 
   @override
@@ -87,7 +89,47 @@ class _ChatScreenState extends State<ChatScreen> {
     if (sid != null) {
       provider.saveDraft(sid, next);
     }
+    if (provider.voiceConversationMode && !provider.isRunning) {
+      unawaited(_send(provider));
+      return;
+    }
     _inputFocus.requestFocus();
+  }
+
+  void _openPreviewTarget(ReplyPreviewTarget target) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => target.isLocalHtml
+            ? BrowserScreen(initialWorkspaceHtmlPath: target.target)
+            : BrowserScreen(initialUrl: target.target),
+      ),
+    );
+  }
+
+  void _openInAppUrl(String url) {
+    Navigator.push(
+      context,
+      MaterialPageRoute(builder: (_) => BrowserScreen(initialUrl: url)),
+    );
+  }
+
+  Future<void> _forkFromMessage(
+    ChatProvider provider,
+    String sessionId,
+    int messageIndex,
+  ) async {
+    final forked = await provider.forkSessionFromMessage(
+      sessionId,
+      messageIndex,
+    );
+    if (!mounted || forked == null) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已创建分支「${forked.title}」，原会话保持不变'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
   }
 
   void _showSttSetupHint(String message) {
@@ -283,8 +325,9 @@ class _ChatScreenState extends State<ChatScreen> {
         final profiles = provider.profiles;
         final activeProfileId = provider.activeProfile.id;
         final activeModel = provider.currentModelLabel.trim();
+        final breakdown = provider.estimateContextBreakdown();
         final cs = Theme.of(ctx).colorScheme;
-        final maxSheetHeight = MediaQuery.of(ctx).size.height * 0.72;
+        final maxSheetHeight = MediaQuery.of(ctx).size.height * 0.78;
 
         String formatTag(String format) => switch (format) {
               'codex_cli' => 'Codex CLI',
@@ -303,14 +346,17 @@ class _ChatScreenState extends State<ChatScreen> {
                 children: [
                   Row(
                     children: [
-                      Text(
-                        '切换模型',
-                        style: Theme.of(ctx)
-                            .textTheme
-                            .titleMedium
-                            ?.copyWith(fontWeight: FontWeight.w700),
+                      Expanded(
+                        child: Text(
+                          '切换模型',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(ctx)
+                              .textTheme
+                              .titleMedium
+                              ?.copyWith(fontWeight: FontWeight.w700),
+                        ),
                       ),
-                      const Spacer(),
                       TextButton.icon(
                         onPressed: () {
                           Navigator.pop(ctx);
@@ -331,6 +377,13 @@ class _ChatScreenState extends State<ChatScreen> {
                     child: ListView(
                       shrinkWrap: true,
                       children: [
+                        _ContextBreakdownCard(
+                          key: const ValueKey('model-picker-context-breakdown'),
+                          breakdown: breakdown,
+                          auxModel: provider.prefs.auxModel,
+                          fallbackModels: provider.prefs.fallbackModels,
+                        ),
+                        const SizedBox(height: 12),
                         for (var idx = 0; idx < profiles.length; idx++) ...[
                           if (idx > 0) const SizedBox(height: 10),
                           Builder(builder: (_) {
@@ -462,8 +515,27 @@ class _ChatScreenState extends State<ChatScreen> {
     return Consumer2<ChatProvider, BrowserService>(
       builder: (context, provider, browser, _) {
         _syncDraftForSession(provider);
+        if (provider.isInitialized && !_checkedQuarantine) {
+          _checkedQuarantine = true;
+          final quarantined = provider.consumeQuarantinedFiles();
+          if (quarantined.isNotEmpty) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (!mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                SnackBar(
+                  content: Text(
+                    '已自动隔离 ${quarantined.length} 个损坏的本地数据文件并安全恢复',
+                  ),
+                  duration: const Duration(seconds: 4),
+                ),
+              );
+            });
+          }
+        }
         final session = provider.currentSession;
         final messages = session?.messages ?? const <ChatMessage>[];
+        final otherAttention = provider.otherSessionsNeedingAttentionCount;
+        final otherRunning = provider.otherRunningSessionCount;
 
         return Scaffold(
           drawer: widget.showDrawerButton
@@ -473,6 +545,30 @@ class _ChatScreenState extends State<ChatScreen> {
                 )
               : null,
           appBar: AppBar(
+            automaticallyImplyLeading: false,
+            leading: widget.showDrawerButton
+                ? Builder(
+                    builder: (ctx) {
+                      final badgeCount =
+                          otherAttention > 0 ? otherAttention : otherRunning;
+                      final badgeColor = otherAttention > 0
+                          ? AppColors.statusAmber
+                          : cs.primary;
+                      return IconButton(
+                        tooltip: '会话列表',
+                        onPressed: () => Scaffold.of(ctx).openDrawer(),
+                        icon: badgeCount > 0
+                            ? Badge.count(
+                                key: const ValueKey('chat-drawer-status-badge'),
+                                count: badgeCount,
+                                backgroundColor: badgeColor,
+                                child: const Icon(Icons.menu_rounded),
+                              )
+                            : const Icon(Icons.menu_rounded),
+                      );
+                    },
+                  )
+                : null,
             titleSpacing: 4,
             title: InkWell(
               onTap: () => _openModelPicker(provider),
@@ -519,6 +615,33 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
             ),
             actions: [
+              IconButton(
+                key: const ValueKey('chat-voice-conversation-toggle'),
+                tooltip: provider.voiceConversationMode
+                    ? '关闭语音对话模式'
+                    : '开启语音对话模式（识别自动发送并离线朗读）',
+                onPressed: () {
+                  final next = !provider.voiceConversationMode;
+                  provider.setVoiceConversationMode(next);
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        next
+                            ? '已开启语音对话模式：语音自动发送，回复离线朗读'
+                            : '已关闭语音对话模式',
+                      ),
+                      duration: const Duration(seconds: 2),
+                    ),
+                  );
+                },
+                icon: Icon(
+                  provider.voiceConversationMode
+                      ? Icons.record_voice_over_rounded
+                      : Icons.record_voice_over_outlined,
+                  size: 20,
+                  color: provider.voiceConversationMode ? cs.primary : null,
+                ),
+              ),
               if (browser.hasSession)
                 IconButton(
                   tooltip: browser.isLoading ? '浏览器加载中' : '查看内置浏览器',
@@ -560,6 +683,44 @@ class _ChatScreenState extends State<ChatScreen> {
           body: Column(
             children: [
               const AgentStatusBar(),
+              if (provider.isSpeaking)
+                Container(
+                  key: const ValueKey('chat-stop-speaking-pill'),
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 6,
+                  ),
+                  color: cs.primary.withValues(alpha: 0.10),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.volume_up_rounded,
+                        size: 16,
+                        color: cs.primary,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          '正在离线朗读回复…',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            color: cs.primary,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                      TextButton(
+                        onPressed: provider.stopSpeaking,
+                        style: TextButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        ),
+                        child: const Text('停止朗读'),
+                      ),
+                    ],
+                  ),
+                ),
               Expanded(
                 child: messages.isEmpty && !provider.isRunning
                     ? _buildEmptyState(context, provider, cs)
@@ -568,7 +729,17 @@ class _ChatScreenState extends State<ChatScreen> {
               if (provider.pendingApproval != null)
                 _ToolApprovalBanner(
                   approval: provider.pendingApproval!,
-                  onRespond: provider.respondToToolApproval,
+                  onRespond: (
+                    approved, {
+                    bool allowForSession = false,
+                    bool allowBashPrefix = false,
+                  }) {
+                    provider.respondToToolApproval(
+                      approved,
+                      allowForSession: allowForSession,
+                      allowBashPrefix: allowBashPrefix,
+                    );
+                  },
                 ),
               _buildComposer(context, provider, cs),
             ],
@@ -779,20 +950,24 @@ class _ChatScreenState extends State<ChatScreen> {
       }
     }
 
-    // Filter out pure tool_result user carrier messages (already shown on ToolCallCard).
-    final visible = messages.where((m) {
+    // Filter out pure tool_result user carrier messages (already shown on
+    // ToolCallCard) while preserving each message's real index for forking.
+    final visible = <({ChatMessage message, int originalIndex})>[];
+    for (var i = 0; i < messages.length; i++) {
+      final m = messages[i];
       if (m.role == 'user' &&
           m.content.isNotEmpty &&
           m.content.every((c) => c is ToolResultContent)) {
-        return false;
+        continue;
       }
-      return true;
-    }).toList();
+      visible.add((message: m, originalIndex: i));
+    }
 
     final showStreamingBubble = provider.isRunning &&
         (provider.streamingText.isNotEmpty ||
             provider.streamingReasoning.isNotEmpty ||
             provider.activeToolName != null);
+    final sessionId = provider.currentSessionId;
 
     return ListView.builder(
       controller: _scrollController,
@@ -802,14 +977,24 @@ class _ChatScreenState extends State<ChatScreen> {
         if (index == visible.length) {
           return _buildStreamingBubble(context, provider);
         }
-        final msg = visible[index];
+        final entry = visible[index];
+        final msg = entry.message;
         final isLastAssistant =
             msg.role == 'assistant' && index == visible.length - 1;
         return _MessageBubble(
           message: msg,
+          originalIndex: entry.originalIndex,
           toolOutputs: toolOutputs,
           showRegenerate: isLastAssistant && !provider.isRunning,
           onRegenerate: provider.regenerateLastResponse,
+          onFork: (sessionId != null && !msg.isSystemNotice && !provider.isRunning)
+              ? () => _forkFromMessage(provider, sessionId, entry.originalIndex)
+              : null,
+          onSpeak: (msg.role == 'assistant' && !msg.isSystemNotice)
+              ? (text) => provider.speakAssistantText(text)
+              : null,
+          onOpenPreviewTarget: _openPreviewTarget,
+          onOpenInAppUrl: _openInAppUrl,
           onOpenBrowser: () {
             Navigator.push(
               context,
@@ -1138,17 +1323,27 @@ class _ChatScreenState extends State<ChatScreen> {
 class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
     required this.message,
+    required this.originalIndex,
     required this.toolOutputs,
     required this.showRegenerate,
     required this.onRegenerate,
     required this.onOpenBrowser,
+    this.onFork,
+    this.onSpeak,
+    this.onOpenPreviewTarget,
+    this.onOpenInAppUrl,
   });
 
   final ChatMessage message;
+  final int originalIndex;
   final Map<String, String> toolOutputs;
   final bool showRegenerate;
   final VoidCallback onRegenerate;
   final VoidCallback onOpenBrowser;
+  final VoidCallback? onFork;
+  final ValueChanged<String>? onSpeak;
+  final ValueChanged<ReplyPreviewTarget>? onOpenPreviewTarget;
+  final ValueChanged<String>? onOpenInAppUrl;
 
   @override
   Widget build(BuildContext context) {
@@ -1261,6 +1456,7 @@ class _MessageBubble extends StatelessWidget {
             SelectionArea(
               child: StreamingText(
                 text: bodyText,
+                onOpenInAppUrl: onOpenInAppUrl,
                 onOpenFullResponse: () {
                   Navigator.push(
                     context,
@@ -1271,10 +1467,45 @@ class _MessageBubble extends StatelessWidget {
                 },
               ),
             ),
+          if (bodyText.isNotEmpty && onOpenPreviewTarget != null)
+            Builder(builder: (_) {
+              final targets = extractReplyPreviewTargets(bodyText);
+              if (targets.isEmpty) return const SizedBox.shrink();
+              return Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final target in targets)
+                      ActionChip(
+                        key: ValueKey('reply-preview-chip-${target.label}'),
+                        visualDensity: VisualDensity.compact,
+                        avatar: Icon(
+                          target.isLocalHtml
+                              ? Icons.preview_rounded
+                              : Icons.open_in_browser_rounded,
+                          size: 16,
+                          color: theme.colorScheme.primary,
+                        ),
+                        label: Text(
+                          target.isLocalHtml
+                              ? '预览 ${target.label}'
+                              : '打开 ${target.label}',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        onPressed: () => onOpenPreviewTarget!(target),
+                      ),
+                  ],
+                ),
+              );
+            }),
           if (bodyText.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(top: 6),
-              child: Row(
+              child: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 0,
                 children: [
                   IconButton(
                     tooltip: '复制',
@@ -1290,6 +1521,22 @@ class _MessageBubble extends StatelessWidget {
                       );
                     },
                   ),
+                  if (onSpeak != null)
+                    IconButton(
+                      key: ValueKey('speak-message-$originalIndex'),
+                      tooltip: '离线朗读',
+                      icon: const Icon(Icons.volume_up_outlined, size: 16),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => onSpeak!(bodyText),
+                    ),
+                  if (onFork != null)
+                    IconButton(
+                      key: ValueKey('fork-message-$originalIndex'),
+                      tooltip: '从此处分支',
+                      icon: const Icon(Icons.call_split_rounded, size: 16),
+                      visualDensity: VisualDensity.compact,
+                      onPressed: onFork,
+                    ),
                   if (showRegenerate)
                     IconButton(
                       tooltip: '重新生成',
@@ -1508,7 +1755,11 @@ class _ToolApprovalBanner extends StatelessWidget {
   });
 
   final PendingToolApproval approval;
-  final void Function(bool approved, {bool allowForSession}) onRespond;
+  final void Function(
+    bool approved, {
+    bool allowForSession,
+    bool allowBashPrefix,
+  }) onRespond;
 
   @override
   Widget build(BuildContext context) {
@@ -1518,6 +1769,11 @@ class _ToolApprovalBanner extends StatelessWidget {
     final prettyArgs = const JsonEncoder.withIndent('  ')
         .convert(approval.arguments);
     final allowSessionOption = approval.toolName != 'phone_send';
+    final safeBashPrefix = approval.toolName == 'bash'
+        ? ToolPolicy.extractSafeBashPrefix(
+            approval.arguments['command']?.toString() ?? '',
+          )
+        : null;
 
     return Container(
       margin: const EdgeInsets.fromLTRB(12, 4, 12, 6),
@@ -1579,12 +1835,176 @@ class _ToolApprovalBanner extends StatelessWidget {
                   onPressed: () => onRespond(true, allowForSession: true),
                   child: const Text('本会话允许'),
                 ),
+              if (safeBashPrefix != null)
+                OutlinedButton.icon(
+                  key: const ValueKey('approval-allow-prefix-button'),
+                  onPressed: () => onRespond(true, allowBashPrefix: true),
+                  icon: const Icon(Icons.bolt_rounded, size: 16),
+                  label: Text('始终允许 $safeBashPrefix'),
+                ),
               OutlinedButton(
                 onPressed: () => onRespond(false),
                 child: const Text('拒绝'),
               ),
             ],
           ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ContextBreakdownCard extends StatelessWidget {
+  const _ContextBreakdownCard({
+    super.key,
+    required this.breakdown,
+    this.auxModel,
+    this.fallbackModels = const [],
+  });
+
+  final ContextBreakdown breakdown;
+  final String? auxModel;
+  final List<String> fallbackModels;
+
+  String _fmt(int tokens) {
+    if (tokens >= 1000) {
+      return '${(tokens / 1000).toStringAsFixed(tokens >= 10000 ? 0 : 1)}k';
+    }
+    return '$tokens';
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final total = breakdown.estimatedTotalTokens;
+    final segments = <(String, int, Color)>[
+      ('系统', breakdown.systemPromptTokens, cs.primary),
+      ('技能', breakdown.skillsCatalogTokens, Colors.teal),
+      ('工具', breakdown.toolDefinitionsTokens, AppColors.statusAmber),
+      ('对话', breakdown.conversationTokens, Colors.indigoAccent),
+      ('结果', breakdown.toolResultsTokens, Colors.deepPurpleAccent),
+    ];
+    final cachePct = breakdown.cacheHitPercent;
+    final hasAuxOrFallback =
+        (auxModel != null && auxModel!.trim().isNotEmpty) ||
+            fallbackModels.isNotEmpty;
+
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(AppRadii.m),
+        border: Border.all(color: cs.outlineVariant),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.donut_large_rounded, size: 16, color: cs.primary),
+              const SizedBox(width: 6),
+              const Expanded(
+                child: Text(
+                  '当前会话上下文构成',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                '约 ${_fmt(total)} / ${_fmt(breakdown.budgetTokens)} tok',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  color: AppColors.mutedText,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(999),
+            child: Container(
+              height: 7,
+              color: cs.surfaceContainerHighest,
+              child: total <= 0
+                  ? null
+                  : Row(
+                      children: [
+                        for (final seg in segments)
+                          if (seg.$2 > 0)
+                            Expanded(
+                              flex: seg.$2,
+                              child: Container(color: seg.$3),
+                            ),
+                      ],
+                    ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 10,
+            runSpacing: 4,
+            children: [
+              for (final seg in segments)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: seg.$3,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      '${seg.$1} ${_fmt(seg.$2)}',
+                      style: const TextStyle(
+                        fontSize: 11,
+                        color: AppColors.mutedText,
+                      ),
+                    ),
+                  ],
+                ),
+            ],
+          ),
+          if (cachePct != null) ...[
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: AppColors.statusGreen.withValues(alpha: 0.12),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Text(
+                'Prompt Cache 命中 $cachePct%（上次输入 ${breakdown.lastInputTokens ?? 0} tok）',
+                style: const TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.statusGreen,
+                ),
+              ),
+            ),
+          ],
+          if (hasAuxOrFallback) ...[
+            const SizedBox(height: 6),
+            Text(
+              [
+                if (auxModel != null && auxModel!.trim().isNotEmpty)
+                  '辅助模型：${auxModel!.trim()}',
+                if (fallbackModels.isNotEmpty)
+                  '备用：${fallbackModels.join(' → ')}',
+              ].join(' · '),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 11,
+                color: AppColors.mutedText,
+              ),
+            ),
+          ],
         ],
       ),
     );

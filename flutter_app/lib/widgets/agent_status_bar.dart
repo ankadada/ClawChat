@@ -34,9 +34,11 @@ class AgentStatusBar extends StatelessWidget {
             ),
           AgentStatus.tooling => (
               Icons.build,
-              activeToolName == null
-                  ? AppStrings.statusTooling
-                  : AppStrings.toolExecuting(activeToolName),
+              provider.activeToolBackgrounded
+                  ? '${activeToolName ?? '命令'} 后台持续运行中，可切会话继续操作'
+                  : (activeToolName == null
+                      ? AppStrings.statusTooling
+                      : AppStrings.toolExecuting(activeToolName)),
               AppColors.statusAmber,
             ),
           AgentStatus.error => (
@@ -174,6 +176,8 @@ class AgentStatusBar extends StatelessWidget {
   String? _activeToolName(ChatProvider provider) {
     final pendingTool = provider.pendingApproval?.toolName;
     if (pendingTool != null && pendingTool.isNotEmpty) return pendingTool;
+    final active = provider.activeToolName;
+    if (active != null && active.isNotEmpty) return active;
 
     final messages = provider.currentSession?.messages;
     if (messages == null) return null;

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:clawchat/app.dart';
@@ -9,11 +10,16 @@ import 'package:clawchat/screens/chat_screen.dart';
 import 'package:clawchat/screens/chat_sessions_screen.dart';
 import 'package:clawchat/screens/model_api_settings_screen.dart';
 import 'package:clawchat/screens/settings_screen.dart';
+import 'package:clawchat/services/agent_service.dart';
 import 'package:clawchat/services/browser_service.dart';
 import 'package:clawchat/services/codex_cli_service.dart';
+import 'package:clawchat/services/codex_tool_bridge.dart';
 import 'package:clawchat/services/draft_store.dart';
+import 'package:clawchat/services/memory_service.dart';
+import 'package:clawchat/services/memory_trust_store.dart';
 import 'package:clawchat/services/preferences_service.dart';
 import 'package:clawchat/services/skill_service.dart';
+import 'package:clawchat/services/tools/tool_policy.dart';
 import 'package:clawchat/widgets/claw_brand_mark.dart';
 import 'package:clawchat/widgets/code_block.dart';
 import 'package:clawchat/widgets/tool_call_card.dart';
@@ -801,9 +807,19 @@ void main() {
       '',
     );
     await tester.tap(find.byKey(const ValueKey('import-skill-save-button')));
-    await tester.runAsync(
-      () => Future<void>.delayed(const Duration(milliseconds: 80)),
-    );
+    for (var i = 0;
+        i < 60 &&
+            (!provider.skills.any((s) => s.id == 'my-skill') ||
+                find
+                    .byKey(const ValueKey('import-skill-save-button'))
+                    .evaluate()
+                    .isNotEmpty);
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 5)),
+      );
+      await tester.pumpAndSettle();
+    }
     await tester.pumpAndSettle();
 
     expect(provider.skills.any((s) => s.id == 'my-skill'), isTrue);
@@ -865,4 +881,331 @@ void main() {
     expect(find.text('去配置'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('ChatSessionsScreen groups sessions into 需要你 / 运行中 / 最近 with inline approve and stop actions', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(290.0, 792.0);
+    final runningController = StreamController<AgentEvent>();
+    final provider = (await tester.runAsync(() async {
+      final p = ChatProvider(
+        draftStore: DraftStore(storage: _MemDraftStorage()),
+        skillService: SkillService(
+          userSkillsDirProvider: () async =>
+              Directory('${tempDir.path}/skills')..createSync(recursive: true),
+          extraScanDirsProvider: () async => const [],
+          assetLoader: (_) async => throw StateError('skip'),
+        ),
+        codexRunnerFactory: () => _HoldCodexRunner(runningController),
+      );
+      await p.init();
+      await p.prefs.updateActiveProfile(
+        p.activeProfile.copyWith(
+          apiFormat: ProviderProfile.codexCliFormat,
+          apiKey: '',
+          baseUrl: '',
+        ),
+      );
+      return p;
+    }))!;
+    addTearDown(() {
+      if (!runningController.isClosed) runningController.close();
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      provider.dispose();
+    });
+
+    final sApprove = provider.currentSession!;
+    await tester.runAsync(() => provider.renameSession(sApprove.id, '待审批任务'));
+    final sRun = (await tester.runAsync(() => provider.createNewSession(reuseEmpty: false)))!;
+    await tester.runAsync(() => provider.renameSession(sRun.id, '后台编译'));
+    final sRecent = (await tester.runAsync(() => provider.createNewSession(reuseEmpty: false)))!;
+    await tester.runAsync(() => provider.renameSession(sRecent.id, '日常问答'));
+
+    // Trigger pending approval on sApprove and running stream on sRun.
+    final approvalFuture = provider.requestToolApprovalForTesting(
+      const ToolApprovalRequest(
+        toolName: 'bash',
+        arguments: {'command': 'git status'},
+        risk: ToolRisk.dangerous,
+        operationId: 'op-sidebar-1',
+      ),
+      sessionId: sApprove.id,
+      sessionTitle: '待审批任务',
+    );
+    provider.selectSession(sRun.id);
+    unawaited(provider.sendMessage('编译项目'));
+    for (var i = 0; i < 20 && !provider.isSessionRunning(sRun.id); i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 15)),
+      );
+      await tester.pump();
+    }
+
+    await tester.pumpWidget(
+      wrapWithProviders(
+        provider,
+        const Scaffold(body: ChatSessionsScreen(embedded: true)),
+      ),
+    );
+    await tester.pump();
+
+    expect(find.byKey(const ValueKey('sessions-group-needs-you')), findsOneWidget);
+    expect(find.byKey(const ValueKey('sessions-group-running')), findsOneWidget);
+    expect(find.byKey(const ValueKey('sessions-group-recent')), findsOneWidget);
+    expect(find.byKey(ValueKey('sidebar-approve-${sApprove.id}')), findsOneWidget);
+    expect(find.byKey(ValueKey('sidebar-stop-${sRun.id}')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // Inline approve resolves pending approval directly from sidebar.
+    await tester.tap(find.byKey(ValueKey('sidebar-approve-${sApprove.id}')));
+    await tester.pump();
+    expect(await approvalFuture, isTrue);
+    expect(provider.pendingApprovalForSession(sApprove.id), isNull);
+
+    // Inline stop cancels running session directly from sidebar.
+    await tester.tap(find.byKey(ValueKey('sidebar-stop-${sRun.id}')));
+    await tester.pump();
+    expect(provider.isSessionRunning(sRun.id), isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ChatScreen supports context breakdown, HTML/localhost preview chips, message fork, voice toggle, and bash allow-prefix', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      provider.dispose();
+    });
+
+    final session = provider.currentSession!;
+    session.title = '前端调试';
+    session.messages.addAll([
+      ChatMessage(role: 'user', content: [TextContent('生成报告并起服务')]),
+      ChatMessage(
+        role: 'assistant',
+        content: [
+          TextContent(
+            '已生成 /root/workspace/report.html ，服务已启动在 http://localhost:8080/app',
+          ),
+        ],
+        inputTokens: 2000,
+        outputTokens: 300,
+        cacheReadInputTokens: 1600,
+      ),
+    ]);
+
+    await tester.pumpWidget(wrapWithProviders(provider, const ChatScreen()));
+    await tester.pumpAndSettle();
+
+    // One-tap preview chips for local HTML and localhost URL appear cleanly.
+    expect(find.text('预览 report.html'), findsOneWidget);
+    expect(find.text('打开 localhost:8080/app'), findsOneWidget);
+
+    // Toggle voice conversation mode from AppBar.
+    await tester.tap(find.byKey(const ValueKey('chat-voice-conversation-toggle')));
+    await tester.pumpAndSettle();
+    expect(provider.voiceConversationMode, isTrue);
+
+    // Open model picker and check context composition + Prompt Cache hit %.
+    await tester.tap(find.text(provider.currentModelLabel));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('model-picker-context-breakdown')), findsOneWidget);
+    expect(find.textContaining('Prompt Cache 命中 80%'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    Navigator.of(tester.element(find.byKey(const ValueKey('model-picker-context-breakdown')))).pop();
+    await tester.pumpAndSettle();
+
+    // Fork from assistant turn creates an independent branch session.
+    final forkBtn = find.byKey(const ValueKey('fork-message-1'));
+    await tester.ensureVisible(forkBtn);
+    await tester.tap(forkBtn);
+    await tester.pumpAndSettle();
+    expect(provider.sessions, hasLength(2));
+    expect(provider.currentSession!.title, '前端调试 (分支)');
+    expect(provider.currentSession!.parentSessionId, session.id);
+
+    // Tool approval banner for safe bash command offers "始终允许 git".
+    final approvalFuture = provider.requestToolApprovalForTesting(
+      const ToolApprovalRequest(
+        toolName: 'bash',
+        arguments: {'command': 'git status -sb'},
+        risk: ToolRisk.dangerous,
+        operationId: 'op-git-1',
+      ),
+      sessionId: provider.currentSessionId,
+    );
+    await tester.pumpAndSettle();
+    final allowPrefixBtn = find.byKey(const ValueKey('approval-allow-prefix-button'));
+    expect(allowPrefixBtn, findsOneWidget);
+    expect(find.text('始终允许 git'), findsOneWidget);
+    await tester.tap(allowPrefixBtn);
+    await tester.pumpAndSettle();
+    expect(await approvalFuture, isTrue);
+    expect(provider.bashCommandAllowPrefixes, contains('git'));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('SettingsScreen manages bash allow prefixes and local memories with undo on 353dp screen', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    const nativeChannel = MethodChannel('com.anka.clawbot/native');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final virtualFiles = <String, String>{};
+    messenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      final args = Map<String, dynamic>.from(call.arguments as Map? ?? {});
+      switch (call.method) {
+        case 'readRootfsFile':
+          return virtualFiles[args['path']?.toString()];
+        case 'writeRootfsFile':
+          virtualFiles[args['path'].toString()] = args['content'].toString();
+          return true;
+        case 'deleteRootfsFile':
+          virtualFiles.remove(args['path']?.toString());
+          return true;
+      }
+      return null;
+    });
+    MemoryService.resetForTesting();
+    MemoryService.setTrustStoreForTesting(_MemTrustStore());
+
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(nativeChannel, null);
+      MemoryService.resetForTesting();
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      provider.dispose();
+    });
+
+    await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
+    await tester.pumpAndSettle();
+
+    // 1) Manage allowed bash prefixes.
+    final prefixEntry = find.byKey(const ValueKey('settings-bash-allow-prefixes-entry'));
+    await tester.scrollUntilVisible(
+      prefixEntry,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(prefixEntry);
+    await tester.pumpAndSettle();
+    await tester.tap(prefixEntry);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(find.byKey(const ValueKey('bash-prefix-input')), 'pytest');
+    await tester.tap(find.byKey(const ValueKey('bash-prefix-add-button')));
+    await tester.pumpAndSettle();
+    expect(provider.bashCommandAllowPrefixes, contains('pytest'));
+    expect(find.byKey(const ValueKey('allowed-bash-prefix-pytest')), findsOneWidget);
+    Navigator.of(tester.element(find.byKey(const ValueKey('bash-prefix-input')))).pop();
+    await tester.pumpAndSettle();
+
+    // 2) Manage local memories (add -> delete -> undo).
+    final memEntry = find.byKey(const ValueKey('settings-memory-manager-entry'));
+    await tester.scrollUntilVisible(
+      memEntry,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(memEntry);
+    await tester.pumpAndSettle();
+    await tester.tap(memEntry);
+    await tester.pumpAndSettle();
+
+    await tester.enterText(
+      find.byKey(const ValueKey('memory-manager-input')),
+      '喜欢简洁的中文回答',
+    );
+    await tester.tap(find.byKey(const ValueKey('memory-manager-add-button')));
+    await tester.pumpAndSettle();
+    expect(find.text('喜欢简洁的中文回答'), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('memory-delete-0')));
+    await tester.pumpAndSettle();
+    expect(find.text('喜欢简洁的中文回答'), findsNothing);
+    expect(find.byKey(const ValueKey('memory-manager-undo-button')), findsOneWidget);
+
+    await tester.tap(find.byKey(const ValueKey('memory-manager-undo-button')));
+    await tester.pumpAndSettle();
+    expect(find.text('喜欢简洁的中文回答'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('ModelApiSettingsScreen configures auxModel and fallbackModels without overflow on 353dp screen', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      provider.dispose();
+    });
+
+    await tester.pumpWidget(
+      wrapWithProviders(provider, const ModelApiSettingsScreen()),
+    );
+    await tester.pumpAndSettle();
+
+    final auxField = find.byKey(const ValueKey('aux-model-field'));
+    await tester.scrollUntilVisible(
+      auxField,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.enterText(auxField, 'gpt-4o-mini');
+    await tester.enterText(
+      find.byKey(const ValueKey('fallback-models-field')),
+      'deepseek-chat, claude-3-5-haiku',
+    );
+    await tester.pump(const Duration(milliseconds: 600));
+    await tester.pumpAndSettle();
+
+    expect(provider.prefs.auxModel, 'gpt-4o-mini');
+    expect(
+      provider.prefs.fallbackModels,
+      ['deepseek-chat', 'claude-3-5-haiku'],
+    );
+    expect(tester.takeException(), isNull);
+  });
+}
+
+class _HoldCodexRunner extends CodexCliRunner {
+  _HoldCodexRunner(this._controller);
+  final StreamController<AgentEvent> _controller;
+
+  @override
+  Stream<AgentEvent> run({
+    required String prompt,
+    required String model,
+    required String apiKey,
+    String baseUrl = '',
+    int thinkingBudget = 0,
+    String cwd = '/root/workspace',
+    String? threadId,
+    Map<String, String> envVars = const {},
+    CodexToolBridge? toolBridge,
+    void Function(String threadId)? onThreadId,
+  }) =>
+      _controller.stream;
+
+  @override
+  void cancel() {
+    if (!_controller.isClosed) _controller.close();
+  }
+}
+
+class _MemTrustStore implements MemoryTrustStore {
+  String? _data;
+
+  @override
+  Future<String?> read() async => _data;
+
+  @override
+  Future<void> write(String content) async => _data = content;
+
+  @override
+  Future<void> deleteLegacy() async {}
 }

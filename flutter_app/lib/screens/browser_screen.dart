@@ -13,9 +13,11 @@ class BrowserScreen extends StatefulWidget {
   const BrowserScreen({
     super.key,
     this.initialUrl,
+    this.initialWorkspaceHtmlPath,
   });
 
   final String? initialUrl;
+  final String? initialWorkspaceHtmlPath;
 
   @override
   State<BrowserScreen> createState() => _BrowserScreenState();
@@ -29,10 +31,19 @@ class _BrowserScreenState extends State<BrowserScreen> {
   void initState() {
     super.initState();
     final browser = context.read<BrowserService>();
-    _urlController = TextEditingController(
-      text: widget.initialUrl ?? browser.currentUrl,
-    );
-    if (widget.initialUrl != null &&
+    final initialDisplay = widget.initialWorkspaceHtmlPath != null
+        ? 'workspace://${widget.initialWorkspaceHtmlPath}'
+        : (widget.initialUrl ?? browser.currentUrl);
+    _urlController = TextEditingController(text: initialDisplay);
+    if (widget.initialWorkspaceHtmlPath != null &&
+        widget.initialWorkspaceHtmlPath!.isNotEmpty) {
+      browser.openWorkspaceHtml(widget.initialWorkspaceHtmlPath!).then((res) {
+        if (!mounted || res['ok'] == true) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(res['error']?.toString() ?? '无法预览 HTML 文件')),
+        );
+      });
+    } else if (widget.initialUrl != null &&
         widget.initialUrl!.isNotEmpty &&
         browser.currentUrl != widget.initialUrl) {
       browser.open(widget.initialUrl!);

@@ -1,18 +1,85 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:clawchat/constants.dart';
+import 'package:clawchat/models/chat_models.dart';
 import 'package:clawchat/models/provider_profile.dart';
 import 'package:clawchat/providers/chat_provider.dart';
 import 'package:clawchat/services/agent_service.dart';
 import 'package:clawchat/services/codex_cli_service.dart';
 import 'package:clawchat/services/codex_tool_bridge.dart';
 import 'package:clawchat/services/draft_store.dart';
+import 'package:clawchat/services/llm_service.dart';
 import 'package:clawchat/services/preferences_service.dart';
+import 'package:clawchat/services/provider_error_classifier.dart';
 import 'package:clawchat/services/skill_service.dart';
 import 'package:clawchat/services/tools/tool_policy.dart';
+import 'package:clawchat/services/tools/tool_registry.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+
+class _ControllableCodexRunner extends CodexCliRunner {
+  _ControllableCodexRunner(this._controller);
+
+  final StreamController<AgentEvent> _controller;
+  bool cancelled = false;
+
+  @override
+  Stream<AgentEvent> run({
+    required String prompt,
+    required String model,
+    required String apiKey,
+    String baseUrl = '',
+    int thinkingBudget = 0,
+    String cwd = '/root/workspace',
+    String? threadId,
+    Map<String, String> envVars = const {},
+    CodexToolBridge? toolBridge,
+    void Function(String threadId)? onThreadId,
+  }) =>
+      _controller.stream;
+
+  @override
+  void cancel() {
+    cancelled = true;
+    if (!_controller.isClosed) {
+      _controller.close();
+    }
+  }
+}
+
+class _FakeLlmService extends LlmService {
+  _FakeLlmService(
+    super.config, {
+    required this.onStream,
+    this.onChat,
+  });
+
+  final Stream<StreamEvent> Function(LlmConfig config) onStream;
+  final Future<LlmResponse> Function(LlmConfig config)? onChat;
+
+  @override
+  Stream<StreamEvent> chatStream({
+    required String system,
+    required List<Map<String, dynamic>> messages,
+    required List<ToolDefinition> tools,
+  }) =>
+      onStream(config);
+
+  @override
+  Future<LlmResponse> chat({
+    required String system,
+    required List<Map<String, dynamic>> messages,
+    required List<ToolDefinition> tools,
+  }) async {
+    if (onChat != null) return onChat!(config);
+    return const LlmResponse(
+      stopReason: 'end_turn',
+      content: [ContentBlock(type: 'text', text: '智能会话标题')],
+    );
+  }
+}
 
 class _FakeCodexRunner extends CodexCliRunner {
   _FakeCodexRunner(this._events);
@@ -476,6 +543,345 @@ void main() {
     expect(await secondFuture, isFalse);
     expect(
       nativeCalls.where((c) => c.method == 'clearToolApprovalNotification'),
+      hasLength(1),
+    );
+  });
+
+  test('supports multi-session concurrent runs, isolated cancellation, per-session approval, and concurrency cap', () async {
+    final controllers = <StreamController<AgentEvent>>[];
+    final provider = ChatProvider(
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      codexRunnerFactory: () {
+        final c = StreamController<AgentEvent>();
+        controllers.add(c);
+        return _ControllableCodexRunner(c);
+      },
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    provider.prefs.maxConcurrentAgents = 2;
+    await provider.prefs.updateActiveProfile(
+      provider.activeProfile.copyWith(
+        apiFormat: ProviderProfile.codexCliFormat,
+        apiKey: '',
+        baseUrl: '',
+      ),
+    );
+
+    final sessionA = provider.currentSession!;
+    await provider.renameSession(sessionA.id, '任务 A');
+    final sessionB = await provider.createNewSession(reuseEmpty: false);
+    await provider.renameSession(sessionB.id, '任务 B');
+    final sessionC = await provider.createNewSession(reuseEmpty: false);
+    await provider.renameSession(sessionC.id, '任务 C');
+
+    provider.selectSession(sessionA.id);
+    final runA = provider.sendMessage('执行 A');
+    for (var i = 0; i < 20 && !provider.isSessionRunning(sessionA.id); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+
+    provider.selectSession(sessionB.id);
+    final runB = provider.sendMessage('执行 B');
+    for (var i = 0; i < 20 && !provider.isSessionRunning(sessionB.id); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+
+    expect(provider.runningSessionCount, 2);
+    expect(provider.isSessionRunning(sessionA.id), isTrue);
+    expect(provider.isSessionRunning(sessionB.id), isTrue);
+    expect(provider.otherRunningSessionCount, 1);
+
+    // Third concurrent session hits concurrency cap cleanly without disturbing A/B.
+    provider.selectSession(sessionC.id);
+    await provider.sendMessage('执行 C');
+    expect(provider.statusForSession(sessionC.id), AgentStatus.error);
+    expect(provider.errorForSession(sessionC.id), contains('上限 2'));
+
+    // Pending approval on session A shows as needing attention while viewing B.
+    provider.selectSession(sessionB.id);
+    final approvalFuture = provider.requestToolApprovalForTesting(
+      const ToolApprovalRequest(
+        toolName: 'bash',
+        arguments: {'command': 'git status'},
+        risk: ToolRisk.dangerous,
+        operationId: 'op-a-1',
+      ),
+      sessionId: sessionA.id,
+      sessionTitle: '任务 A',
+    );
+    await Future<void>.delayed(Duration.zero);
+    // Both sessionA (pending approval) and sessionC (concurrency-cap error) need attention while viewing B.
+    expect(provider.otherSessionsNeedingAttentionCount, 2);
+    expect(provider.pendingApproval, isNull); // Viewing session B
+    expect(provider.pendingApprovalForSession(sessionA.id), isNotNull);
+
+    provider.respondToToolApproval(
+      true,
+      sessionId: sessionA.id,
+      allowBashPrefix: true,
+    );
+    expect(await approvalFuture, isTrue);
+    expect(provider.bashCommandAllowPrefixes, contains('git'));
+
+    // Cancelling A keeps B running independently.
+    provider.cancelAgent(sessionId: sessionA.id);
+    await runA;
+    expect(provider.isSessionRunning(sessionA.id), isFalse);
+    expect(provider.isSessionRunning(sessionB.id), isTrue);
+
+    controllers[1].add(AgentTextDelta('B 完成'));
+    controllers[1].add(AgentComplete('B 完成'));
+    await controllers[1].close();
+    await runB;
+    expect(provider.isSessionRunning(sessionB.id), isFalse);
+    expect(sessionB.messages.last.textContent, 'B 完成');
+  });
+
+  test('marks long-running tool as backgrounded after threshold and clears on completion', () async {
+    final controller = StreamController<AgentEvent>();
+    final provider = ChatProvider(
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      codexRunnerFactory: () => _ControllableCodexRunner(controller),
+      longCommandThreshold: const Duration(milliseconds: 35),
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(
+      provider.activeProfile.copyWith(
+        apiFormat: ProviderProfile.codexCliFormat,
+        apiKey: '',
+        baseUrl: '',
+      ),
+    );
+
+    final runFuture = provider.sendMessage('跑长命令');
+    await Future<void>.delayed(Duration.zero);
+
+    controller.add(AgentToolStart(
+      'tu-long',
+      'bash',
+      const {'command': 'sleep 30'},
+      operationId: 'op-long',
+    ));
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+    expect(provider.activeToolBackgrounded, isFalse);
+
+    await Future<void>.delayed(const Duration(milliseconds: 45));
+    expect(provider.activeToolBackgrounded, isTrue);
+
+    controller.add(AgentToolDone('tu-long', 'done', operationId: 'op-long'));
+    controller.add(AgentTextDelta('全部完成'));
+    controller.add(AgentComplete('全部完成'));
+    await controller.close();
+    await runFuture;
+    expect(provider.activeToolBackgrounded, isFalse);
+  });
+
+  test('automatically switches to fallback model on 429 and auto-titles via aux model without overwriting manual rename', () async {
+    final triedModels = <String>[];
+    final auxModelsUsed = <String>[];
+    final provider = ChatProvider(
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      llmFactory: (config) => _FakeLlmService(
+        config,
+        onStream: (cfg) async* {
+          triedModels.add(cfg.model);
+          if (cfg.model == 'primary-model') {
+            yield StreamError('HTTP 429: rate limit exceeded');
+            return;
+          }
+          yield TextDelta('备用模型回答成功');
+          yield StreamDone(const LlmResponse(
+            stopReason: 'end_turn',
+            content: [ContentBlock(type: 'text', text: '备用模型回答成功')],
+            usage: LlmUsage(
+              inputTokens: 1000,
+              outputTokens: 120,
+              cacheReadInputTokens: 750,
+            ),
+          ));
+        },
+        onChat: (cfg) async {
+          auxModelsUsed.add(cfg.model);
+          return const LlmResponse(
+            stopReason: 'end_turn',
+            content: [ContentBlock(type: 'text', text: '备用切换测试标题')],
+          );
+        },
+      ),
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(
+      provider.activeProfile.copyWith(
+        apiFormat: ProviderProfile.openaiFormat,
+        apiKey: 'sk-test-fallback',
+        baseUrl: 'https://api.example/v1',
+        model: 'primary-model',
+      ),
+    );
+    provider.prefs.fallbackModels = ['backup-model'];
+    provider.prefs.auxModel = 'mini-aux-model';
+
+    expect(
+      ChatProvider.resolveModelCandidates('primary-model', ['backup-model', 'primary-model']),
+      ['primary-model', 'backup-model'],
+    );
+    expect(ChatProvider.isFallbackEligibleError(ProviderErrorKind.rateLimited), isTrue);
+    expect(ChatProvider.isFallbackEligibleError(ProviderErrorKind.unauthorized), isFalse);
+
+    await provider.sendMessage('测试备用模型');
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+
+    expect(triedModels, ['primary-model', 'backup-model']);
+    expect(auxModelsUsed, ['mini-aux-model']);
+    expect(provider.currentSession!.title, '备用切换测试标题');
+    expect(
+      provider.currentSession!.messages.any(
+        (m) => m.isSystemNotice && m.textContent.contains('自动切换备用模型 backup-model'),
+      ),
+      isTrue,
+    );
+    expect(provider.currentSession!.messages.last.textContent, '备用模型回答成功');
+
+    // Context breakdown calculates real cache hit % from last assistant reply.
+    final breakdown = provider.estimateContextBreakdown();
+    expect(breakdown.systemPromptTokens, greaterThan(0));
+    expect(breakdown.toolDefinitionsTokens, greaterThan(0));
+    expect(breakdown.conversationTokens, greaterThan(0));
+    expect(breakdown.cacheHitPercent, 75);
+
+    // Deterministic sorted tool definitions for Prompt Cache stability.
+    final toolNames = ToolRegistry.withDefaults(prefs: provider.prefs)
+        .getToolDefinitions()
+        .map((t) => t.name)
+        .toList();
+    final sortedNames = List<String>.from(toolNames)..sort();
+    expect(toolNames, sortedNames);
+
+    // Manual rename sets userRenamed=true so aux model never overwrites it.
+    final manualSession = await provider.createNewSession(reuseEmpty: false);
+    await provider.renameSession(manualSession.id, '我手动起的标题');
+    auxModelsUsed.clear();
+    await provider.sendMessage('测试不覆盖手动标题');
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+    expect(auxModelsUsed, isEmpty);
+    expect(manualSession.title, '我手动起的标题');
+  });
+
+  test('forkSessionFromMessage deep-clones prefix into an independent branch without mutating source', () async {
+    final provider = createProvider();
+    addTearDown(provider.dispose);
+    await provider.init();
+
+    final source = provider.currentSession!;
+    source.title = '方案讨论';
+    source.codexThreadId = 'thr_source';
+    source.messages.addAll([
+      ChatMessage(role: 'user', content: [TextContent('问题1')]),
+      ChatMessage(role: 'assistant', content: [TextContent('回答1')]),
+      ChatMessage(role: 'user', content: [TextContent('问题2')]),
+      ChatMessage(role: 'assistant', content: [TextContent('回答2')]),
+    ]);
+
+    final forked = await provider.forkSessionFromMessage(source.id, 1);
+    expect(forked, isNotNull);
+    expect(provider.currentSessionId, forked!.id);
+    expect(forked.title, '方案讨论 (分支)');
+    expect(forked.parentSessionId, source.id);
+    expect(forked.forkedFromMessageIndex, 1);
+    expect(forked.codexThreadId, isNull);
+    expect(forked.messages, hasLength(2));
+    expect(forked.messages.last.textContent, '回答1');
+
+    // Modifying the forked branch leaves source session completely untouched.
+    forked.messages.add(ChatMessage(role: 'user', content: [TextContent('分支新问题')]));
+    expect(source.messages, hasLength(4));
+    expect(source.codexThreadId, 'thr_source');
+  });
+
+  test('voice conversation mode strips markdown and triggers Android native offline TTS', () async {
+    const nativeChannel = MethodChannel(AppConstants.channelName);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final nativeCalls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      nativeCalls.add(call);
+      if (call.method == 'speakText' || call.method == 'stopSpeaking') {
+        return true;
+      }
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(nativeChannel, null));
+
+    expect(
+      ChatProvider.stripMarkdownForSpeech(
+        '## 标题\n看这里 [文档](https://example.com) 和 ```dart\nprint(1);\n``` **加粗**',
+      ),
+      '标题 看这里 文档 和 （代码略） 加粗',
+    );
+
+    final provider = ChatProvider(
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      codexRunnerFactory: () => _FakeCodexRunner([
+        AgentTextDelta('你好，**今天天气很好**！'),
+        AgentComplete('你好，**今天天气很好**！'),
+      ]),
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(
+      provider.activeProfile.copyWith(
+        apiFormat: ProviderProfile.codexCliFormat,
+        apiKey: '',
+        baseUrl: '',
+      ),
+    );
+
+    provider.setVoiceConversationMode(true);
+    expect(provider.voiceConversationMode, isTrue);
+
+    await provider.sendMessage('播报一下');
+    await Future<void>.delayed(Duration.zero);
+
+    final speakCalls =
+        nativeCalls.where((c) => c.method == 'speakText').toList();
+    expect(speakCalls, hasLength(1));
+    expect(
+      (speakCalls.single.arguments as Map)['text'],
+      '你好，今天天气很好！',
+    );
+    expect(provider.isSpeaking, isTrue);
+
+    await provider.stopSpeaking();
+    expect(provider.isSpeaking, isFalse);
+    expect(
+      nativeCalls.where((c) => c.method == 'stopSpeaking'),
       hasLength(1),
     );
   });

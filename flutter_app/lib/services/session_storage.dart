@@ -222,8 +222,18 @@ class SessionStorage {
   final Map<String, Future<void>> _saveTails = {};
   final Map<String, int> _sessionGenerations = {};
   final Set<String> _tombstonedSessionIds = {};
+  final List<String> _quarantinedFileNames = [];
   final Expando<int> _sessionObjectGenerations =
       Expando<int>('sessionStorageGeneration');
+
+  /// Returns and clears names of corrupted session files quarantined during
+  /// startup/load so the UI can show a calm recovery notice.
+  List<String> consumeQuarantinedFileNames() {
+    if (_quarantinedFileNames.isEmpty) return const [];
+    final copy = List<String>.unmodifiable(_quarantinedFileNames);
+    _quarantinedFileNames.clear();
+    return copy;
+  }
 
   int sessionGeneration(String id) => _sessionGenerations[id] ?? 0;
 
@@ -547,6 +557,7 @@ class SessionStorage {
     );
     try {
       await file.rename(quarantine.path);
+      _quarantinedFileNames.add(quarantine.uri.pathSegments.last);
     } catch (_) {
       // If quarantine fails, leave the corrupted file in place for inspection.
     }

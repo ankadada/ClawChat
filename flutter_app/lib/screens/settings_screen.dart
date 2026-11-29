@@ -13,9 +13,11 @@ import '../constants.dart';
 import '../layout/foldable_layout.dart';
 import '../providers/chat_provider.dart';
 import '../services/machine_health_probe.dart';
+import '../services/memory_service.dart';
 import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
 import '../services/skill_service.dart';
+import '../services/tools/tool_policy.dart';
 import '../widgets/claw_brand_mark.dart';
 import 'browser_screen.dart';
 import 'model_api_settings_screen.dart';
@@ -397,6 +399,25 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                   ],
                 ),
+              ),
+              const Divider(),
+              ListTile(
+                key: const ValueKey('settings-bash-allow-prefixes-entry'),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 2,
+                ),
+                leading: const Icon(Icons.bolt_rounded, size: 20),
+                title: const Text('已放行的 Shell 命令前缀'),
+                subtitle: Text(
+                  provider.bashCommandAllowPrefixes.isEmpty
+                      ? '暂无 · 审批 bash 时可一键放行安全单命令前缀'
+                      : '已放行 ${provider.bashCommandAllowPrefixes.length} 项：${provider.bashCommandAllowPrefixes.join(', ')}',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _showBashAllowPrefixesSheet(context, provider),
               ),
               const Divider(),
               SwitchListTile(
@@ -839,6 +860,19 @@ class _SettingsScreenState extends State<SettingsScreen>
               ),
               const Divider(),
               ListTile(
+                key: const ValueKey('settings-memory-manager-entry'),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 2,
+                ),
+                leading: const Icon(Icons.fact_check_outlined, size: 20),
+                title: const Text('管理本地记忆'),
+                subtitle: const Text('查看、新增、确认可信来源或删除跨会话记忆（支持撤销）'),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () => _showMemoryManagerSheet(context),
+              ),
+              const Divider(),
+              ListTile(
                 key: const ValueKey('settings-diagnostics-entry'),
                 contentPadding: const EdgeInsets.symmetric(
                   horizontal: 16,
@@ -854,6 +888,27 @@ class _SettingsScreenState extends State<SettingsScreen>
           ),
         ),
       ],
+    );
+  }
+
+  Future<void> _showBashAllowPrefixesSheet(
+    BuildContext context,
+    ChatProvider provider,
+  ) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => _BashAllowPrefixesSheet(provider: provider),
+    );
+  }
+
+  Future<void> _showMemoryManagerSheet(BuildContext context) async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => const _MemoryManagerSheet(),
     );
   }
 
@@ -1878,6 +1933,491 @@ class _EnvVarEditorDialogState extends State<_EnvVarEditorDialog> {
           child: const Text('保存'),
         ),
       ],
+    );
+  }
+}
+
+class _BashAllowPrefixesSheet extends StatefulWidget {
+  const _BashAllowPrefixesSheet({required this.provider});
+
+  final ChatProvider provider;
+
+  @override
+  State<_BashAllowPrefixesSheet> createState() =>
+      _BashAllowPrefixesSheetState();
+}
+
+class _BashAllowPrefixesSheetState extends State<_BashAllowPrefixesSheet> {
+  static const _suggestions = [
+    'git',
+    'ls',
+    'cat',
+    'grep',
+    'rg',
+    'find',
+    'pytest',
+    'python3',
+    'npm',
+  ];
+
+  final _inputController = TextEditingController();
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _inputController.dispose();
+    super.dispose();
+  }
+
+  void _addPrefix(String raw) {
+    final safe = ToolPolicy.extractSafeBashPrefix(raw);
+    if (safe == null) {
+      setState(() {
+        _errorText = '仅支持安全的单条命令名（不可含管道/链式符号或高危命令如 rm/curl/sh）';
+      });
+      return;
+    }
+    widget.provider.addAllowedBashPrefix(safe);
+    _inputController.clear();
+    setState(() => _errorText = null);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final prefixes = widget.provider.bashCommandAllowPrefixes;
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(18, 4, 18, 18 + bottomInset),
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '已放行的 Shell 命令前缀',
+                style: Theme.of(context)
+                    .textTheme
+                    .titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                '仅对单条无链式/重定向符号的命令生效；任何命中拒绝规则或含 && / | / > 的复合命令仍会拦截或弹窗确认。',
+                style: TextStyle(fontSize: 12, color: AppColors.mutedText),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      key: const ValueKey('bash-prefix-input'),
+                      controller: _inputController,
+                      autocorrect: false,
+                      decoration: const InputDecoration(
+                        hintText: '输入命令名（如 git、pytest）',
+                        isDense: true,
+                      ),
+                      onSubmitted: _addPrefix,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    key: const ValueKey('bash-prefix-add-button'),
+                    onPressed: () => _addPrefix(_inputController.text),
+                    child: const Text('添加'),
+                  ),
+                ],
+              ),
+              if (_errorText != null) ...[
+                const SizedBox(height: 6),
+                Text(
+                  _errorText!,
+                  style: TextStyle(fontSize: 12, color: cs.error),
+                ),
+              ],
+              const SizedBox(height: 12),
+              if (prefixes.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 8),
+                  child: Text(
+                    '暂未放行任何命令前缀',
+                    style: TextStyle(fontSize: 12.5, color: AppColors.mutedText),
+                  ),
+                )
+              else
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final prefix in prefixes)
+                      InputChip(
+                        key: ValueKey('allowed-bash-prefix-$prefix'),
+                        label: Text(prefix),
+                        onDeleted: () {
+                          widget.provider.removeAllowedBashPrefix(prefix);
+                          setState(() {});
+                        },
+                      ),
+                  ],
+                ),
+              const SizedBox(height: 12),
+              const Text(
+                '常用安全前缀快速添加',
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.mutedText,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final s in _suggestions)
+                    if (!prefixes.contains(s))
+                      ActionChip(
+                        visualDensity: VisualDensity.compact,
+                        label: Text('+ $s', style: const TextStyle(fontSize: 12)),
+                        onPressed: () => _addPrefix(s),
+                      ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _MemoryManagerSheet extends StatefulWidget {
+  const _MemoryManagerSheet();
+
+  @override
+  State<_MemoryManagerSheet> createState() => _MemoryManagerSheetState();
+}
+
+class _MemoryManagerSheetState extends State<_MemoryManagerSheet> {
+  final _factController = TextEditingController();
+  List<MemoryFactEntry> _facts = [];
+  bool _loading = true;
+  bool _busy = false;
+  String? _statusMessage;
+  MemoryFactEntry? _lastDeleted;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadFacts();
+  }
+
+  @override
+  void dispose() {
+    _factController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadFacts() async {
+    setState(() => _loading = true);
+    try {
+      final list = await MemoryService.listFacts();
+      if (!mounted) return;
+      setState(() {
+        _facts = list;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _addFact() async {
+    final text = _factController.text.trim();
+    if (text.isEmpty || _busy) return;
+    setState(() {
+      _busy = true;
+      _statusMessage = null;
+      _lastDeleted = null;
+    });
+    try {
+      await MemoryService.addMemory(text, source: 'user');
+      _factController.clear();
+      await _loadFacts();
+      if (mounted) {
+        setState(() => _statusMessage = '已添加为用户确认记忆');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _confirmFact(MemoryFactEntry entry) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _lastDeleted = null;
+    });
+    try {
+      await MemoryService.confirmMemoryText(entry.text);
+      await _loadFacts();
+      if (mounted) {
+        setState(() => _statusMessage = '已将该条记忆升级为「用户确认」');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _deleteFact(MemoryFactEntry entry) async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      await MemoryService.forgetFact(entry.text);
+      await _loadFacts();
+      if (mounted) {
+        setState(() {
+          _lastDeleted = entry;
+          _statusMessage = '已删除记忆';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _undoDelete() async {
+    final deleted = _lastDeleted;
+    if (deleted == null || _busy) return;
+    setState(() {
+      _busy = true;
+      _lastDeleted = null;
+    });
+    try {
+      await MemoryService.addMemory(
+        deleted.text,
+        source: deleted.trusted ? 'settings' : 'agent_tool',
+        preserveUntrustedSource: deleted.trusted ? null : deleted.source,
+      );
+      await _loadFacts();
+      if (mounted) {
+        setState(() => _statusMessage = '已撤销删除');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final bottomInset = MediaQuery.of(context).viewInsets.bottom;
+
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(18, 4, 18, 16 + bottomInset),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(context).size.height * 0.78,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '本地跨会话记忆（${_facts.length}）',
+                      style: Theme.of(context)
+                          .textTheme
+                          .titleMedium
+                          ?.copyWith(fontWeight: FontWeight.w700),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              const Text(
+                '用户确认的记忆享有更高优先级，不会被工具采集内容静默降级或覆盖。',
+                style: TextStyle(fontSize: 12, color: AppColors.mutedText),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      key: const ValueKey('memory-manager-input'),
+                      controller: _factController,
+                      decoration: const InputDecoration(
+                        hintText: '新增一条长期记住的偏好或事实…',
+                        isDense: true,
+                      ),
+                      onSubmitted: (_) => _addFact(),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    key: const ValueKey('memory-manager-add-button'),
+                    onPressed: _busy ? null : _addFact,
+                    child: const Text('添加'),
+                  ),
+                ],
+              ),
+              if (_statusMessage != null) ...[
+                const SizedBox(height: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 6,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(AppRadii.s),
+                  ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _statusMessage!,
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                      if (_lastDeleted != null)
+                        TextButton(
+                          key: const ValueKey('memory-manager-undo-button'),
+                          onPressed: _busy ? null : _undoDelete,
+                          style: TextButton.styleFrom(
+                            visualDensity: VisualDensity.compact,
+                          ),
+                          child: const Text('撤销'),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+              const SizedBox(height: 10),
+              Flexible(
+                child: _loading
+                    ? const Center(
+                        child: Padding(
+                          padding: EdgeInsets.all(20),
+                          child: CircularProgressIndicator(),
+                        ),
+                      )
+                    : _facts.isEmpty
+                        ? const Center(
+                            child: Padding(
+                              padding: EdgeInsets.all(20),
+                              child: Text(
+                                '暂无已保存记忆',
+                                style: TextStyle(color: AppColors.mutedText),
+                              ),
+                            ),
+                          )
+                        : ListView.separated(
+                            shrinkWrap: true,
+                            itemCount: _facts.length,
+                            separatorBuilder: (_, __) => const Divider(),
+                            itemBuilder: (_, idx) {
+                              final entry = _facts[idx];
+                              return Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 6),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      entry.text,
+                                      style: const TextStyle(fontSize: 13.5),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 4,
+                                      crossAxisAlignment:
+                                          WrapCrossAlignment.center,
+                                      children: [
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                            horizontal: 7,
+                                            vertical: 2,
+                                          ),
+                                          decoration: BoxDecoration(
+                                            color: (entry.trusted
+                                                    ? AppColors.statusGreen
+                                                    : AppColors.statusAmber)
+                                                .withValues(alpha: 0.14),
+                                            borderRadius:
+                                                BorderRadius.circular(999),
+                                          ),
+                                          child: Text(
+                                            entry.trustLabel,
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              fontWeight: FontWeight.w600,
+                                              color: entry.trusted
+                                                  ? AppColors.statusGreen
+                                                  : AppColors.statusAmber,
+                                            ),
+                                          ),
+                                        ),
+                                        if (!entry.trusted)
+                                          TextButton(
+                                            key: ValueKey(
+                                              'memory-confirm-$idx',
+                                            ),
+                                            onPressed: _busy
+                                                ? null
+                                                : () => _confirmFact(entry),
+                                            style: TextButton.styleFrom(
+                                              visualDensity:
+                                                  VisualDensity.compact,
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 8,
+                                              ),
+                                            ),
+                                            child: const Text(
+                                              '设为可信',
+                                              style: TextStyle(fontSize: 12),
+                                            ),
+                                          ),
+                                        TextButton(
+                                          key: ValueKey('memory-delete-$idx'),
+                                          onPressed: _busy
+                                              ? null
+                                              : () => _deleteFact(entry),
+                                          style: TextButton.styleFrom(
+                                            visualDensity:
+                                                VisualDensity.compact,
+                                            foregroundColor:
+                                                AppColors.statusRed,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 8,
+                                            ),
+                                          ),
+                                          child: const Text(
+                                            '删除',
+                                            style: TextStyle(fontSize: 12),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

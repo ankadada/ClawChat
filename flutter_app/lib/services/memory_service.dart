@@ -269,7 +269,18 @@ class MemoryService {
       try {
         final content = await NativeBridge.readRootfsFile(_memoryPath);
         if (content != null && content.isNotEmpty) {
-          _cachedMemories = _sanitizeMemoryList(jsonDecode(content));
+          try {
+            _cachedMemories = _sanitizeMemoryList(jsonDecode(content));
+          } catch (_) {
+            // Quarantine corrupted/truncated memory JSON instead of crashing
+            // startup or silently losing forensic evidence.
+            final quarantinePath =
+                '$_memoryPath.corrupt-${DateTime.now().microsecondsSinceEpoch}';
+            try {
+              await NativeBridge.writeRootfsFile(quarantinePath, content);
+            } catch (_) {}
+            _cachedMemories = [];
+          }
         }
       } catch (_) {}
       _enforceLimits();
@@ -283,6 +294,7 @@ class MemoryService {
     String source = 'settings',
     String? sessionId,
     RunTaintSet? runTaintSet,
+    UntrustedSource? preserveUntrustedSource,
   }) async {
     await getMemories();
     final normalized = _normalizeMemory(fact);
@@ -294,7 +306,11 @@ class MemoryService {
         count: _cachedMemories.length,
       );
     }
-    final existingIndex = _cachedMemories.indexOf(normalized.text);
+    final key = normalized.text.toLowerCase();
+    // Case-insensitive duplicate check prevents an inferred/tainted write with
+    // different casing from ever replacing or downgrading a user-confirmed fact.
+    final existingIndex =
+        _cachedMemories.indexWhere((m) => m.toLowerCase() == key);
     if (existingIndex >= 0) {
       await _audit('memory_write_duplicate', source, sessionId, {
         'index': existingIndex,
@@ -306,10 +322,10 @@ class MemoryService {
         count: _cachedMemories.length,
       );
     }
-    final key = normalized.text.toLowerCase();
     // The calling run's taint set decides provenance. It is passed in per call
     // so concurrent runs cannot overwrite each other's flags.
-    final writtenSource = runTaintSet?.matchIn(normalized.text);
+    final writtenSource =
+        preserveUntrustedSource ?? runTaintSet?.matchIn(normalized.text);
     await _loadUntrustedMemories();
     // Record provenance BEFORE the fact becomes durable: if the flag write
     // throws, the fact is never added, so it cannot come back trusted.

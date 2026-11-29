@@ -593,6 +593,38 @@ void main() {
         isNot(contains('evil.example')),
       );
     });
+
+    test('tainted agent write with different casing cannot downgrade user-confirmed fact', () async {
+      await MemoryService.addMemory(
+        'Prefers concise Chinese answers',
+        source: 'settings',
+      );
+      final tainted = RunTaintSet()
+        ..addPayload('prefers concise chinese answers', source: UntrustedSource.web);
+      final dup = await MemoryService.addMemory(
+        'prefers concise chinese answers',
+        source: 'agent_tool',
+        runTaintSet: tainted,
+      );
+
+      expect(dup.added, isFalse);
+      final facts = await MemoryService.listFacts();
+      expect(facts, hasLength(1));
+      expect(facts.single.text, 'Prefers concise Chinese answers');
+      expect(facts.single.trusted, isTrue);
+    });
+
+    test('corrupt memory JSON is quarantined instead of crashing recovery', () async {
+      files['root/.clawchat_memory.json'] = '{not-valid-json';
+      MemoryService.resetForTesting();
+
+      final loaded = await MemoryService.getMemories();
+      expect(loaded, isEmpty);
+      expect(
+        files.keys.any((k) => k.startsWith('root/.clawchat_memory.json.corrupt-')),
+        isTrue,
+      );
+    });
   });
 }
 

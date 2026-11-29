@@ -36,29 +36,10 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
   }
 
   Future<void> _renameDialog(ChatProvider provider, ChatSession session) async {
-    final controller = TextEditingController(text: session.title);
     final result = await showDialog<String>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('重命名对话'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          decoration: const InputDecoration(hintText: '输入新标题'),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, controller.text),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
+      builder: (_) => _RenameSessionDialog(initialTitle: session.title),
     );
-    controller.dispose();
     if (result != null && result.trim().isNotEmpty) {
       await provider.renameSession(session.id, result);
     }
@@ -75,6 +56,20 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
                 .where((s) =>
                     s.title.toLowerCase().contains(_query.trim().toLowerCase()))
                 .toList();
+
+        final needsYou = <ChatSession>[];
+        final running = <ChatSession>[];
+        final recent = <ChatSession>[];
+        for (final s in filtered) {
+          if (provider.sessionNeedsAttention(s.id)) {
+            needsYou.add(s);
+          } else if (provider.isSessionRunning(s.id)) {
+            running.add(s);
+          } else {
+            recent.add(s);
+          }
+        }
+        final hasActiveGroups = needsYou.isNotEmpty || running.isNotEmpty;
 
         final body = SafeArea(
           child: Column(
@@ -172,70 +167,79 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
                           style: TextStyle(color: AppColors.mutedText),
                         ),
                       )
-                    : ListView.builder(
+                    : ListView(
                         padding: const EdgeInsets.symmetric(
                           horizontal: 8,
                           vertical: 6,
                         ),
-                        itemCount: filtered.length,
-                        itemBuilder: (context, index) {
-                          final session = filtered[index];
-                          final active =
-                              session.id == provider.currentSessionId;
-                          return Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 2),
-                            child: ListTile(
-                              dense: true,
-                              selected: active,
-                              selectedTileColor:
-                                  cs.primary.withValues(alpha: 0.12),
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(AppRadii.s),
-                              ),
-                              title: Text(
-                                session.title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontWeight: active
-                                      ? FontWeight.w600
-                                      : FontWeight.w400,
-                                ),
-                              ),
-                              subtitle: Text(
-                                '${session.messages.length} 条消息',
-                                style: const TextStyle(fontSize: 11.5),
-                              ),
-                              onTap: () {
-                                provider.selectSession(session.id);
-                                widget.onSessionSelected?.call();
-                              },
-                              trailing: PopupMenuButton<String>(
-                                iconSize: 18,
-                                onSelected: (action) {
-                                  if (action == 'rename') {
-                                    _renameDialog(provider, session);
-                                  } else if (action == 'delete') {
-                                    provider.deleteSession(session.id);
-                                  }
-                                },
-                                itemBuilder: (_) => const [
-                                  PopupMenuItem(
-                                    value: 'rename',
-                                    child: Text('重命名'),
-                                  ),
-                                  PopupMenuItem(
-                                    value: 'delete',
-                                    child: Text(
-                                      '删除',
-                                      style: TextStyle(color: AppColors.statusRed),
-                                    ),
-                                  ),
-                                ],
-                              ),
+                        children: [
+                          if (needsYou.isNotEmpty) ...[
+                            _SessionGroupHeader(
+                              key: const ValueKey('sessions-group-needs-you'),
+                              title: '需要你',
+                              count: needsYou.length,
+                              color: AppColors.statusAmber,
                             ),
-                          );
-                        },
+                            for (final session in needsYou)
+                              _SessionRow(
+                                session: session,
+                                active: session.id == provider.currentSessionId,
+                                provider: provider,
+                                onSelect: () {
+                                  provider.selectSession(session.id);
+                                  widget.onSessionSelected?.call();
+                                },
+                                onRename: () => _renameDialog(provider, session),
+                                onDelete: () =>
+                                    provider.deleteSession(session.id),
+                              ),
+                            const SizedBox(height: 6),
+                          ],
+                          if (running.isNotEmpty) ...[
+                            _SessionGroupHeader(
+                              key: const ValueKey('sessions-group-running'),
+                              title: '运行中',
+                              count: running.length,
+                              color: cs.primary,
+                            ),
+                            for (final session in running)
+                              _SessionRow(
+                                session: session,
+                                active: session.id == provider.currentSessionId,
+                                provider: provider,
+                                onSelect: () {
+                                  provider.selectSession(session.id);
+                                  widget.onSessionSelected?.call();
+                                },
+                                onRename: () => _renameDialog(provider, session),
+                                onDelete: () =>
+                                    provider.deleteSession(session.id),
+                              ),
+                            const SizedBox(height: 6),
+                          ],
+                          if (recent.isNotEmpty) ...[
+                            if (hasActiveGroups)
+                              _SessionGroupHeader(
+                                key: const ValueKey('sessions-group-recent'),
+                                title: '最近',
+                                count: recent.length,
+                                color: AppColors.mutedText,
+                              ),
+                            for (final session in recent)
+                              _SessionRow(
+                                session: session,
+                                active: session.id == provider.currentSessionId,
+                                provider: provider,
+                                onSelect: () {
+                                  provider.selectSession(session.id);
+                                  widget.onSessionSelected?.call();
+                                },
+                                onRename: () => _renameDialog(provider, session),
+                                onDelete: () =>
+                                    provider.deleteSession(session.id),
+                              ),
+                          ],
+                        ],
                       ),
               ),
             ],
@@ -247,6 +251,374 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
         }
         return Drawer(child: body);
       },
+    );
+  }
+}
+
+class _SessionGroupHeader extends StatelessWidget {
+  const _SessionGroupHeader({
+    super.key,
+    required this.title,
+    required this.count,
+    required this.color,
+  });
+
+  final String title;
+  final int count;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 4),
+      child: Row(
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(
+              color: color,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            title,
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+              color: color,
+              letterSpacing: 0.2,
+            ),
+          ),
+          const SizedBox(width: 5),
+          Text(
+            '$count',
+            style: const TextStyle(
+              fontSize: 11,
+              color: AppColors.mutedText,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SessionRow extends StatelessWidget {
+  const _SessionRow({
+    required this.session,
+    required this.active,
+    required this.provider,
+    required this.onSelect,
+    required this.onRename,
+    required this.onDelete,
+  });
+
+  final ChatSession session;
+  final bool active;
+  final ChatProvider provider;
+  final VoidCallback onSelect;
+  final VoidCallback onRename;
+  final VoidCallback onDelete;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final pending = provider.pendingApprovalForSession(session.id);
+    final status = provider.statusForSession(session.id);
+    final isRunning = provider.isSessionRunning(session.id);
+    final activeTool = provider.activeToolForSession(session.id);
+    final isBackgrounded = provider.isToolBackgroundedForSession(session.id);
+    final errorMsg = provider.errorForSession(session.id);
+
+    final Color? borderAccent = pending != null
+        ? AppColors.statusAmber.withValues(alpha: 0.45)
+        : status == AgentStatus.error
+            ? AppColors.statusRed.withValues(alpha: 0.4)
+            : isRunning
+                ? cs.primary.withValues(alpha: 0.35)
+                : null;
+
+    String subtitleText;
+    Color subtitleColor = AppColors.mutedText;
+    if (pending != null) {
+      subtitleText = '等待确认：${pending.toolName}';
+      subtitleColor = AppColors.statusAmber;
+    } else if (status == AgentStatus.error) {
+      subtitleText = (errorMsg != null && errorMsg.trim().isNotEmpty)
+          ? errorMsg.trim()
+          : '运行出错，点击重试';
+      subtitleColor = AppColors.statusRed;
+    } else if (isRunning) {
+      if (activeTool != null) {
+        subtitleText = isBackgrounded
+            ? '后台执行 $activeTool…'
+            : '正在执行 $activeTool…';
+      } else if (status == AgentStatus.streaming) {
+        subtitleText = '正在生成回复…';
+      } else {
+        subtitleText = '正在思考…';
+      }
+      subtitleColor = cs.primary;
+    } else {
+      subtitleText = '${session.messages.length} 条消息';
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 2),
+      child: Material(
+        color: active
+            ? cs.primary.withValues(alpha: 0.12)
+            : (borderAccent != null
+                ? cs.surfaceContainerLow
+                : Colors.transparent),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppRadii.s),
+          side: borderAccent != null
+              ? BorderSide(color: borderAccent)
+              : BorderSide.none,
+        ),
+        child: InkWell(
+          onTap: onSelect,
+          borderRadius: BorderRadius.circular(AppRadii.s),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(10, 8, 4, 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    if (isRunning && pending == null) ...[
+                      SizedBox(
+                        width: 12,
+                        height: 12,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 1.8,
+                          color: cs.primary,
+                        ),
+                      ),
+                      const SizedBox(width: 7),
+                    ] else if (pending != null) ...[
+                      const Icon(
+                        Icons.shield_outlined,
+                        size: 14,
+                        color: AppColors.statusAmber,
+                      ),
+                      const SizedBox(width: 6),
+                    ] else if (status == AgentStatus.error) ...[
+                      const Icon(
+                        Icons.error_outline_rounded,
+                        size: 14,
+                        color: AppColors.statusRed,
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    Expanded(
+                      child: Text(
+                        session.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight:
+                              active ? FontWeight.w600 : FontWeight.w400,
+                        ),
+                      ),
+                    ),
+                    if (session.parentSessionId != null)
+                      Container(
+                        margin: const EdgeInsets.only(left: 4),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: cs.surfaceContainerHighest,
+                          borderRadius: BorderRadius.circular(4),
+                        ),
+                        child: Text(
+                          '分支',
+                          style: TextStyle(
+                            fontSize: 10,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ),
+                    PopupMenuButton<String>(
+                      iconSize: 18,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(
+                        minWidth: 28,
+                        minHeight: 28,
+                      ),
+                      onSelected: (action) {
+                        if (action == 'rename') {
+                          onRename();
+                        } else if (action == 'delete') {
+                          onDelete();
+                        }
+                      },
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(
+                          value: 'rename',
+                          child: Text('重命名'),
+                        ),
+                        PopupMenuItem(
+                          value: 'delete',
+                          child: Text(
+                            '删除',
+                            style: TextStyle(color: AppColors.statusRed),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  subtitleText,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11.5, color: subtitleColor),
+                ),
+                if (pending != null) ...[
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      _InlineActionPill(
+                        key: ValueKey('sidebar-approve-${session.id}'),
+                        label: '允许一次',
+                        filled: true,
+                        color: cs.primary,
+                        onTap: () => provider.respondToToolApproval(
+                          true,
+                          sessionId: session.id,
+                        ),
+                      ),
+                      _InlineActionPill(
+                        key: ValueKey('sidebar-deny-${session.id}'),
+                        label: '拒绝',
+                        color: AppColors.statusRed,
+                        onTap: () => provider.respondToToolApproval(
+                          false,
+                          sessionId: session.id,
+                        ),
+                      ),
+                    ],
+                  ),
+                ] else if (status == AgentStatus.error) ...[
+                  const SizedBox(height: 6),
+                  _InlineActionPill(
+                    key: ValueKey('sidebar-retry-${session.id}'),
+                    label: '重试',
+                    color: cs.primary,
+                    onTap: () => provider.retrySession(session.id),
+                  ),
+                ] else if (isRunning) ...[
+                  const SizedBox(height: 6),
+                  _InlineActionPill(
+                    key: ValueKey('sidebar-stop-${session.id}'),
+                    label: '停止',
+                    color: AppColors.statusRed,
+                    onTap: () => provider.cancelAgent(sessionId: session.id),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _InlineActionPill extends StatelessWidget {
+  const _InlineActionPill({
+    super.key,
+    required this.label,
+    required this.color,
+    required this.onTap,
+    this.filled = false,
+  });
+
+  final String label;
+  final Color color;
+  final VoidCallback onTap;
+  final bool filled;
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(999),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+        decoration: BoxDecoration(
+          color: filled ? color : color.withValues(alpha: 0.1),
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(
+            color: filled ? color : color.withValues(alpha: 0.35),
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11,
+            fontWeight: FontWeight.w600,
+            color: filled ? Colors.white : color,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RenameSessionDialog extends StatefulWidget {
+  const _RenameSessionDialog({required this.initialTitle});
+
+  final String initialTitle;
+
+  @override
+  State<_RenameSessionDialog> createState() => _RenameSessionDialogState();
+}
+
+class _RenameSessionDialogState extends State<_RenameSessionDialog> {
+  late final TextEditingController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = TextEditingController(text: widget.initialTitle);
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('重命名对话'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        decoration: const InputDecoration(hintText: '输入新标题'),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, _controller.text),
+          child: const Text('保存'),
+        ),
+      ],
     );
   }
 }

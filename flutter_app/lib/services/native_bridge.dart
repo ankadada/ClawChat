@@ -1075,6 +1075,31 @@ class NativeBridge {
     }
   }
 
+  /// Speaks [text] aloud via Android's built-in offline TextToSpeech engine.
+  static Future<bool> speakText(
+    String text, {
+    String language = 'zh-CN',
+  }) async {
+    try {
+      return await _channel.invokeMethod<bool>('speakText', {
+            'text': text,
+            'language': language,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Stops any active Android TextToSpeech utterance.
+  static Future<bool> stopSpeaking() async {
+    try {
+      return await _channel.invokeMethod<bool>('stopSpeaking') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   static Future<bool> shareText({
     required String text,
     String? subject,

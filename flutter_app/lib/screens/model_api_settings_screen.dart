@@ -39,6 +39,8 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
   final _apiKeyController = TextEditingController();
   final _baseUrlController = TextEditingController();
   final _modelController = TextEditingController();
+  final _auxModelController = TextEditingController();
+  final _fallbackModelsController = TextEditingController();
 
   List<ProviderProfile> _profiles = [];
   String? _activeProfileId;
@@ -126,6 +128,8 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
         _ttsModels = List<String>.from(_prefs.ttsModels);
         _sttModels = List<String>.from(_prefs.sttModels);
         _videoGenModels = List<String>.from(_prefs.videoGenModels);
+        _auxModelController.text = _prefs.auxModel ?? '';
+        _fallbackModelsController.text = _prefs.fallbackModels.join(', ');
         _loadError = null;
       });
     } catch (_) {
@@ -306,6 +310,13 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
     }
     _prefs.contextTokenBudget = _contextTokenBudget;
     _prefs.autoCompact = _autoCompact;
+    final auxTrimmed = _auxModelController.text.trim();
+    _prefs.auxModel = auxTrimmed.isEmpty ? null : auxTrimmed;
+    _prefs.fallbackModels = _fallbackModelsController.text
+        .split(RegExp(r'[\n,，]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
 
     if (!showIndicator || !mounted) return true;
     setState(() => _showSaved = true);
@@ -1642,6 +1653,83 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
     ]);
   }
 
+  Widget _auxAndFallbackModelsSettings(ThemeData theme) {
+    final quickModels = <String>{
+      ..._savedModels,
+      ..._availableModels,
+    }
+        .where((m) => m.trim().isNotEmpty && m.trim() != _modelController.text.trim())
+        .take(6)
+        .toList();
+
+    return KeyedSubtree(
+      key: const ValueKey('aux-fallback-models-card'),
+      child: _settingsGroup(theme, [
+        _groupHeader(theme, '辅助模型与备用模型'),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+          child: TextField(
+            key: const ValueKey('aux-model-field'),
+            controller: _auxModelController,
+            onChanged: (_) => _scheduleSave(),
+            decoration: const InputDecoration(
+              labelText: '辅助模型（自动标题，可选）',
+              hintText: '例如 claude-3-5-haiku 或 gpt-4o-mini',
+              helperText: '首轮回复后自动生成简短会话标题，不会覆盖你手动重命名的标题',
+              helperMaxLines: 2,
+            ),
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+          child: TextField(
+            key: const ValueKey('fallback-models-field'),
+            controller: _fallbackModelsController,
+            onChanged: (_) => _scheduleSave(),
+            maxLines: 2,
+            decoration: const InputDecoration(
+              labelText: '备用模型列表（逗号分隔，可选）',
+              hintText: '例如 gpt-4o-mini, deepseek-chat',
+              helperText: '主模型遇限流 (429)、超时或服务端异常 (5xx) 时按顺序自动切换继续',
+              helperMaxLines: 2,
+            ),
+          ),
+        ),
+        if (quickModels.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final model in quickModels)
+                  ActionChip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text(
+                      '+ $model',
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    onPressed: () {
+                      final existing = _fallbackModelsController.text
+                          .split(RegExp(r'[\n,，]+'))
+                          .map((e) => e.trim())
+                          .where((e) => e.isNotEmpty)
+                          .toList();
+                      if (!existing.contains(model)) {
+                        existing.add(model);
+                        _fallbackModelsController.text = existing.join(', ');
+                        _scheduleSave();
+                        setState(() {});
+                      }
+                    },
+                  ),
+              ],
+            ),
+          ),
+      ]),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -1739,6 +1827,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                                       child: Column(
                                         children: [
                                           _profileForm(theme),
+                                          _auxAndFallbackModelsSettings(theme),
                                           _advancedSettings(theme),
                                         ],
                                       ),
@@ -1765,6 +1854,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                           ),
                         _profileList(theme),
                         _profileForm(theme),
+                        _auxAndFallbackModelsSettings(theme),
                         _mediaModelsSettings(theme),
                         _advancedSettings(theme),
                       ],
@@ -1783,6 +1873,8 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
     _apiKeyController.dispose();
     _baseUrlController.dispose();
     _modelController.dispose();
+    _auxModelController.dispose();
+    _fallbackModelsController.dispose();
     super.dispose();
   }
 }

@@ -228,7 +228,7 @@ class ToolRegistry {
   }
 
   List<ToolDefinition> getToolDefinitions({String? sessionId}) {
-    return _tools.values
+    final defs = _tools.values
         .where(
           (tool) =>
               _isVisible(tool.name) &&
@@ -236,6 +236,10 @@ class ToolRegistry {
         )
         .map((t) => t.toDefinition())
         .toList();
+    // Deterministic alphabetical ordering preserves byte-identical tool schema
+    // prefixes across turns for higher provider prompt-cache hit rates.
+    defs.sort((a, b) => a.name.compareTo(b.name));
+    return defs;
   }
 
   bool isHidden(String name) => _hiddenTools.contains(name);

@@ -71,11 +71,71 @@ ToolResultImage? resolveMarkdownImageSource(String rawSrc) {
   return null;
 }
 
+/// Previewable local HTML file or loopback dev-server URL mentioned in a reply.
+class ReplyPreviewTarget {
+  const ReplyPreviewTarget({
+    required this.label,
+    required this.target,
+    required this.isLocalHtml,
+  });
+
+  final String label;
+  final String target;
+  final bool isLocalHtml;
+}
+
+/// Extracts deduplicated `/root/workspace/.../*.html` paths and
+/// `http://localhost:...` / `http://127.0.0.1:...` URLs from Markdown text so
+/// replies can offer one-tap preview inside ClawChat's built-in WebView browser.
+List<ReplyPreviewTarget> extractReplyPreviewTargets(String markdown) {
+  if (markdown.isEmpty) return const [];
+  final seen = <String>{};
+  final results = <ReplyPreviewTarget>[];
+
+  final htmlRegex = RegExp(
+    r'/root/workspace/[a-zA-Z0-9._/\-]+\.(?:html|htm)\b',
+    caseSensitive: false,
+  );
+  for (final m in htmlRegex.allMatches(markdown)) {
+    final path = m.group(0)!;
+    if (path.contains('..') || !seen.add(path)) continue;
+    final name = path.split('/').last;
+    results.add(ReplyPreviewTarget(
+      label: name,
+      target: path,
+      isLocalHtml: true,
+    ));
+    if (results.length >= 4) return results;
+  }
+
+  final localUrlRegex = RegExp(
+    r'https?://(?:localhost|127\.0\.0\.1)(?::\d+)?(?:/[^\s)`\]"<>]*)?',
+    caseSensitive: false,
+  );
+  for (final m in localUrlRegex.allMatches(markdown)) {
+    var url = m.group(0)!;
+    url = url.replaceFirst(RegExp(r'[.,;:!?]+$'), '');
+    if (!seen.add(url)) continue;
+    final uri = Uri.tryParse(url);
+    final label = uri != null
+        ? '${uri.host}${uri.hasPort ? ':${uri.port}' : ''}${uri.path == '/' ? '' : uri.path}'
+        : url;
+    results.add(ReplyPreviewTarget(
+      label: label,
+      target: url,
+      isLocalHtml: false,
+    ));
+    if (results.length >= 4) return results;
+  }
+  return results;
+}
+
 class StreamingText extends StatefulWidget {
   final String text;
   final bool isStreaming;
   final bool renderFullText;
   final VoidCallback? onOpenFullResponse;
+  final void Function(String url)? onOpenInAppUrl;
 
   const StreamingText({
     super.key,
@@ -83,6 +143,7 @@ class StreamingText extends StatefulWidget {
     this.isStreaming = false,
     this.renderFullText = false,
     this.onOpenFullResponse,
+    this.onOpenInAppUrl,
   });
 
   @override
@@ -646,6 +707,12 @@ class _StreamingTextState extends State<StreamingText>
               final uri = Uri.tryParse(url);
               if (uri == null ||
                   (uri.scheme != 'http' && uri.scheme != 'https')) {
+                return;
+              }
+              final host = uri.host.toLowerCase();
+              if ((host == 'localhost' || host == '127.0.0.1') &&
+                  widget.onOpenInAppUrl != null) {
+                widget.onOpenInAppUrl!(url);
                 return;
               }
               launchUrl(uri);

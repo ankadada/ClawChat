@@ -43,10 +43,41 @@ class ToolDenyDecision {
 }
 
 class ToolPolicy {
+  static final RegExp _unsafeShellOperatorPattern = RegExp(
+    r'&&|\|\||[;|`<>]|\$\(|\r|\n',
+  );
+  static final RegExp _safePrefixTokenPattern = RegExp(r'^[a-zA-Z0-9._/-]+$');
+  static const Set<String> _neverAutoAllowPrefixes = {
+    'rm',
+    'sh',
+    'bash',
+    'ash',
+    'dash',
+    'zsh',
+    'eval',
+    'exec',
+    'curl',
+    'wget',
+    'nc',
+    'ncat',
+    'dd',
+    'mkfs',
+    'chmod',
+    'chown',
+    'su',
+    'sudo',
+    'kill',
+    'killall',
+    'pkill',
+    'reboot',
+    'shutdown',
+  };
+
   final Set<ToolRisk> approvalRequiredFor;
   final ToolApprovalCallback? onApprovalRequired;
   final Set<String> deniedToolNames;
   final List<String> bashCommandDenyPatterns;
+  final List<String> bashCommandAllowPrefixes;
   final ToolAdditionalDenyCheck? additionalDenyCheck;
 
   const ToolPolicy({
@@ -54,8 +85,55 @@ class ToolPolicy {
     this.onApprovalRequired,
     this.deniedToolNames = const {},
     this.bashCommandDenyPatterns = const [],
+    this.bashCommandAllowPrefixes = const [],
     this.additionalDenyCheck,
   });
+
+  /// Extracts the leading executable token for a *single simple shell command*
+  /// so users can safely allowlist routine prefixes (e.g. `git`, `ls`, `pytest`)
+  /// without ever matching chained/piped/redirected commands or dangerous bins.
+  static String? extractSafeBashPrefix(String command) {
+    final trimmed = command.trim();
+    if (trimmed.isEmpty) return null;
+    if (_unsafeShellOperatorPattern.hasMatch(trimmed)) return null;
+    final parts = trimmed.split(RegExp(r'\s+'));
+    if (parts.isEmpty) return null;
+    var token = parts.first;
+    if (token.contains('=')) return null;
+    if (token.startsWith('./') || token.startsWith('/')) {
+      final base = token.split('/').last;
+      if (base.isEmpty) return null;
+      token = base;
+    }
+    if (!_safePrefixTokenPattern.hasMatch(token)) return null;
+    if (_neverAutoAllowPrefixes.contains(token.toLowerCase())) return null;
+    return token;
+  }
+
+  /// Returns true when [command] is a single simple shell command whose leading
+  /// executable matches one of [allowPrefixes].
+  static bool isCommandAllowedByPrefix(
+    String command,
+    List<String> allowPrefixes,
+  ) {
+    if (allowPrefixes.isEmpty) return false;
+    final prefix = extractSafeBashPrefix(command);
+    if (prefix == null) return false;
+    final trimmed = command.trim();
+    for (final rawRule in allowPrefixes) {
+      final rule = rawRule.trim();
+      if (rule.isEmpty) continue;
+      if (_unsafeShellOperatorPattern.hasMatch(rule)) continue;
+      if (_neverAutoAllowPrefixes.contains(rule.split(RegExp(r'\s+')).first.toLowerCase())) {
+        continue;
+      }
+      if (rule == prefix) return true;
+      if (trimmed == rule || trimmed.startsWith('$rule ')) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   bool requiresApproval(ToolRisk risk) => approvalRequiredFor.contains(risk);
 
@@ -83,8 +161,15 @@ class ToolPolicy {
   }
 
   Future<bool> approve(ToolApprovalRequest request) async {
+    // Deny rules and untrusted-data policy always beat any allowlist.
     if (denyFor(request) != null) return false;
     if (!requiresApproval(request.risk)) return true;
+
+    final command = _shellLikeCommand(request);
+    if (command != null &&
+        isCommandAllowedByPrefix(command, bashCommandAllowPrefixes)) {
+      return true;
+    }
 
     final callback = onApprovalRequired;
     if (callback == null) return false;

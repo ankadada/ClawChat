@@ -603,6 +603,13 @@ class ChatSession {
   String? workspaceId;
   /// Official Codex CLI thread id for multi-turn `codex exec resume`.
   String? codexThreadId;
+  /// Optional branch lineage when forked from another session turn.
+  String? parentSessionId;
+  String? parentSessionTitle;
+  int? forkedFromMessageIndex;
+  /// True once the user manually renames this session so auxiliary auto-titling
+  /// never overwrites their explicit title.
+  bool userRenamed;
   ContextSummary? contextSummary;
   AgentRunRecoveryMarker? inFlightAgentRun;
   final List<WorkspaceImportReceipt> pendingWorkspaceImports;
@@ -621,6 +628,10 @@ class ChatSession {
     this.modelGroupId,
     this.workspaceId,
     this.codexThreadId,
+    this.parentSessionId,
+    this.parentSessionTitle,
+    this.forkedFromMessageIndex,
+    this.userRenamed = false,
     this.contextSummary,
     this.inFlightAgentRun,
     List<WorkspaceImportReceipt>? pendingWorkspaceImports,
@@ -663,6 +674,11 @@ class ChatSession {
         if (modelGroupId != null) 'modelGroupId': modelGroupId,
         if (workspaceId != null) 'workspaceId': workspaceId,
         if (codexThreadId != null) 'codexThreadId': codexThreadId,
+        if (parentSessionId != null) 'parentSessionId': parentSessionId,
+        if (parentSessionTitle != null) 'parentSessionTitle': parentSessionTitle,
+        if (forkedFromMessageIndex != null)
+          'forkedFromMessageIndex': forkedFromMessageIndex,
+        if (userRenamed) 'userRenamed': true,
         if (contextSummary != null) 'contextSummary': contextSummary!.toJson(),
         if (inFlightAgentRun != null)
           'inFlightAgentRun': inFlightAgentRun!.toJson(),
@@ -694,6 +710,10 @@ class ChatSession {
       modelGroupId: json['modelGroupId'] as String?,
       workspaceId: _sanitizeOptionalId(json['workspaceId']),
       codexThreadId: _sanitizeOptionalId(json['codexThreadId']),
+      parentSessionId: _sanitizeOptionalId(json['parentSessionId']),
+      parentSessionTitle: json['parentSessionTitle'] as String?,
+      forkedFromMessageIndex: (json['forkedFromMessageIndex'] as num?)?.toInt(),
+      userRenamed: json['userRenamed'] == true,
       contextSummary: rawSummary is Map
           ? ContextSummary.fromJson(Map<String, dynamic>.from(rawSummary))
           : null,
@@ -731,6 +751,10 @@ class ChatSession {
     String? modelGroupId,
     String? workspaceId,
     String? codexThreadId,
+    String? parentSessionId,
+    String? parentSessionTitle,
+    int? forkedFromMessageIndex,
+    bool? userRenamed,
     ContextSummary? contextSummary,
     AgentRunRecoveryMarker? inFlightAgentRun,
     List<WorkspaceImportReceipt>? pendingWorkspaceImports,
@@ -756,6 +780,11 @@ class ChatSession {
       workspaceId: workspaceId ?? this.workspaceId,
       codexThreadId:
           clearCodexThreadId ? null : (codexThreadId ?? this.codexThreadId),
+      parentSessionId: parentSessionId ?? this.parentSessionId,
+      parentSessionTitle: parentSessionTitle ?? this.parentSessionTitle,
+      forkedFromMessageIndex:
+          forkedFromMessageIndex ?? this.forkedFromMessageIndex,
+      userRenamed: userRenamed ?? this.userRenamed,
       contextSummary:
           clearContextSummary ? null : (contextSummary ?? this.contextSummary),
       inFlightAgentRun: clearInFlightAgentRun

@@ -430,6 +430,9 @@ class StreamError extends StreamEvent {
   final String message;
   final Object? cause;
   StreamError(this.message, {this.cause});
+
+  @override
+  String toString() => message;
 }
 
 sealed class _ResilientSseEvent {

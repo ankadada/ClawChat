@@ -7,6 +7,8 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
+import 'native_bridge.dart';
+
 /// Abstraction over the live browser surface so [BrowserService] and
 /// [BrowserTool] can be thoroughly tested on the host VM without a real
 /// Android WebView implementation.
@@ -108,6 +110,31 @@ class WebViewBrowserBackend implements BrowserBackend {
       }
       onStateChanged(loading: false);
     }
+  }
+
+  /// Loads inline HTML directly inside the sandboxed WebView without exposing
+  /// host file paths or app-private data.
+  Future<void> loadHtmlContent(
+    String html, {
+    required String displayUrl,
+    String? title,
+  }) async {
+    if (_disposed) throw StateError('Browser backend disposed');
+    _completeLoad();
+    final ctrl = controller;
+    onStateChanged(
+      url: displayUrl,
+      title: title ?? '本地 HTML 预览',
+      loading: true,
+      error: null,
+    );
+    await ctrl.loadHtmlString(html);
+    onStateChanged(
+      url: displayUrl,
+      title: title ?? '本地 HTML 预览',
+      loading: false,
+      error: null,
+    );
   }
 
   @override
@@ -266,6 +293,53 @@ class BrowserService extends ChangeNotifier {
       'url': _currentUrl,
       'title': _pageTitle,
     };
+  }
+
+  /// Safely previews a workspace-local `.html`/`.htm` file inside the built-in
+  /// sandboxed WebView. Strictly restricted to `/root/workspace/` paths with
+  /// no traversal segments.
+  Future<Map<String, dynamic>> openWorkspaceHtml(String guestPath) async {
+    final trimmed = guestPath.trim();
+    if (!trimmed.startsWith('/root/workspace/') ||
+        trimmed.contains('..') ||
+        trimmed.contains('\x00')) {
+      return {'ok': false, 'error': '仅允许预览工作区（/root/workspace/）内的 HTML 文件。'};
+    }
+    final lower = trimmed.toLowerCase();
+    if (!lower.endsWith('.html') && !lower.endsWith('.htm')) {
+      return {'ok': false, 'error': '仅支持预览 .html / .htm 文件。'};
+    }
+    final rootfsRel = trimmed.substring(1); // strip leading '/'
+    String? html;
+    try {
+      html = await NativeBridge.readRootfsFile(rootfsRel);
+    } catch (e) {
+      return {'ok': false, 'error': '读取 HTML 文件失败：$e'};
+    }
+    if (html == null || html.trim().isEmpty) {
+      return {'ok': false, 'error': '找不到或无法读取文件：$trimmed'};
+    }
+    if (html.length > 4 * 1024 * 1024) {
+      return {'ok': false, 'error': 'HTML 文件超过 4 MB 预览上限。'};
+    }
+    final fileName = trimmed.split('/').last;
+    final displayUrl = 'workspace://$trimmed';
+    _hasSession = true;
+    _lastAction = 'preview $fileName';
+    _currentUrl = displayUrl;
+    _pageTitle = fileName;
+    notifyListeners();
+
+    final backend = _backend;
+    if (backend is WebViewBrowserBackend) {
+      await backend.loadHtmlContent(
+        html,
+        displayUrl: displayUrl,
+        title: fileName,
+      );
+    }
+    notifyListeners();
+    return {'ok': true, 'url': displayUrl, 'title': fileName};
   }
 
   /// Extracts page metadata, visible text excerpt, and numbered interactive
