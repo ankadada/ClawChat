@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:clawchat/models/chat_models.dart';
 import 'package:clawchat/models/scheduled_task.dart';
+import 'package:clawchat/providers/chat_provider.dart';
 import 'package:clawchat/screens/mermaid_preview_screen.dart';
 import 'package:clawchat/screens/terminal_screen.dart';
 import 'package:clawchat/services/chat_export_service.dart';
@@ -277,6 +278,46 @@ sequenceDiagram
       expect(tr.toApiJson().containsKey('duration_ms'), isFalse);
       final roundtrip = ToolResultContent.fromToolResultJson(tr.toJson());
       expect(roundtrip.durationMs, 420);
+    });
+  });
+
+  group('Contextual Follow-up Suggestions', () {
+    test('parseFollowUpSuggestions strips formatting and caps at 2 concise items', () {
+      expect(
+        ChatProvider.parseFollowUpSuggestions(
+          '1. 「处理下下一个待办工单」\n- 导出本次结果。\n3. 第三条会被截断忽略',
+        ),
+        ['处理下下一个待办工单', '导出本次结果'],
+      );
+      expect(
+        ChatProvider.parseFollowUpSuggestions('["确认，继续执行"]'),
+        ['确认，继续执行'],
+      );
+      expect(ChatProvider.parseFollowUpSuggestions('无\nnone'), isEmpty);
+    });
+
+    test('extractHeuristicFollowUpSuggestions extracts contextual action or stays quiet', () {
+      expect(
+        ChatProvider.extractHeuristicFollowUpSuggestions(
+          lastUserText: '解绑手机号',
+          lastAssistantText: '请确认移除该手机号登录入口。确认后我会在 Jira 留言。',
+        ),
+        ['确认，继续执行'],
+      );
+      expect(
+        ChatProvider.extractHeuristicFollowUpSuggestions(
+          lastUserText: '跑测试',
+          lastAssistantText: '构建报错：Null check operator used on a null value',
+        ),
+        ['帮我定位并修复这个问题'],
+      );
+      expect(
+        ChatProvider.extractHeuristicFollowUpSuggestions(
+          lastUserText: '今天几号',
+          lastAssistantText: '今天是 11 月 30 日。',
+        ),
+        isEmpty,
+      );
     });
   });
 }

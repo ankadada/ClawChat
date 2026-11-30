@@ -885,4 +885,58 @@ void main() {
       hasLength(1),
     );
   });
+
+  test('generates contextual AI follow-up suggestion after reply and clears on next turn', () async {
+    final suggestionModelsUsed = <String>[];
+    final provider = ChatProvider(
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      llmFactory: (config) => _FakeLlmService(
+        config,
+        onStream: (_) async* {
+          yield TextDelta('工单 XDSDK-3187 已更新为「已完成」。');
+          yield StreamDone(const LlmResponse(
+            stopReason: 'end_turn',
+            content: [ContentBlock(type: 'text', text: '工单 XDSDK-3187 已更新为「已完成」。')],
+          ));
+        },
+      ),
+      suggestionLlmFactory: (config) => _FakeLlmService(
+        config,
+        onStream: (_) => const Stream.empty(),
+        onChat: (cfg) async {
+          suggestionModelsUsed.add(cfg.model);
+          return const LlmResponse(
+            stopReason: 'end_turn',
+            content: [ContentBlock(type: 'text', text: '处理下下一个待办工单')],
+          );
+        },
+      ),
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(
+      provider.activeProfile.copyWith(
+        apiFormat: ProviderProfile.openaiFormat,
+        apiKey: 'sk-test-suggest',
+        baseUrl: 'https://api.example/v1',
+        model: 'main-model',
+      ),
+    );
+    provider.prefs.auxModel = 'fast-mini';
+
+    await provider.sendMessage('确认，处理吧');
+    await Future<void>.delayed(const Duration(milliseconds: 30));
+
+    expect(suggestionModelsUsed, ['fast-mini']);
+    expect(provider.currentFollowUpSuggestions, ['处理下下一个待办工单']);
+
+    provider.dismissFollowUpSuggestion('处理下下一个待办工单');
+    expect(provider.currentFollowUpSuggestions, isEmpty);
+  });
 }

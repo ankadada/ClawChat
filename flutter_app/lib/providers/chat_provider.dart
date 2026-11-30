@@ -181,6 +181,7 @@ class ChatProvider extends ChangeNotifier {
   final ScheduleService _scheduleService;
   final CodexCliRunner Function()? _codexRunnerFactory;
   final LlmService Function(LlmConfig config) _llmFactory;
+  final LlmService Function(LlmConfig config)? _suggestionLlmFactory;
   final Duration _longCommandThreshold;
   final bool _enableScheduleTicker;
 
@@ -192,6 +193,7 @@ class ChatProvider extends ChangeNotifier {
   final Map<String, _SessionRunState> _sessionRuns = {};
   Map<String, String> _drafts = {};
   final Map<String, String> _queuedMessages = {};
+  final Map<String, List<String>> _followUpSuggestions = {};
   List<PreparedAttachment> _pendingAttachments = [];
   bool _accessibilityServiceEnabled = false;
   bool _isAppInBackground = false;
@@ -210,6 +212,7 @@ class ChatProvider extends ChangeNotifier {
     ScheduleService? scheduleService,
     CodexCliRunner Function()? codexRunnerFactory,
     LlmService Function(LlmConfig config)? llmFactory,
+    LlmService Function(LlmConfig config)? suggestionLlmFactory,
     Duration longCommandThreshold = const Duration(seconds: 10),
     bool enableScheduleTicker = true,
   })  : _prefs = prefs ?? PreferencesService(),
@@ -221,6 +224,8 @@ class ChatProvider extends ChangeNotifier {
         _scheduleService = scheduleService ?? ScheduleService(),
         _codexRunnerFactory = codexRunnerFactory,
         _llmFactory = llmFactory ?? LlmService.new,
+        _suggestionLlmFactory =
+            suggestionLlmFactory ?? (llmFactory == null ? LlmService.new : null),
         _longCommandThreshold = longCommandThreshold,
         _enableScheduleTicker = enableScheduleTicker;
 
@@ -378,6 +383,42 @@ class ChatProvider extends ChangeNotifier {
   }
 
   List<String> get quickPromptTemplates => _prefs.quickPromptTemplates;
+
+  /// Context-aware next-turn input suggestions generated after the latest reply
+  /// in the current session (e.g. "确认，继续执行", "处理下一个待办").
+  List<String> get currentFollowUpSuggestions =>
+      List.unmodifiable(_followUpSuggestions[_currentSessionId] ?? const []);
+
+  void dismissFollowUpSuggestion([String? suggestion]) {
+    final sid = _currentSessionId;
+    if (sid == null) return;
+    if (suggestion == null) {
+      if (_followUpSuggestions.remove(sid) != null) {
+        _safeNotify();
+      }
+      return;
+    }
+    final list = _followUpSuggestions[sid];
+    if (list == null) return;
+    list.remove(suggestion);
+    if (list.isEmpty) {
+      _followUpSuggestions.remove(sid);
+    }
+    _safeNotify();
+  }
+
+  @visibleForTesting
+  void setFollowUpSuggestionsForTesting(
+    String sessionId,
+    List<String> suggestions,
+  ) {
+    if (suggestions.isEmpty) {
+      _followUpSuggestions.remove(sessionId);
+    } else {
+      _followUpSuggestions[sessionId] = List<String>.from(suggestions);
+    }
+    _safeNotify();
+  }
 
   Future<void> addQuickPromptTemplate(String template) async {
     final trimmed = template.trim();
@@ -1002,6 +1043,7 @@ class ChatProvider extends ChangeNotifier {
     }
     _sessionRuns.remove(sessionId)?.dispose();
     _queuedMessages.remove(sessionId);
+    _followUpSuggestions.remove(sessionId);
     _sessions.removeWhere((s) => s.id == sessionId);
     await _storage.deleteSession(sessionId);
     await _draftStore.remove(sessionId);
@@ -1031,6 +1073,7 @@ class ChatProvider extends ChangeNotifier {
       run.sessionApprovedTools.clear();
     }
     session.messages.clear();
+    _followUpSuggestions.remove(session.id);
     session.contextSummary = null;
     session.codexThreadId = null;
     session.inFlightAgentRun = null;
@@ -1622,6 +1665,7 @@ class ChatProvider extends ChangeNotifier {
         ? _sessions.where((s) => s.id == sessionId).firstOrNull
         : (currentSession ?? await createNewSession());
     if (targetSession == null) return;
+    _followUpSuggestions.remove(targetSession.id);
 
     if (isSessionRunning(targetSession.id)) {
       if (trimmed.isNotEmpty) {
@@ -2069,7 +2113,195 @@ class ChatProvider extends ChangeNotifier {
     }
   }
 
+  /// Cleans LLM output into at most 2 concise, concrete next-turn suggestions.
+  @visibleForTesting
+  static List<String> parseFollowUpSuggestions(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return const [];
+    final seen = <String>{};
+    final out = <String>[];
+
+    // Also tolerate JSON string arrays like ["继续处理下一条"].
+    Iterable<String> candidates;
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+      try {
+        final decoded = jsonDecode(trimmed);
+        if (decoded is List) {
+          candidates = decoded.map((e) => e.toString());
+        } else {
+          candidates = trimmed.split('\n');
+        }
+      } catch (_) {
+        candidates = trimmed.split('\n');
+      }
+    } else {
+      candidates = trimmed.split('\n');
+    }
+
+    for (final line in candidates) {
+      var cleaned = line
+          .replaceAll(RegExp(r'^[\s\-*•·✦✨\d.)、]+'), '')
+          .replaceAll(RegExp(r'^["「『《`]+|["」』》`]+$'), '')
+          .replaceAll(RegExp(r'[。！？.!?;；]+$'), '')
+          .trim();
+      if (cleaned.length < 2 || cleaned.length > 26) continue;
+      if (cleaned.toLowerCase() == 'none' ||
+          cleaned.toLowerCase() == 'null' ||
+          cleaned == '无' ||
+          cleaned == '暂无') {
+        continue;
+      }
+      if (seen.add(cleaned)) {
+        out.add(cleaned);
+        if (out.length >= 2) break;
+      }
+    }
+    return out;
+  }
+
+  /// Zero-cost contextual fallback when an auxiliary HTTP suggestion call is
+  /// unavailable (e.g. offline/OAuth-only Codex CLI). Stays quietly empty
+  /// rather than emitting generic canned filler.
+  @visibleForTesting
+  static List<String> extractHeuristicFollowUpSuggestions({
+    required String lastUserText,
+    required String lastAssistantText,
+  }) {
+    final reply = lastAssistantText.trim();
+    if (reply.isEmpty) return const [];
+
+    // 1) Explicit confirmation/approval request from assistant.
+    if (RegExp(
+      r'(?:请确认|是否继续|是否执行|需要我.*吗|要我.*吗|确认后|可以开始吗|是否要|确认一下)',
+    ).hasMatch(reply)) {
+      return const ['确认，继续执行'];
+    }
+
+    // 2) Extract a concrete short numbered/bulleted next step if listed near the end.
+    final tail = reply.length > 420 ? reply.substring(reply.length - 420) : reply;
+    if (RegExp(r'(?:接下来|下一步|你可以|建议|还可以|可选)').hasMatch(tail)) {
+      final optionMatches = RegExp(
+        r'^(?:[-*•]|\d+[.)、])\s*\*{0,2}([^\n：:（(]{3,18})',
+        multiLine: true,
+      ).allMatches(tail);
+      for (final m in optionMatches) {
+        final item = (m.group(1) ?? '')
+            .replaceAll(RegExp(r'[*`]+'), '')
+            .replaceAll(RegExp(r'[。！？.!?;；]+$'), '')
+            .trim();
+        if (item.length >= 3 && item.length <= 18) {
+          return [item];
+        }
+      }
+    }
+
+    // 3) Failure / error diagnosis follow-up.
+    if (RegExp(r'(?:失败|报错|出错|Exception|Error:|failed)').hasMatch(tail)) {
+      return const ['帮我定位并修复这个问题'];
+    }
+
+    return const [];
+  }
+
+  Future<void> _maybeGenerateFollowUpSuggestions(
+    ChatSession session, {
+    required ProviderProfile profile,
+    required String baseUrl,
+    required ApiFormat apiFormat,
+    required String activeModel,
+    required int runToken,
+  }) async {
+    if (_disposed) return;
+
+    // Extract latest user + assistant turn for concise contextual prediction.
+    String lastUser = '';
+    String lastAssistant = '';
+    for (final m in session.messages.reversed) {
+      if (lastAssistant.isEmpty && m.role == 'assistant' && !m.isSystemNotice) {
+        final t = m.textContent.trim();
+        if (t.isNotEmpty) lastAssistant = t;
+      } else if (lastUser.isEmpty &&
+          m.role == 'user' &&
+          !m.content.any((c) => c is ToolResultContent)) {
+        final t = m.textContent.trim();
+        if (t.isNotEmpty) lastUser = t;
+      }
+      if (lastUser.isNotEmpty && lastAssistant.isNotEmpty) break;
+    }
+    if (lastAssistant.isEmpty) return;
+
+    List<String> suggestions = const [];
+    final factory = _suggestionLlmFactory;
+    final auxModel = _prefs.auxModel?.trim();
+    final targetModel =
+        (auxModel != null && auxModel.isNotEmpty) ? auxModel : activeModel;
+    final isCodex = profile.apiFormat == ProviderProfile.codexCliFormat;
+    final canCallHttp = factory != null &&
+        profile.apiKey.trim().isNotEmpty &&
+        targetModel.trim().isNotEmpty &&
+        (!isCodex || baseUrl.trim().isNotEmpty);
+
+    if (canCallHttp) {
+      final clippedUser = lastUser.length > 240
+          ? lastUser.substring(0, 240)
+          : lastUser;
+      final clippedReply = lastAssistant.length > 520
+          ? lastAssistant.substring(lastAssistant.length - 520)
+          : lastAssistant;
+      final effectiveFormat = isCodex ? ApiFormat.openai : apiFormat;
+      final suggestionLlm = factory(LlmConfig(
+        apiKey: profile.apiKey,
+        baseUrl: baseUrl,
+        model: targetModel,
+        format: effectiveFormat,
+        maxTokens: 60,
+        thinkingBudget: 0,
+        temperature: 0.35,
+      ));
+      try {
+        final response = await suggestionLlm
+            .chat(
+              system:
+                  '你是用户的快捷输入建议助手。根据最近一轮对话，预测用户下一步最可能直接发给助手的 1 条最贴合场景的简短指令（最多 2 条）。要求：1) 必须紧扣上下文具体内容（如待确认动作、继续下一项任务、追问或验证），禁止空泛套话；2) 每条 4~18 个字，与用户语言一致；3) 每行一条，不要编号、引号、前缀或解释；4) 如果没有自然后续可留空。',
+              messages: [
+                {
+                  'role': 'user',
+                  'content': '用户：$clippedUser\n助手：$clippedReply',
+                },
+              ],
+              tools: const [],
+            )
+            .timeout(const Duration(seconds: 10));
+        final rawText = response.content
+            .where((b) => b.type == 'text' && b.text != null)
+            .map((b) => b.text!)
+            .join('\n');
+        suggestions = parseFollowUpSuggestions(rawText);
+      } catch (_) {
+        // Fall back quietly to lightweight contextual heuristics below.
+      } finally {
+        suggestionLlm.dispose();
+      }
+    }
+
+    if (suggestions.isEmpty) {
+      suggestions = extractHeuristicFollowUpSuggestions(
+        lastUserText: lastUser,
+        lastAssistantText: lastAssistant,
+      );
+    }
+
+    if (_disposed) return;
+    final run = _existingRunState(session.id);
+    if (run == null || run.runToken != runToken || run.isRunning) return;
+    if (suggestions.isEmpty) return;
+
+    _followUpSuggestions[session.id] = suggestions;
+    _safeNotify();
+  }
+
   Future<void> _runAgentForSession(ChatSession session) async {
+    _followUpSuggestions.remove(session.id);
     final run = _runStateFor(session.id);
     final runToken = ++run.runToken;
     final runAttemptId = _uuid.v4();
@@ -2539,6 +2771,11 @@ class ChatProvider extends ChangeNotifier {
       await codexBridge?.close();
       await tools.dispose();
 
+      final willRunQueuedFollowUp = completedNormally &&
+          !_disposed &&
+          isCurrentRun &&
+          (_queuedMessages[session.id]?.trim().isNotEmpty ?? false);
+
       if (completedNormally && !_disposed && isCurrentRun) {
         unawaited(_maybeGenerateAuxTitle(
           session,
@@ -2546,6 +2783,16 @@ class ChatProvider extends ChangeNotifier {
           baseUrl: baseUrl,
           apiFormat: apiFormat,
         ));
+        if (!willRunQueuedFollowUp) {
+          unawaited(_maybeGenerateFollowUpSuggestions(
+            session,
+            profile: profile,
+            baseUrl: baseUrl,
+            apiFormat: apiFormat,
+            activeModel: primaryModel,
+            runToken: runToken,
+          ));
+        }
         final spokenText = completedAssistantText;
         if (voiceConversationMode &&
             !_isAppInBackground &&
@@ -2556,10 +2803,6 @@ class ChatProvider extends ChangeNotifier {
         }
       }
 
-      final willRunQueuedFollowUp = completedNormally &&
-          !_disposed &&
-          isCurrentRun &&
-          (_queuedMessages[session.id]?.trim().isNotEmpty ?? false);
       if (!willRunQueuedFollowUp &&
           !_disposed &&
           isCurrentRun &&

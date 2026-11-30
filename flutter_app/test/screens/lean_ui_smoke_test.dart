@@ -879,8 +879,10 @@ void main() {
       '帮我总结今天的待办事项',
     );
 
-    // When system speech recognition is unavailable, show a SnackBar with a
-    // direct "去配置" shortcut to configure an STT model.
+    // Clear draft so right capsule button returns to mic, then test fallback
+    // when system speech recognition is unavailable.
+    await tester.enterText(find.byType(TextField).last, '');
+    await tester.pumpAndSettle();
     speechUnavailable = true;
     await tester.tap(voiceBtn);
     await tester.pumpAndSettle();
@@ -1305,19 +1307,39 @@ void main() {
     expect(exportedPath, contains('/exports/'));
     expect(exportedPath, endsWith('.md'));
 
-    // 6) Quick prompt templates append to composer WITHOUT auto-sending.
+    // 6) Cindy-style wide capsule composer + contextual AI follow-up suggestion pill.
     ScaffoldMessenger.of(tester.element(find.byType(ChatScreen)))
         .clearSnackBars();
     await tester.pumpAndSettle();
+
+    // Capsule keeps TextField generously wide on 353dp screen (no 3-icon squeeze).
+    final textFieldSize = tester.getSize(find.byType(TextField).last);
+    expect(textFieldSize.width, greaterThanOrEqualTo(200));
+    expect(find.byKey(const ValueKey('composer-attach-button')), findsOneWidget);
+    expect(find.byKey(const ValueKey('composer-voice-button')), findsOneWidget);
+    expect(find.byKey(const ValueKey('composer-send-button')), findsNothing);
+    expect(find.byKey(const ValueKey('composer-templates-button')), findsNothing);
+
+    // Contextual AI suggestion floats above the capsule; tapping fills composer
+    // WITHOUT auto-sending and morphs mic -> send button.
     final initialMessageCount = session.messages.length;
-    await tester.tap(find.byKey(const ValueKey('composer-templates-button')));
+    provider.setFollowUpSuggestionsForTesting(
+      session.id,
+      const ['处理下下一个待办工单'],
+    );
     await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('quick-templates-sheet')), findsOneWidget);
-    await tester.tap(find.byKey(const ValueKey('quick-template-item-0')));
+    final suggestionPill = find.byKey(const ValueKey('followup-suggestion-0'));
+    expect(suggestionPill, findsOneWidget);
+    expect(find.text('处理下下一个待办工单'), findsOneWidget);
+
+    await tester.tap(suggestionPill);
     await tester.pumpAndSettle();
     expect(session.messages.length, initialMessageCount);
+    expect(find.byKey(const ValueKey('followup-suggestion-0')), findsNothing);
     final composerField = tester.widget<TextField>(find.byType(TextField).last);
-    expect(composerField.controller?.text, isNotEmpty);
+    expect(composerField.controller?.text, '处理下下一个待办工单');
+    expect(find.byKey(const ValueKey('composer-send-button')), findsOneWidget);
+    expect(find.byKey(const ValueKey('composer-voice-button')), findsNothing);
     expect(tester.takeException(), isNull);
   });
 

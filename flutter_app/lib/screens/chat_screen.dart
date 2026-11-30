@@ -60,6 +60,7 @@ class _ChatScreenState extends State<ChatScreen> {
   void initState() {
     super.initState();
     _inputController.addListener(_onInputChanged);
+    _inputFocus.addListener(_onInputChanged);
   }
 
   void _onInputChanged() {
@@ -69,6 +70,7 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void dispose() {
     _inputController.removeListener(_onInputChanged);
+    _inputFocus.removeListener(_onInputChanged);
     final activeVoiceOp = _voiceOperationId;
     if (activeVoiceOp != null) {
       NativeBridge.stopRecording(activeVoiceOp).catchError((_) => null);
@@ -224,32 +226,19 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
-  /// Appends a reusable prompt template into the composer without auto-sending.
-  void _appendQuickTemplate(ChatProvider provider, String template) {
-    final trimmed = template.trim();
+  /// Fills a contextual AI follow-up suggestion into the composer so the user
+  /// can send immediately or tweak a word before sending.
+  void _applyFollowUpSuggestion(ChatProvider provider, String suggestion) {
+    final trimmed = suggestion.trim();
     if (trimmed.isEmpty) return;
-    final existing = _inputController.text;
-    final next = existing.trim().isEmpty
-        ? trimmed
-        : '${existing.trimRight()}\n$trimmed';
-    _inputController.text = next;
-    _inputController.selection = TextSelection.collapsed(offset: next.length);
+    _inputController.text = trimmed;
+    _inputController.selection = TextSelection.collapsed(offset: trimmed.length);
     final sid = provider.currentSessionId;
     if (sid != null) {
-      provider.saveDraft(sid, next);
+      provider.saveDraft(sid, trimmed);
     }
+    provider.dismissFollowUpSuggestion();
     _inputFocus.requestFocus();
-  }
-
-  Future<void> _openQuickTemplatesSheet(ChatProvider provider) async {
-    final picked = await showModalBottomSheet<String>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (_) => _QuickTemplatesSheet(provider: provider),
-    );
-    if (picked == null || !mounted) return;
-    _appendQuickTemplate(provider, picked);
   }
 
   Future<void> _forkFromMessage(
@@ -758,6 +747,9 @@ class _ChatScreenState extends State<ChatScreen> {
                 tooltip: provider.voiceConversationMode
                     ? '关闭语音对话模式'
                     : '开启语音对话模式（识别自动发送并离线朗读）',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                 onPressed: () {
                   final next = !provider.voiceConversationMode;
                   provider.setVoiceConversationMode(next);
@@ -783,6 +775,9 @@ class _ChatScreenState extends State<ChatScreen> {
               if (browser.hasSession)
                 IconButton(
                   tooltip: browser.isLoading ? '浏览器加载中' : '查看内置浏览器',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                   onPressed: () {
                     Navigator.push(
                       context,
@@ -803,11 +798,17 @@ class _ChatScreenState extends State<ChatScreen> {
                 ),
               IconButton(
                 tooltip: '新对话',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                 icon: const Icon(Icons.edit_square, size: 20),
                 onPressed: () => provider.createNewSession(),
               ),
               IconButton(
                 tooltip: '设置',
+                visualDensity: VisualDensity.compact,
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                 icon: const Icon(Icons.tune_rounded, size: 20),
                 onPressed: () {
                   Navigator.push(
@@ -821,6 +822,7 @@ class _ChatScreenState extends State<ChatScreen> {
                 tooltip: '更多操作',
                 icon: const Icon(Icons.more_vert_rounded, size: 20),
                 padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
                 onSelected: (value) {
                   if (session == null) return;
                   if (value == 'outline') {
@@ -1314,24 +1316,83 @@ class _ChatScreenState extends State<ChatScreen> {
     final queuedText = provider.currentQueuedMessage;
     final currentText = _inputController.text;
     final trimmedInput = currentText.trim();
+    final hasMessages = provider.currentSession?.messages.isNotEmpty == true;
+    final suggestions = provider.currentFollowUpSuggestions;
+    final showSuggestions = !provider.isRunning &&
+        suggestions.isNotEmpty &&
+        trimmedInput.isEmpty &&
+        attachments.isEmpty &&
+        (queuedText == null || queuedText.isEmpty) &&
+        !_recordingVoice &&
+        !_listeningSystemSpeech &&
+        !_transcribingVoice;
     final showSlashHints = trimmedInput.startsWith('/') &&
         !trimmedInput.contains(' ') &&
         (provider.prefs.imageGenModel.isNotEmpty ||
             provider.prefs.videoGenModel.isNotEmpty);
     final hasStt = provider.prefs.sttModel.isNotEmpty;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isVoiceActive =
+        _recordingVoice || _listeningSystemSpeech || _transcribingVoice;
+    final canSendIdle = trimmedInput.isNotEmpty || attachments.isNotEmpty;
+
+    final capsuleBg = isDark
+        ? cs.surfaceContainerHigh
+        : cs.surfaceContainerHigh.withValues(alpha: 0.65);
+    final capsuleBorder = _inputFocus.hasFocus
+        ? cs.primary.withValues(alpha: 0.7)
+        : cs.outlineVariant.withValues(alpha: 0.8);
+    final innerBtnBg =
+        isDark ? cs.surfaceContainerHighest : cs.surfaceContainerLowest;
 
     return SafeArea(
       top: false,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
+        padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
         decoration: BoxDecoration(
-          color: cs.surfaceContainerLowest,
-          border: Border(top: BorderSide(color: cs.outlineVariant)),
+          color: cs.surface,
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
+            if (showSuggestions)
+              Padding(
+                key: const ValueKey('composer-followup-suggestions'),
+                padding: const EdgeInsets.only(bottom: 8),
+                child: suggestions.length == 1
+                    ? _buildFollowUpPill(
+                        context,
+                        provider: provider,
+                        cs: cs,
+                        isDark: isDark,
+                        text: suggestions.first,
+                        index: 0,
+                        fullWidth: true,
+                      )
+                    : SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        child: Row(
+                          children: [
+                            for (var i = 0; i < suggestions.length; i++)
+                              Padding(
+                                padding: EdgeInsets.only(
+                                  right: i == suggestions.length - 1 ? 0 : 8,
+                                ),
+                                child: _buildFollowUpPill(
+                                  context,
+                                  provider: provider,
+                                  cs: cs,
+                                  isDark: isDark,
+                                  text: suggestions[i],
+                                  index: i,
+                                  fullWidth: false,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+              ),
             if (queuedText != null && queuedText.isNotEmpty)
               Container(
                 key: const ValueKey('queued-message-banner'),
@@ -1444,128 +1505,275 @@ class _ChatScreenState extends State<ChatScreen> {
                   ],
                 ),
               ),
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                IconButton(
-                  tooltip: '添加附件',
-                  visualDensity: VisualDensity.compact,
-                  constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                  padding: EdgeInsets.zero,
-                  icon: const Icon(Icons.attach_file_rounded, size: 20),
-                  onPressed:
-                      provider.isRunning ? null : () => _pickAttachment(provider),
-                ),
-                IconButton(
-                  key: const ValueKey('composer-templates-button'),
-                  tooltip: '快捷提示词模板（追加到输入框）',
-                  visualDensity: VisualDensity.compact,
-                  constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                  padding: EdgeInsets.zero,
-                  icon: const Icon(Icons.bolt_rounded, size: 20),
-                  onPressed: () => _openQuickTemplatesSheet(provider),
-                ),
-                IconButton(
-                  key: const ValueKey('composer-voice-button'),
-                  tooltip: _recordingVoice
-                      ? '停止录音并转写'
-                      : (_listeningSystemSpeech
-                          ? '结束系统语音识别'
-                          : (_transcribingVoice
-                              ? '正在转写...'
-                              : (hasStt ? '语音输入（STT 模型转写）' : '语音输入'))),
-                  visualDensity: VisualDensity.compact,
-                  constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
-                  padding: EdgeInsets.zero,
-                  icon: _transcribingVoice
-                      ? SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: cs.primary,
+            AnimatedContainer(
+              key: const ValueKey('composer-capsule'),
+              duration: const Duration(milliseconds: 140),
+              padding: const EdgeInsets.fromLTRB(6, 5, 6, 5),
+              decoration: BoxDecoration(
+                color: capsuleBg,
+                borderRadius: BorderRadius.circular(28),
+                border: Border.all(color: capsuleBorder, width: 1),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  SizedBox(
+                    width: 36,
+                    height: 36,
+                    child: Material(
+                      color: innerBtnBg,
+                      shape: const CircleBorder(),
+                      clipBehavior: Clip.antiAlias,
+                      child: IconButton(
+                        key: const ValueKey('composer-attach-button'),
+                        tooltip: '添加附件',
+                        padding: EdgeInsets.zero,
+                        icon: Icon(
+                          Icons.add_rounded,
+                          size: 20,
+                          color: provider.isRunning
+                              ? cs.onSurface.withValues(alpha: 0.35)
+                              : cs.onSurfaceVariant,
+                        ),
+                        onPressed: provider.isRunning
+                            ? null
+                            : () => _pickAttachment(provider),
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: ComposerFieldMarker(
+                      child: TextField(
+                        controller: _inputController,
+                        focusNode: _inputFocus,
+                        minLines: 1,
+                        maxLines: 5,
+                        textInputAction: TextInputAction.newline,
+                        onChanged: (value) {
+                          final sid = provider.currentSessionId;
+                          if (sid != null) {
+                            provider.saveDraft(sid, value);
+                          }
+                        },
+                        decoration: InputDecoration(
+                          isDense: true,
+                          filled: false,
+                          hintText: _recordingVoice
+                              ? '正在录音，点击停止...'
+                              : (_listeningSystemSpeech
+                                  ? '请说话，正在识别...'
+                                  : (provider.isRunning
+                                      ? '可输入下一条排队...'
+                                      : (hasMessages
+                                          ? '继续聊一聊...'
+                                          : '给 Agent 下达任务...'))),
+                          hintMaxLines: 1,
+                          hintStyle: TextStyle(
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.78),
+                            overflow: TextOverflow.ellipsis,
                           ),
-                        )
-                      : Icon(
-                          (_recordingVoice || _listeningSystemSpeech)
-                              ? Icons.stop_circle_rounded
-                              : Icons.mic_none_rounded,
-                          color: (_recordingVoice || _listeningSystemSpeech)
-                              ? AppColors.statusRed
-                              : null,
-                        ),
-                  onPressed: _transcribingVoice
-                      ? null
-                      : () => _toggleVoiceInput(provider),
-                ),
-                Expanded(
-                  child: ComposerFieldMarker(
-                    child: TextField(
-                      controller: _inputController,
-                      focusNode: _inputFocus,
-                      minLines: 1,
-                      maxLines: 5,
-                      textInputAction: TextInputAction.newline,
-                      onChanged: (value) {
-                        final sid = provider.currentSessionId;
-                        if (sid != null) {
-                          provider.saveDraft(sid, value);
-                        }
-                      },
-                      decoration: InputDecoration(
-                        hintText: _recordingVoice
-                            ? '正在录音，点击麦克风停止并转写...'
-                            : (_listeningSystemSpeech
-                                ? '请说话，正在系统语音识别...'
-                                : (provider.isRunning
-                                    ? '生成中，可输入下一条排队或插话...'
-                                    : '给 Agent 下达任务（/image 直出生图）...')),
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 11,
-                        ),
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(22),
-                          borderSide: BorderSide(color: cs.outlineVariant),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(22),
-                          borderSide: BorderSide(color: cs.outlineVariant),
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                          border: InputBorder.none,
+                          enabledBorder: InputBorder.none,
+                          focusedBorder: InputBorder.none,
                         ),
                       ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 6),
-                if (provider.isRunning && trimmedInput.isNotEmpty) ...[
-                  IconButton.filledTonal(
-                    key: const ValueKey('composer-queue-send-button'),
-                    tooltip: '排队发送',
-                    icon: const Icon(Icons.schedule_send_rounded, size: 20),
-                    onPressed: () => _send(provider),
-                  ),
-                  const SizedBox(width: 6),
-                ],
-                provider.isRunning
-                    ? IconButton.filled(
+                  if (provider.isRunning && trimmedInput.isNotEmpty) ...[
+                    SizedBox(
+                      width: 36,
+                      height: 36,
+                      child: IconButton.filledTonal(
+                        key: const ValueKey('composer-queue-send-button'),
+                        tooltip: '排队发送',
+                        padding: EdgeInsets.zero,
+                        icon: const Icon(Icons.schedule_send_rounded, size: 18),
+                        onPressed: () => _send(provider),
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                  ],
+                  if (isVoiceActive)
+                    SizedBox(
+                      width: 36,
+                      height: 36,
+                      child: Material(
+                        color: (_recordingVoice || _listeningSystemSpeech)
+                            ? AppColors.statusRed.withValues(alpha: 0.14)
+                            : innerBtnBg,
+                        shape: const CircleBorder(),
+                        clipBehavior: Clip.antiAlias,
+                        child: IconButton(
+                          key: const ValueKey('composer-voice-button'),
+                          tooltip: _recordingVoice
+                              ? '停止录音并转写'
+                              : (_listeningSystemSpeech
+                                  ? '结束系统语音识别'
+                                  : '正在转写...'),
+                          padding: EdgeInsets.zero,
+                          icon: _transcribingVoice
+                              ? SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: cs.primary,
+                                  ),
+                                )
+                              : const Icon(
+                                  Icons.stop_circle_rounded,
+                                  size: 20,
+                                  color: AppColors.statusRed,
+                                ),
+                          onPressed: _transcribingVoice
+                              ? null
+                              : () => _toggleVoiceInput(provider),
+                        ),
+                      ),
+                    )
+                  else if (provider.isRunning)
+                    SizedBox(
+                      width: 36,
+                      height: 36,
+                      child: IconButton.filled(
                         tooltip: '停止',
+                        padding: EdgeInsets.zero,
                         style: IconButton.styleFrom(
                           backgroundColor: AppColors.statusRed,
                           foregroundColor: Colors.white,
                         ),
-                        icon: const Icon(Icons.stop_rounded),
+                        icon: const Icon(Icons.stop_rounded, size: 19),
                         onPressed: provider.cancelAgent,
-                      )
-                    : IconButton.filled(
+                      ),
+                    )
+                  else if (canSendIdle)
+                    SizedBox(
+                      width: 36,
+                      height: 36,
+                      child: IconButton.filled(
+                        key: const ValueKey('composer-send-button'),
                         tooltip: '发送',
-                        icon: const Icon(Icons.arrow_upward_rounded),
+                        padding: EdgeInsets.zero,
+                        icon: const Icon(Icons.arrow_upward_rounded, size: 20),
                         onPressed: () => _send(provider),
                       ),
-              ],
+                    )
+                  else
+                    SizedBox(
+                      width: 36,
+                      height: 36,
+                      child: Material(
+                        color: innerBtnBg,
+                        shape: const CircleBorder(),
+                        clipBehavior: Clip.antiAlias,
+                        child: IconButton(
+                          key: const ValueKey('composer-voice-button'),
+                          tooltip: hasStt ? '语音输入（STT 模型转写）' : '语音输入',
+                          padding: EdgeInsets.zero,
+                          icon: Icon(
+                            Icons.mic_none_rounded,
+                            size: 20,
+                            color: cs.onSurfaceVariant,
+                          ),
+                          onPressed: () => _toggleVoiceInput(provider),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildFollowUpPill(
+    BuildContext context, {
+    required ChatProvider provider,
+    required ColorScheme cs,
+    required bool isDark,
+    required String text,
+    required int index,
+    required bool fullWidth,
+  }) {
+    final pillColor =
+        isDark ? cs.surfaceContainerHigh : cs.surfaceContainerLowest;
+    final content = InkWell(
+      key: ValueKey('followup-suggestion-$index'),
+      borderRadius: BorderRadius.circular(24),
+      onTap: () => _applyFollowUpSuggestion(provider, text),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(14, 10, fullWidth ? 8 : 14, 10),
+        child: Row(
+          mainAxisSize: fullWidth ? MainAxisSize.max : MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.auto_awesome_outlined,
+              size: 16,
+              color: cs.onSurfaceVariant,
+            ),
+            const SizedBox(width: 8),
+            if (fullWidth)
+              Expanded(
+                child: Text(
+                  text,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w500,
+                    color: cs.onSurface,
+                  ),
+                ),
+              )
+            else
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 240),
+                child: Text(
+                  text,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                    color: cs.onSurface,
+                  ),
+                ),
+              ),
+            if (fullWidth) ...[
+              const SizedBox(width: 4),
+              InkResponse(
+                key: const ValueKey('followup-suggestion-dismiss'),
+                radius: 16,
+                onTap: () => provider.dismissFollowUpSuggestion(text),
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Icon(
+                    Icons.close_rounded,
+                    size: 15,
+                    color: cs.onSurfaceVariant.withValues(alpha: 0.7),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+
+    return Material(
+      color: pillColor,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(24),
+        side: BorderSide(color: cs.outlineVariant.withValues(alpha: 0.75)),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: content,
     );
   }
 }
@@ -2432,148 +2640,6 @@ class _MessageOutlineSheet extends StatelessWidget {
             ),
           ),
         ],
-      ),
-    );
-  }
-}
-
-class _QuickTemplatesSheet extends StatefulWidget {
-  const _QuickTemplatesSheet({required this.provider});
-
-  final ChatProvider provider;
-
-  @override
-  State<_QuickTemplatesSheet> createState() => _QuickTemplatesSheetState();
-}
-
-class _QuickTemplatesSheetState extends State<_QuickTemplatesSheet> {
-  final TextEditingController _newController = TextEditingController();
-
-  @override
-  void dispose() {
-    _newController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _addTemplate() async {
-    final text = _newController.text.trim();
-    if (text.isEmpty) return;
-    await widget.provider.addQuickPromptTemplate(text);
-    _newController.clear();
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _removeTemplate(String item) async {
-    await widget.provider.removeQuickPromptTemplate(item);
-    if (mounted) setState(() {});
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = Theme.of(context);
-    final cs = theme.colorScheme;
-    final templates = widget.provider.quickPromptTemplates;
-
-    return SafeArea(
-      child: Padding(
-        padding: EdgeInsets.only(
-          bottom: MediaQuery.viewInsetsOf(context).bottom,
-        ),
-        child: ConstrainedBox(
-          key: const ValueKey('quick-templates-sheet'),
-          constraints: BoxConstraints(
-            maxHeight: MediaQuery.sizeOf(context).height * 0.72,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      '快捷提示词模板',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '点选仅追加到输入框，不会自动发送，方便继续补充内容。',
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        key: const ValueKey('quick-template-add-input'),
-                        controller: _newController,
-                        decoration: const InputDecoration(
-                          hintText: '新增常用提示词模板...',
-                          isDense: true,
-                          border: OutlineInputBorder(),
-                        ),
-                        onSubmitted: (_) => _addTemplate(),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    FilledButton.tonal(
-                      key: const ValueKey('quick-template-add-button'),
-                      onPressed: _addTemplate,
-                      child: const Text('添加'),
-                    ),
-                  ],
-                ),
-              ),
-              const Divider(height: 1),
-              if (templates.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.all(24),
-                  child: Center(child: Text('暂无快捷模板，可在上方添加')),
-                )
-              else
-                Flexible(
-                  child: ListView.separated(
-                    shrinkWrap: true,
-                    itemCount: templates.length,
-                    separatorBuilder: (_, __) => const Divider(height: 1),
-                    itemBuilder: (context, index) {
-                      final item = templates[index];
-                      return ListTile(
-                        key: ValueKey('quick-template-item-$index'),
-                        dense: true,
-                        leading: Icon(
-                          Icons.bolt_rounded,
-                          size: 18,
-                          color: cs.primary,
-                        ),
-                        title: Text(
-                          item,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        trailing: IconButton(
-                          tooltip: '删除模板',
-                          icon: const Icon(Icons.close_rounded, size: 17),
-                          onPressed: () => _removeTemplate(item),
-                        ),
-                        onTap: () => Navigator.of(context).pop(item),
-                      );
-                    },
-                  ),
-                ),
-            ],
-          ),
-        ),
       ),
     );
   }
