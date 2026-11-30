@@ -7,10 +7,12 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   late int newChatCount;
   late int searchCount;
+  late int toggleSidebarCount;
 
   setUp(() {
     newChatCount = 0;
     searchCount = 0;
+    toggleSidebarCount = 0;
   });
 
   tearDown(() {
@@ -23,6 +25,7 @@ void main() {
         builder: (context, child) => AppHardwareShortcuts(
           onNewChat: () => newChatCount++,
           onFocusSessionSearch: () => searchCount++,
+          onToggleSidebar: () => toggleSidebarCount++,
           child: child!,
         ),
         home: Scaffold(
@@ -63,7 +66,8 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('Ctrl+N creates a new chat and Ctrl+F opens session search',
+  testWidgets(
+      'Ctrl+N creates a new chat, Ctrl+F opens search, and Ctrl+B toggles sidebar',
       (tester) async {
     await pumpShell(tester);
 
@@ -72,9 +76,12 @@ void main() {
 
     await pressWithControl(tester, LogicalKeyboardKey.keyF);
     expect(searchCount, 1);
+
+    await pressWithControl(tester, LogicalKeyboardKey.keyB);
+    expect(toggleSidebarCount, 1);
   });
 
-  testWidgets('the composer keeps Ctrl+N', (tester) async {
+  testWidgets('the composer keeps Ctrl+N and Ctrl+B', (tester) async {
     await pumpShell(tester);
 
     await tester.tap(find.byKey(const Key('composer')));
@@ -84,6 +91,9 @@ void main() {
 
     await pressWithControl(tester, LogicalKeyboardKey.keyN);
     expect(newChatCount, 1);
+
+    await pressWithControl(tester, LogicalKeyboardKey.keyB);
+    expect(toggleSidebarCount, 1);
   });
 
   testWidgets('another focused text field does not lose the keys to the shell',
@@ -97,9 +107,11 @@ void main() {
 
     await pressWithControl(tester, LogicalKeyboardKey.keyN);
     await pressWithControl(tester, LogicalKeyboardKey.keyF);
+    await pressWithControl(tester, LogicalKeyboardKey.keyB);
 
     expect(newChatCount, 0);
     expect(searchCount, 0);
+    expect(toggleSidebarCount, 0);
     // The shell sees a non-composer editable field and stands down; the dialog
     // field keeps focus because the keys were not consumed.
     expect(AppHardwareShortcuts.isBlockedByEditableFocus(), isTrue);

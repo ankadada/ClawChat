@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui';
 
 import 'package:clawchat/app.dart';
 import 'package:clawchat/models/chat_models.dart';
@@ -233,6 +234,253 @@ void main() {
     expect(chatRect.left, greaterThanOrEqualTo(sidebarRect.right));
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+    'ResponsiveHomeShell unfolded sidebar defaults open, collapses to full-width chat, preserves draft, shows status badge when collapsed, and re-expands cleanly',
+    (tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(718.67, 781.33);
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final provider = (await tester.runAsync(() async {
+        final p = await buildReadyProvider();
+        await p.createNewSession(reuseEmpty: false);
+        return p;
+      }))!;
+      addTearDown(provider.dispose);
+
+      // Simulate another session waiting on tool approval so we can verify
+      // the attention badge visibility across expanded vs collapsed states.
+      final secondSession = provider.sessions.firstWhere(
+        (s) => s.id != provider.currentSessionId,
+      );
+      final approvalFuture = provider.requestToolApprovalForTesting(
+        const ToolApprovalRequest(
+          toolName: 'write_file',
+          arguments: {'path': 'report.md'},
+          risk: ToolRisk.dangerous,
+          operationId: 'op-collapse-badge-1',
+        ),
+        sessionId: secondSession.id,
+        sessionTitle: secondSession.title,
+      );
+
+      await tester.pumpWidget(
+        wrapWithProviders(provider, const ResponsiveHomeShell()),
+      );
+      await tester.pumpAndSettle();
+
+      // 1) Expanded by default on unfolded foldable.
+      expect(
+        find.byKey(const ValueKey('responsive-dual-pane-shell')),
+        findsOneWidget,
+      );
+      expect(find.byType(ChatSessionsScreen), findsOneWidget);
+      final toggleBtn = find.byKey(const ValueKey('chat-sidebar-toggle-button'));
+      expect(toggleBtn, findsOneWidget);
+      expect(
+        tester.widget<IconButton>(toggleBtn).tooltip,
+        '收起会话列表',
+      );
+      // Badge is omitted while the sidebar itself already displays active groups.
+      expect(
+        find.byKey(const ValueKey('chat-drawer-status-badge')),
+        findsNothing,
+      );
+
+      final initialChatRect = tester.getRect(find.byType(ChatScreen));
+      expect(initialChatRect.left, greaterThan(240));
+      expect(initialChatRect.width, lessThan(500));
+
+      // Type a draft in the chat composer to verify it survives collapse/expand.
+      final chatComposer = find.descendant(
+        of: find.byType(ChatScreen),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(chatComposer, '保留宽屏草稿');
+      await tester.pump();
+
+      // 2) Tap collapse -> verify mid-animation has zero overflow, then settle.
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 90));
+      expect(tester.takeException(), isNull);
+      await tester.pumpAndSettle();
+
+      // Sidebar is fully retracted; ChatScreen spans the entire 718.67dp width.
+      expect(find.byType(ChatSessionsScreen), findsNothing);
+      final fullWidthChatRect = tester.getRect(find.byType(ChatScreen));
+      expect(fullWidthChatRect.left, closeTo(0.0, 0.5));
+      expect(fullWidthChatRect.width, closeTo(718.67, 1.0));
+      expect(
+        tester.widget<IconButton>(toggleBtn).tooltip,
+        '展开会话列表',
+      );
+      // Status badge surfaces on the collapsed toggle button so background
+      // approvals / running tasks remain visible.
+      expect(
+        find.byKey(const ValueKey('chat-drawer-status-badge')),
+        findsOneWidget,
+      );
+      // Draft text survived the layout transition intact.
+      expect(
+        tester.widget<TextField>(chatComposer).controller?.text,
+        '保留宽屏草稿',
+      );
+
+      // 3) Fold to cover screen while collapsed -> uses normal mobile drawer,
+      // then unfold again -> remembers collapsed full-width state.
+      tester.view.physicalSize = const Size(353.3, 792.0);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('responsive-dual-pane-shell')),
+        findsNothing,
+      );
+      expect(toggleBtn, findsNothing);
+      expect(
+        find.byKey(const ValueKey('chat-drawer-status-badge')),
+        findsOneWidget,
+      );
+
+      tester.view.physicalSize = const Size(718.67, 781.33);
+      await tester.pumpAndSettle();
+      expect(find.byType(ChatSessionsScreen), findsNothing);
+      expect(
+        tester.getRect(find.byType(ChatScreen)).width,
+        closeTo(718.67, 1.0),
+      );
+
+      // 4) Tap expand -> sidebar glides back out and restores dual-pane.
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 90));
+      expect(tester.takeException(), isNull);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(ChatSessionsScreen), findsOneWidget);
+      final restoredSidebarRect = tester.getRect(
+        find.byType(ChatSessionsScreen),
+      );
+      final restoredChatRect = tester.getRect(find.byType(ChatScreen));
+      expect(restoredChatRect.left, greaterThanOrEqualTo(restoredSidebarRect.right));
+      expect(
+        tester.widget<IconButton>(toggleBtn).tooltip,
+        '收起会话列表',
+      );
+      expect(
+        find.byKey(const ValueKey('chat-drawer-status-badge')),
+        findsNothing,
+      );
+      expect(
+        tester.widget<TextField>(chatComposer).controller?.text,
+        '保留宽屏草稿',
+      );
+
+      // 5) Rapid double-tap mid-animation and Ctrl+B shortcut stay clean.
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 60));
+      await tester.tap(toggleBtn);
+      await tester.pumpAndSettle();
+      expect(find.byType(ChatSessionsScreen), findsOneWidget);
+
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+      expect(find.byType(ChatSessionsScreen), findsNothing);
+
+      provider.respondToToolApproval(false, sessionId: secondSession.id);
+      expect(await approvalFuture, isFalse);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'ResponsiveHomeShell collapsible sidebar handles 600dp @ 1.3x scale, book-posture hinge, sidebar search focus, and reduced motion without overflow',
+    (tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(600.0, 800.0);
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final provider = (await tester.runAsync(buildReadyProvider))!;
+      addTearDown(provider.dispose);
+
+      // 1) Minimum dual-pane breakpoint (600dp) at 1.3x text scale.
+      await tester.pumpWidget(
+        wrapWithProviders(provider, const ResponsiveHomeShell(), textScale: 1.3),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(ChatSessionsScreen), findsOneWidget);
+
+      // Focus the sidebar search field, then collapse -> sidebar focus clears.
+      final sidebarSearch = find.descendant(
+        of: find.byType(ChatSessionsScreen),
+        matching: find.byType(TextField),
+      );
+      await tester.tap(sidebarSearch);
+      await tester.pumpAndSettle();
+      expect(FocusManager.instance.primaryFocus, isNotNull);
+
+      final toggleBtn = find.byKey(const ValueKey('chat-sidebar-toggle-button'));
+      await tester.tap(toggleBtn);
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(tester.takeException(), isNull);
+      await tester.pumpAndSettle();
+
+      expect(find.byType(ChatSessionsScreen), findsNothing);
+      expect(tester.getRect(find.byType(ChatScreen)).width, closeTo(600.0, 1.0));
+      expect(tester.takeException(), isNull);
+
+      // 2) Book-posture vertical hinge (800x600 with 20dp hinge) + reduced motion.
+      tester.view.physicalSize = const Size(800.0, 600.0);
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<ChatProvider>.value(value: provider),
+            ChangeNotifierProvider<BrowserService>.value(
+              value: provider.browserService,
+            ),
+          ],
+          child: MaterialApp(
+            builder: (context, inner) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                disableAnimations: true,
+                displayFeatures: const [
+                  DisplayFeature(
+                    bounds: Rect.fromLTWH(390, 0, 20, 600),
+                    type: DisplayFeatureType.hinge,
+                    state: DisplayFeatureState.postureFlat,
+                  ),
+                ],
+              ),
+              child: inner ?? const SizedBox.shrink(),
+            ),
+            home: const ResponsiveHomeShell(
+              key: ValueKey('book-posture-shell'),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Expanded by default with hinge gap between sidebar and chat.
+      expect(find.byType(ChatSessionsScreen), findsOneWidget);
+      final hingeSidebarRect = tester.getRect(find.byType(ChatSessionsScreen));
+      final hingeChatRect = tester.getRect(find.byType(ChatScreen));
+      expect(hingeChatRect.left - hingeSidebarRect.right, closeTo(20.0, 1.0));
+
+      // With disableAnimations: true, single tap collapses immediately to 800dp.
+      await tester.tap(toggleBtn);
+      await tester.pump();
+      expect(find.byType(ChatSessionsScreen), findsNothing);
+      expect(tester.getRect(find.byType(ChatScreen)).width, closeTo(800.0, 1.0));
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('SettingsScreen with loaded skills and ModelApiSettingsScreen stay overflow-free at 718dp + 1.3x scale', (tester) async {
     tester.view.devicePixelRatio = 1.0;

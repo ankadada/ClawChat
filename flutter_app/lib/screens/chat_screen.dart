@@ -37,9 +37,13 @@ class ChatScreen extends StatefulWidget {
   const ChatScreen({
     super.key,
     this.showDrawerButton = true,
+    this.isSidebarCollapsed = false,
+    this.onToggleSidebar,
   });
 
   final bool showDrawerButton;
+  final bool isSidebarCollapsed;
+  final VoidCallback? onToggleSidebar;
 
   @override
   State<ChatScreen> createState() => _ChatScreenState();
@@ -904,7 +908,42 @@ class _ChatScreenState extends State<ChatScreen> {
                       );
                     },
                   )
-                : null,
+                : widget.onToggleSidebar != null
+                    ? Builder(
+                        builder: (ctx) {
+                          final badgeCount = otherAttention > 0
+                              ? otherAttention
+                              : otherRunning;
+                          final badgeColor = otherAttention > 0
+                              ? AppColors.statusAmber
+                              : cs.primary;
+                          final showBadge =
+                              widget.isSidebarCollapsed && badgeCount > 0;
+                          final baseIcon = Icon(
+                            widget.isSidebarCollapsed
+                                ? Icons.menu_rounded
+                                : Icons.menu_open_rounded,
+                          );
+                          return IconButton(
+                            key: const ValueKey('chat-sidebar-toggle-button'),
+                            tooltip: widget.isSidebarCollapsed
+                                ? '展开会话列表'
+                                : '收起会话列表',
+                            onPressed: widget.onToggleSidebar,
+                            icon: showBadge
+                                ? Badge.count(
+                                    key: const ValueKey(
+                                      'chat-drawer-status-badge',
+                                    ),
+                                    count: badgeCount,
+                                    backgroundColor: badgeColor,
+                                    child: baseIcon,
+                                  )
+                                : baseIcon,
+                          );
+                        },
+                      )
+                    : null,
             titleSpacing: 4,
             title: InkWell(
               onTap: () => _openModelPicker(provider),

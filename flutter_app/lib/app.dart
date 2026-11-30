@@ -440,65 +440,182 @@ class ResponsiveHomeShell extends StatefulWidget {
   State<ResponsiveHomeShell> createState() => _ResponsiveHomeShellState();
 }
 
-class _ResponsiveHomeShellState extends State<ResponsiveHomeShell> {
+class _ResponsiveHomeShellState extends State<ResponsiveHomeShell>
+    with SingleTickerProviderStateMixin {
   // Keep ChatScreen's state alive across fold/unfold transitions so drafts,
   // focus, and scroll position survive smoothly.
   final GlobalKey _chatKey = GlobalKey(debugLabel: 'responsive-chat-screen');
+  final GlobalKey _sessionsKey = GlobalKey(
+    debugLabel: 'responsive-sessions-screen',
+  );
+
+  // Expanded by default on unfolded foldables / tablets; user can collapse it
+  // for full-width reading of charts, tables, and dense outputs.
+  bool _sidebarCollapsed = false;
+  late final AnimationController _sidebarController;
+  late final CurvedAnimation _sidebarAnimation;
+
+  @override
+  void initState() {
+    super.initState();
+    _sidebarController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 220),
+      reverseDuration: const Duration(milliseconds: 200),
+      value: 1.0,
+    );
+    _sidebarAnimation = CurvedAnimation(
+      parent: _sidebarController,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+  }
+
+  @override
+  void dispose() {
+    _sidebarAnimation.dispose();
+    _sidebarController.dispose();
+    super.dispose();
+  }
+
+  void _unfocusIfInsideSidebar() {
+    final focusedContext = FocusManager.instance.primaryFocus?.context;
+    final sessionsContext = _sessionsKey.currentContext;
+    if (focusedContext == null || sessionsContext == null) return;
+    var isInsideSidebar = identical(focusedContext, sessionsContext);
+    if (!isInsideSidebar) {
+      focusedContext.visitAncestorElements((element) {
+        if (identical(element, sessionsContext)) {
+          isInsideSidebar = true;
+          return false;
+        }
+        return true;
+      });
+    }
+    if (isInsideSidebar) {
+      FocusManager.instance.primaryFocus?.unfocus();
+    }
+  }
+
+  void _toggleSidebar() {
+    final nextCollapsed = !_sidebarCollapsed;
+    if (nextCollapsed) {
+      _unfocusIfInsideSidebar();
+    }
+    setState(() => _sidebarCollapsed = nextCollapsed);
+    final disableAnimations =
+        MediaQuery.maybeDisableAnimationsOf(context) ?? false;
+    if (disableAnimations) {
+      _sidebarController.value = nextCollapsed ? 0.0 : 1.0;
+    } else if (nextCollapsed) {
+      _sidebarController.reverse();
+    } else {
+      _sidebarController.forward();
+    }
+  }
+
+  Widget _buildDualPane(
+    BuildContext context,
+    Size size,
+    FoldableLayout foldable,
+  ) {
+    final sidebarWidth = foldable.leftPaneWidth(
+      size,
+      minWidth: 248.0,
+      maxWidth: 316.0,
+      fraction: 0.36,
+    );
+    final hingeGap = foldable.hingeGapWidth;
+    final dividerWidth = hingeGap > 0 ? (hingeGap < 1.0 ? 1.0 : hingeGap) : 1.0;
+    final totalSidebarWidth = sidebarWidth + dividerWidth;
+
+    final chatPane = Expanded(
+      child: ChatScreen(
+        key: _chatKey,
+        showDrawerButton: false,
+        isSidebarCollapsed: _sidebarCollapsed,
+        onToggleSidebar: _toggleSidebar,
+      ),
+    );
+
+    return AnimatedBuilder(
+      animation: _sidebarAnimation,
+      child: chatPane,
+      builder: (context, child) {
+        final factor = _sidebarAnimation.value.clamp(0.0, 1.0);
+        return Material(
+          key: const ValueKey('responsive-dual-pane-shell'),
+          color: Theme.of(context).scaffoldBackgroundColor,
+          child: Row(
+            children: [
+              if (factor > 0.0)
+                ClipRect(
+                  child: Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    widthFactor: factor,
+                    child: IgnorePointer(
+                      ignoring: _sidebarCollapsed,
+                      child: ExcludeSemantics(
+                        excluding: _sidebarCollapsed,
+                        child: SizedBox(
+                          width: totalSidebarWidth,
+                          child: Row(
+                            children: [
+                              SizedBox(
+                                width: sidebarWidth,
+                                child: ChatSessionsScreen(
+                                  key: _sessionsKey,
+                                  embedded: true,
+                                ),
+                              ),
+                              if (hingeGap > 0)
+                                SizedBox(
+                                  width: dividerWidth,
+                                  child: const Center(
+                                    child: VerticalDivider(width: 1),
+                                  ),
+                                )
+                              else
+                                const VerticalDivider(width: 1),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              child!,
+            ],
+          ),
+        );
+      },
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final mq = MediaQuery.of(context);
-    return AppHardwareShortcuts(
-      onNewChat: () {
-        context.read<ChatProvider>().createNewSession();
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final size = constraints.biggest.isFinite
+            ? constraints.biggest
+            : mq.size;
+        final foldable = FoldableLayout.resolve(
+          size,
+          mq.displayFeatures,
+          bottomInset: mq.viewInsets.bottom,
+        );
+        final dualPane = foldable.useDualPane(size);
+        return AppHardwareShortcuts(
+          onNewChat: () {
+            context.read<ChatProvider>().createNewSession();
+          },
+          onToggleSidebar: dualPane ? _toggleSidebar : null,
+          child: dualPane
+              ? _buildDualPane(context, size, foldable)
+              : ChatScreen(key: _chatKey, showDrawerButton: true),
+        );
       },
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final size = constraints.biggest.isFinite
-              ? constraints.biggest
-              : mq.size;
-          final foldable = FoldableLayout.resolve(
-            size,
-            mq.displayFeatures,
-            bottomInset: mq.viewInsets.bottom,
-          );
-          final dualPane = foldable.useDualPane(size);
-          if (!dualPane) {
-            return ChatScreen(key: _chatKey, showDrawerButton: true);
-          }
-
-          final sidebarWidth = foldable.leftPaneWidth(
-            size,
-            minWidth: 248.0,
-            maxWidth: 316.0,
-            fraction: 0.36,
-          );
-          final hingeGap = foldable.hingeGapWidth;
-
-          return Material(
-            key: const ValueKey('responsive-dual-pane-shell'),
-            color: Theme.of(context).scaffoldBackgroundColor,
-            child: Row(
-              children: [
-                SizedBox(
-                  width: sidebarWidth,
-                  child: const ChatSessionsScreen(embedded: true),
-                ),
-                if (hingeGap > 0)
-                  SizedBox(
-                    width: hingeGap,
-                    child: const Center(child: VerticalDivider(width: 1)),
-                  )
-                else
-                  const VerticalDivider(width: 1),
-                Expanded(
-                  child: ChatScreen(key: _chatKey, showDrawerButton: false),
-                ),
-              ],
-            ),
-          );
-        },
-      ),
     );
   }
 }

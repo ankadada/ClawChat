@@ -91,6 +91,7 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
         final hasActiveGroups = needsYou.isNotEmpty || running.isNotEmpty;
 
         final body = SafeArea(
+          right: !widget.embedded,
           child: Column(
             children: [
               Padding(

@@ -12,6 +12,10 @@ class FocusSessionSearchIntent extends Intent {
   const FocusSessionSearchIntent();
 }
 
+class ToggleSidebarIntent extends Intent {
+  const ToggleSidebarIntent();
+}
+
 /// Targets the app shell cannot reach directly because they live inside a
 /// screen (for example the session search sheet).
 class AppShortcutTargets {
@@ -41,14 +45,16 @@ class AppHardwareShortcuts extends StatelessWidget {
     required this.child,
     this.onNewChat,
     this.onFocusSessionSearch,
+    this.onToggleSidebar,
   });
 
   final Widget child;
   final VoidCallback? onNewChat;
   final VoidCallback? onFocusSessionSearch;
+  final VoidCallback? onToggleSidebar;
 
   /// True when the focused editable field is not the chat composer, so the
-  /// shell must not steal Ctrl/Cmd+N or Ctrl/Cmd+F from it.
+  /// shell must not steal Ctrl/Cmd+N, Ctrl/Cmd+F, or Ctrl/Cmd+B from it.
   static bool isBlockedByEditableFocus() {
     final focusContext = FocusManager.instance.primaryFocus?.context;
     if (focusContext == null) return false;
@@ -69,6 +75,10 @@ class AppHardwareShortcuts extends StatelessWidget {
             FocusSessionSearchIntent(),
         SingleActivator(LogicalKeyboardKey.keyF, meta: true):
             FocusSessionSearchIntent(),
+        SingleActivator(LogicalKeyboardKey.keyB, control: true):
+            ToggleSidebarIntent(),
+        SingleActivator(LogicalKeyboardKey.keyB, meta: true):
+            ToggleSidebarIntent(),
       },
       child: Actions(
         actions: <Type, Action<Intent>>{
@@ -80,6 +90,10 @@ class AppHardwareShortcuts extends StatelessWidget {
               _ShellShortcutAction<FocusSessionSearchIntent>(
             isAvailable: () => onFocusSessionSearch != null,
             onInvoke: () => onFocusSessionSearch?.call(),
+          ),
+          ToggleSidebarIntent: _ShellShortcutAction<ToggleSidebarIntent>(
+            isAvailable: () => onToggleSidebar != null,
+            onInvoke: () => onToggleSidebar?.call(),
           ),
         },
         child: child,

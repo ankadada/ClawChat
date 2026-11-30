@@ -615,6 +615,7 @@ class WorkspaceImagePreview extends StatelessWidget {
     return _ToolResultImage(
       theme: Theme.of(context),
       image: image,
+      expandToAvailableWidth: true,
     );
   }
 }
@@ -622,8 +623,13 @@ class WorkspaceImagePreview extends StatelessWidget {
 class _ToolResultImage extends StatelessWidget {
   final ThemeData theme;
   final ToolResultImage image;
+  final bool expandToAvailableWidth;
 
-  const _ToolResultImage({required this.theme, required this.image});
+  const _ToolResultImage({
+    required this.theme,
+    required this.image,
+    this.expandToAvailableWidth = false,
+  });
 
   @override
   Widget build(BuildContext context) {
@@ -777,18 +783,42 @@ class _ToolResultImage extends StatelessWidget {
               mimeType: mimeType,
               fileName: fileName,
             ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(AppRadii.s),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(
-                  minWidth: 48,
-                  minHeight: 48,
-                  maxHeight: 260,
-                  maxWidth: 320,
-                ),
-                child: child,
-              ),
-            ),
+            child: expandToAvailableWidth
+                ? LayoutBuilder(
+                    builder: (context, constraints) {
+                      final maxWidth = constraints.maxWidth.isFinite
+                          ? (constraints.maxWidth > 680.0
+                              ? 680.0
+                              : constraints.maxWidth)
+                          : 320.0;
+                      final minWidth = maxWidth < 48.0 ? maxWidth : 48.0;
+                      final maxHeight = maxWidth >= 480.0 ? 420.0 : 280.0;
+                      return ClipRRect(
+                        borderRadius: BorderRadius.circular(AppRadii.s),
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(
+                            minWidth: minWidth,
+                            minHeight: 48,
+                            maxHeight: maxHeight,
+                            maxWidth: maxWidth,
+                          ),
+                          child: child,
+                        ),
+                      );
+                    },
+                  )
+                : ClipRRect(
+                    borderRadius: BorderRadius.circular(AppRadii.s),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        minWidth: 48,
+                        minHeight: 48,
+                        maxHeight: 260,
+                        maxWidth: 320,
+                      ),
+                      child: child,
+                    ),
+                  ),
           ),
           if (saveBytes != null && mimeType != null && fileName != null)
             Padding(
