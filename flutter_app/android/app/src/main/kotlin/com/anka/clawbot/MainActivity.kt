@@ -144,6 +144,7 @@ class MainActivity : FlutterActivity() {
     private var recordingPath: String? = null
     private var recordingOperationId: String? = null
     private var pendingNavigateToSessionId: String? = null
+    private var pendingDueScheduleTrigger: Boolean = false
     private var pendingShareIntent: Map<String, Any?>? = null
     private var shareCallbackChannel: MethodChannel? = null
     private val agentCallbackOwners =
@@ -1521,6 +1522,125 @@ class MainActivity : FlutterActivity() {
                     )
                     result.success(true)
                 }
+                "syncScheduledTaskWakeup" -> {
+                    val nextRunAtMs = (call.argument<Number>("nextRunAtMs"))?.toLong()
+                    val taskTitle = call.argument<String>("taskTitle")
+                    val taskId = call.argument<String>("taskId")
+                    val ok = ScheduleWakeupScheduler.syncNextWakeup(
+                        applicationContext,
+                        nextRunAtMs,
+                        taskTitle,
+                        taskId,
+                    )
+                    result.success(ok)
+                }
+                "getNotificationStatus" -> {
+                    val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                        ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.POST_NOTIFICATIONS,
+                        ) == PackageManager.PERMISSION_GRANTED
+                    val manager = getSystemService(NotificationManager::class.java)
+                    val notificationsEnabled = Build.VERSION.SDK_INT < Build.VERSION_CODES.N ||
+                        (manager?.areNotificationsEnabled() == true)
+                    var completionChannelEnabled = notificationsEnabled
+                    var completionChannelHigh = notificationsEnabled
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && manager != null) {
+                        val channel = manager.getNotificationChannel(AGENT_COMPLETE_CHANNEL_ID)
+                        if (channel != null) {
+                            completionChannelEnabled =
+                                notificationsEnabled && channel.importance != NotificationManager.IMPORTANCE_NONE
+                            completionChannelHigh =
+                                completionChannelEnabled && channel.importance >= NotificationManager.IMPORTANCE_HIGH
+                        }
+                    }
+                    result.success(
+                        mapOf(
+                            "granted" to granted,
+                            "notificationsEnabled" to notificationsEnabled,
+                            "completionChannelEnabled" to completionChannelEnabled,
+                            "completionChannelHigh" to completionChannelHigh,
+                            "canScheduleExactAlarms" to ScheduleWakeupScheduler.canScheduleExactAlarms(applicationContext),
+                        )
+                    )
+                }
+                "openNotificationSettings" -> {
+                    val openChannel = call.argument<Boolean>("openCompletionChannel") ?: false
+                    try {
+                        val needsRuntimeRequest =
+                            !openChannel &&
+                                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                                ContextCompat.checkSelfPermission(
+                                    this,
+                                    Manifest.permission.POST_NOTIFICATIONS,
+                                ) != PackageManager.PERMISSION_GRANTED &&
+                                ActivityCompat.shouldShowRequestPermissionRationale(
+                                    this,
+                                    Manifest.permission.POST_NOTIFICATIONS,
+                                )
+                        if (needsRuntimeRequest) {
+                            requestNotificationPermission()
+                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            val intent = if (openChannel) {
+                                Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                                    putExtra(Settings.EXTRA_CHANNEL_ID, AGENT_COMPLETE_CHANNEL_ID)
+                                }
+                            } else {
+                                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                                    putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                                }
+                            }
+                            startActivity(intent)
+                        } else {
+                            startActivity(
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.parse("package:$packageName")
+                                }
+                            )
+                        }
+                        result.success(true)
+                    } catch (_: Exception) {
+                        try {
+                            startActivity(
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.parse("package:$packageName")
+                                }
+                            )
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("NOTIFICATION_SETTINGS_ERROR", e.message, null)
+                        }
+                    }
+                }
+                "openExactAlarmSettings" -> {
+                    try {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                data = Uri.parse("package:$packageName")
+                            }
+                            startActivity(intent)
+                        } else {
+                            startActivity(
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.parse("package:$packageName")
+                                }
+                            )
+                        }
+                        result.success(true)
+                    } catch (_: Exception) {
+                        try {
+                            startActivity(
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.parse("package:$packageName")
+                                }
+                            )
+                            result.success(true)
+                        } catch (e: Exception) {
+                            result.error("EXACT_ALARM_SETTINGS_ERROR", e.message, null)
+                        }
+                    }
+                }
                 "stopSetupService" -> {
                     try {
                         SetupService.stop(applicationContext)
@@ -2232,6 +2352,10 @@ class MainActivity : FlutterActivity() {
                     result.success(pendingNavigateToSessionId)
                     pendingNavigateToSessionId = null
                 }
+                "consumePendingDueScheduleTrigger" -> {
+                    result.success(pendingDueScheduleTrigger)
+                    pendingDueScheduleTrigger = false
+                }
                 "consumePendingShareIntent" -> {
                     result.success(pendingShareIntent)
                     pendingShareIntent = null
@@ -2251,6 +2375,7 @@ class MainActivity : FlutterActivity() {
         createAgentCompleteNotificationChannel()
         requestNotificationPermission()
         handleNavigateToSession(intent)
+        handleDueScheduleIntent(intent)
         handleShareIntent(intent)
     }
 
@@ -2278,6 +2403,7 @@ class MainActivity : FlutterActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleNavigateToSession(intent)
+        handleDueScheduleIntent(intent)
         handleShareIntent(intent)
     }
 
@@ -2573,6 +2699,30 @@ class MainActivity : FlutterActivity() {
                     if (pendingNavigateToSessionId == sessionId) {
                         pendingNavigateToSessionId = null
                     }
+                }
+
+                override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                }
+
+                override fun notImplemented() {
+                }
+            }
+        )
+    }
+
+    private fun handleDueScheduleIntent(intent: Intent?) {
+        if (intent?.getBooleanExtra(ScheduleWakeupScheduler.EXTRA_TRIGGER_DUE_SCHEDULES, false) != true) {
+            return
+        }
+        intent.removeExtra(ScheduleWakeupScheduler.EXTRA_TRIGGER_DUE_SCHEDULES)
+        pendingDueScheduleTrigger = true
+        val messenger = flutterEngine?.dartExecutor?.binaryMessenger ?: return
+        MethodChannel(messenger, AGENT_CALLBACK_CHANNEL).invokeMethod(
+            "scheduledTasksDue",
+            null,
+            object : MethodChannel.Result {
+                override fun success(result: Any?) {
+                    pendingDueScheduleTrigger = false
                 }
 
                 override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {

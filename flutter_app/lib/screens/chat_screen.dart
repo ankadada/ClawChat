@@ -1061,6 +1061,13 @@ class _ChatScreenState extends State<ChatScreen> {
                     ],
                   ),
                 ),
+              if (provider.inAppCompletionNotice != null)
+                _buildBackgroundCompleteBanner(
+                  context,
+                  provider,
+                  provider.inAppCompletionNotice!,
+                  cs,
+                ),
               Expanded(
                 child: messages.isEmpty && !provider.isRunning
                     ? _buildEmptyState(context, provider, cs)
@@ -1086,6 +1093,94 @@ class _ChatScreenState extends State<ChatScreen> {
           ),
         );
       },
+    );
+  }
+
+  Widget _buildBackgroundCompleteBanner(
+    BuildContext context,
+    ChatProvider provider,
+    BackgroundSessionNotice notice,
+    ColorScheme cs,
+  ) {
+    final accent = notice.isError ? cs.error : cs.primary;
+    final bg = notice.isError
+        ? cs.errorContainer.withValues(alpha: 0.55)
+        : cs.primaryContainer.withValues(alpha: 0.45);
+    return Container(
+      key: const ValueKey('chat-background-complete-banner'),
+      margin: const EdgeInsets.fromLTRB(12, 6, 12, 2),
+      padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: accent.withValues(alpha: 0.28),
+          width: 0.8,
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(
+            notice.isError
+                ? Icons.error_outline_rounded
+                : Icons.check_circle_outline_rounded,
+            size: 18,
+            color: accent,
+          ),
+          const SizedBox(width: 9),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  '「${notice.sessionTitle}」${notice.isError ? '任务出错' : '回复已完成'}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: cs.onSurface,
+                  ),
+                ),
+                if (notice.preview.isNotEmpty)
+                  Text(
+                    notice.preview,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      color: cs.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          TextButton(
+            key: const ValueKey('chat-background-complete-open'),
+            onPressed: () => provider.selectSession(notice.sessionId),
+            style: TextButton.styleFrom(
+              visualDensity: VisualDensity.compact,
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              minimumSize: const Size(0, 32),
+            ),
+            child: const Text('查看'),
+          ),
+          IconButton(
+            key: const ValueKey('chat-background-complete-dismiss'),
+            tooltip: '关闭提醒',
+            onPressed: provider.dismissInAppCompletionNotice,
+            icon: Icon(
+              Icons.close_rounded,
+              size: 16,
+              color: cs.onSurfaceVariant,
+            ),
+            padding: EdgeInsets.zero,
+            visualDensity: VisualDensity.compact,
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+          ),
+        ],
+      ),
     );
   }
 

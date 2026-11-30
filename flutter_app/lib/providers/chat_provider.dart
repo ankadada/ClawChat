@@ -113,6 +113,24 @@ class PendingToolApproval {
   ToolRisk get risk => request.risk;
 }
 
+/// Lightweight notice surfaced inside the app when a background session or
+/// scheduled task finishes while the user is viewing a different session.
+class BackgroundSessionNotice {
+  const BackgroundSessionNotice({
+    required this.sessionId,
+    required this.sessionTitle,
+    required this.preview,
+    required this.isError,
+    required this.completedAt,
+  });
+
+  final String sessionId;
+  final String sessionTitle;
+  final String preview;
+  final bool isError;
+  final DateTime completedAt;
+}
+
 class _SessionRunState {
   AgentStatus status = AgentStatus.idle;
   String? errorMessage;
@@ -203,6 +221,8 @@ class ChatProvider extends ChangeNotifier {
   Timer? _speakingTimer;
   Timer? _scheduleTicker;
   final Set<String> _runningScheduledTaskIds = {};
+  BackgroundSessionNotice? _inAppCompletionNotice;
+  Timer? _inAppNoticeTimer;
   final ValueNotifier<int> _streamingRevision = ValueNotifier<int>(0);
 
   ChatProvider({
@@ -357,6 +377,27 @@ class ChatProvider extends ChangeNotifier {
 
   bool get isAccessibilityServiceEnabled => _accessibilityServiceEnabled;
   bool get isAppInBackground => _isAppInBackground;
+  bool get notifyOnComplete => _prefs.notifyOnComplete;
+  BackgroundSessionNotice? get inAppCompletionNotice => _inAppCompletionNotice;
+
+  void setNotifyOnComplete(bool enabled) {
+    if (_prefs.notifyOnComplete == enabled) return;
+    _prefs.notifyOnComplete = enabled;
+    if (!enabled) {
+      dismissInAppCompletionNotice();
+    } else {
+      _safeNotify();
+    }
+  }
+
+  void dismissInAppCompletionNotice() {
+    _inAppNoticeTimer?.cancel();
+    _inAppNoticeTimer = null;
+    if (_inAppCompletionNotice != null) {
+      _inAppCompletionNotice = null;
+      _safeNotify();
+    }
+  }
 
   /// Updates whether the Flutter app is currently backgrounded/hidden.
   ///
@@ -470,6 +511,7 @@ class ChatProvider extends ChangeNotifier {
   }
 
   void _syncScheduleTicker() {
+    unawaited(_syncNativeScheduleWakeup());
     if (!_enableScheduleTicker || _disposed) {
       _scheduleTicker?.cancel();
       _scheduleTicker = null;
@@ -485,6 +527,26 @@ class ChatProvider extends ChangeNotifier {
       const Duration(seconds: 30),
       (_) => unawaited(checkDueScheduledTasks()),
     );
+  }
+
+  Future<void> _syncNativeScheduleWakeup() async {
+    if (_disposed) return;
+    ScheduledTask? earliest;
+    for (final task in _scheduleService.tasks) {
+      if (!task.enabled || task.nextRunAt == null) continue;
+      if (earliest == null || task.nextRunAt!.isBefore(earliest.nextRunAt!)) {
+        earliest = task;
+      }
+    }
+    try {
+      await NativeBridge.syncScheduledTaskWakeup(
+        nextRunAtMs: earliest?.nextRunAt?.millisecondsSinceEpoch,
+        taskTitle: earliest?.title,
+        taskId: earliest?.id,
+      );
+    } catch (_) {
+      // Safe no-op on host unit tests or platforms without Android AlarmManager.
+    }
   }
 
   Future<void> checkDueScheduledTasks({DateTime? now}) async {
@@ -533,6 +595,7 @@ class ChatProvider extends ChangeNotifier {
       final session = await createNewSession(
         workspaceId: task.workspaceId ?? _prefs.activeWorkspace.id,
         reuseEmpty: false,
+        select: false,
       );
       sessionId = session.id;
       session.title = '定时 · ${task.title}';
@@ -780,6 +843,10 @@ class ChatProvider extends ChangeNotifier {
         if (_disposed) return;
         selectSession(sessionId);
       });
+      NativeBridge.setScheduledTasksDueHandler(() {
+        if (_disposed) return;
+        unawaited(checkDueScheduledTasks());
+      });
       NativeBridge.setShareIntentHandler(_handleIncomingShare);
     } catch (_) {
       // Safe on host tests where platform channels are absent.
@@ -928,6 +995,7 @@ class ChatProvider extends ChangeNotifier {
   Future<ChatSession> createNewSession({
     String? workspaceId,
     bool reuseEmpty = true,
+    bool select = true,
   }) async {
     final targetWorkspaceId = workspaceId ?? _prefs.activeWorkspace.id;
 
@@ -976,7 +1044,9 @@ class ChatProvider extends ChangeNotifier {
       workspaceId: targetWorkspaceId,
     );
     _sessions.insert(0, session);
-    _currentSessionId = session.id;
+    if (select || _currentSessionId == null) {
+      _currentSessionId = session.id;
+    }
     await _storage.saveSession(session);
     _safeNotify();
     return session;
@@ -985,6 +1055,11 @@ class ChatProvider extends ChangeNotifier {
   void selectSession(String sessionId) {
     if (_sessions.any((s) => s.id == sessionId)) {
       _currentSessionId = sessionId;
+      if (_inAppCompletionNotice?.sessionId == sessionId) {
+        _inAppNoticeTimer?.cancel();
+        _inAppNoticeTimer = null;
+        _inAppCompletionNotice = null;
+      }
       _safeNotify();
     }
   }
@@ -1554,20 +1629,49 @@ class ChatProvider extends ChangeNotifier {
   Future<void> _notifyBackgroundTaskFinished(
     ChatSession session, {
     required String preview,
+    bool isError = false,
   }) async {
-    if (_disposed || !_isAppInBackground) return;
+    if (_disposed || !_prefs.notifyOnComplete) return;
     final safePreview = _redactNotificationText(
       preview,
       _secretValuesForRedaction(),
       maxLength: 140,
     );
-    try {
-      await NativeBridge.showAgentCompleteNotification(
+    final resolvedPreview = safePreview.isEmpty
+        ? (isError ? '任务执行出错，点击查看详情' : '回复已生成，点击查看')
+        : safePreview;
+
+    if (_isAppInBackground) {
+      try {
+        await NativeBridge.showAgentCompleteNotification(
+          sessionId: session.id,
+          sessionTitle: session.title,
+          preview: resolvedPreview,
+        );
+      } catch (_) {}
+      return;
+    }
+
+    // App is in foreground, but user switched to another session while this one ran.
+    if (session.id != _currentSessionId) {
+      _inAppNoticeTimer?.cancel();
+      _inAppCompletionNotice = BackgroundSessionNotice(
         sessionId: session.id,
-        sessionTitle: session.title,
-        preview: safePreview.isEmpty ? '任务已完成，点击查看' : safePreview,
+        sessionTitle: session.title.trim().isEmpty ? '新对话' : session.title,
+        preview: resolvedPreview,
+        isError: isError,
+        completedAt: DateTime.now(),
       );
-    } catch (_) {}
+      _inAppNoticeTimer = Timer(const Duration(seconds: 12), () {
+        if (!_disposed &&
+            _inAppCompletionNotice?.sessionId == session.id) {
+          _inAppCompletionNotice = null;
+          _inAppNoticeTimer = null;
+          _safeNotify();
+        }
+      });
+      _safeNotify();
+    }
   }
 
   // ── Send & Agent Execution ──────────────────────────────────────
@@ -1900,6 +2004,9 @@ class ChatProvider extends ChangeNotifier {
         await _notifyBackgroundTaskFinished(
           session,
           preview: completionPreview,
+          isError: run.status == AgentStatus.error ||
+              completionPreview.startsWith('生成失败') ||
+              completionPreview.startsWith('任务出错'),
         );
       }
       if (willRunQueuedFollowUp) {
@@ -2914,7 +3021,11 @@ class ChatProvider extends ChangeNotifier {
         final preview = hadError
             ? '任务出错：${run.errorMessage ?? '请打开应用查看详情'}'
             : _latestAssistantCompletionPreview(session);
-        await _notifyBackgroundTaskFinished(session, preview: preview);
+        await _notifyBackgroundTaskFinished(
+          session,
+          preview: preview,
+          isError: hadError,
+        );
       }
       if (willRunQueuedFollowUp) {
         final nextQueued = _queuedMessages.remove(session.id);
@@ -3050,6 +3161,8 @@ class ChatProvider extends ChangeNotifier {
     _speakingTimer = null;
     _scheduleTicker?.cancel();
     _scheduleTicker = null;
+    _inAppNoticeTimer?.cancel();
+    _inAppNoticeTimer = null;
     for (final run in _sessionRuns.values) {
       run.dispose();
     }

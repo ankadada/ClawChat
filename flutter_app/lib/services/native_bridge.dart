@@ -64,6 +64,7 @@ class NativeBridge {
     required String reasonCode,
   })? _backgroundTaskLeaseInterruptedHandler;
   static void Function(String sessionId)? _navigateToSessionHandler;
+  static void Function()? _scheduledTasksDueHandler;
   static Future<void> Function(SharedContent content)? _shareIntentHandler;
   static bool _agentCallbackInitialized = false;
   static bool _nativeCallbackInitialized = false;
@@ -161,6 +162,18 @@ class NativeBridge {
     }
   }
 
+  static void setScheduledTasksDueHandler(void Function()? handler) {
+    _scheduledTasksDueHandler = handler;
+    _ensureAgentCallbackHandler();
+    if (handler != null) {
+      consumePendingDueScheduleTrigger().then((triggered) {
+        if (triggered) {
+          _scheduledTasksDueHandler?.call();
+        }
+      }).catchError((_) => null);
+    }
+  }
+
   static void _ensureAgentCallbackHandler() {
     if (_agentCallbackInitialized) return;
     _agentCallbackInitialized = true;
@@ -216,6 +229,8 @@ class NativeBridge {
         if (sessionId != null && sessionId.isNotEmpty) {
           _navigateToSessionHandler?.call(sessionId);
         }
+      } else if (call.method == 'scheduledTasksDue') {
+        _scheduledTasksDueHandler?.call();
       }
     });
   }
@@ -841,11 +856,34 @@ class NativeBridge {
         false;
   }
 
+  @visibleForTesting
+  static Future<void> Function({
+    required String sessionId,
+    required String sessionTitle,
+    required String preview,
+  })? showAgentCompleteNotificationForTesting;
+
+  @visibleForTesting
+  static Future<bool> Function({
+    int? nextRunAtMs,
+    String? taskTitle,
+    String? taskId,
+  })? syncScheduledTaskWakeupForTesting;
+
   static Future<void> showAgentCompleteNotification({
     required String sessionId,
     required String sessionTitle,
     required String preview,
   }) async {
+    final override = showAgentCompleteNotificationForTesting;
+    if (override != null) {
+      await override(
+        sessionId: sessionId,
+        sessionTitle: sessionTitle,
+        preview: preview,
+      );
+      return;
+    }
     await _channel.invokeMethod<void>(
       'showAgentCompleteNotification',
       {
@@ -855,6 +893,65 @@ class NativeBridge {
         'summary': preview,
       },
     );
+  }
+
+  static Future<bool> syncScheduledTaskWakeup({
+    int? nextRunAtMs,
+    String? taskTitle,
+    String? taskId,
+  }) async {
+    final override = syncScheduledTaskWakeupForTesting;
+    if (override != null) {
+      return override(
+        nextRunAtMs: nextRunAtMs,
+        taskTitle: taskTitle,
+        taskId: taskId,
+      );
+    }
+    return await _channel.invokeMethod<bool>(
+          'syncScheduledTaskWakeup',
+          {
+            'nextRunAtMs': nextRunAtMs,
+            'taskTitle': taskTitle,
+            'taskId': taskId,
+          },
+        ) ??
+        false;
+  }
+
+  static Future<bool> consumePendingDueScheduleTrigger() async {
+    return await _channel.invokeMethod<bool>(
+          'consumePendingDueScheduleTrigger',
+        ) ??
+        false;
+  }
+
+  static Future<NotificationReadinessStatus?> getNotificationStatus() async {
+    final raw = await _channel
+        .invokeMethod<Map<Object?, Object?>>('getNotificationStatus');
+    if (raw == null) return null;
+    return NotificationReadinessStatus(
+      granted: raw['granted'] as bool? ?? true,
+      notificationsEnabled: raw['notificationsEnabled'] as bool? ?? true,
+      completionChannelEnabled:
+          raw['completionChannelEnabled'] as bool? ?? true,
+      completionChannelHigh: raw['completionChannelHigh'] as bool? ?? true,
+      canScheduleExactAlarms: raw['canScheduleExactAlarms'] as bool? ?? true,
+    );
+  }
+
+  static Future<bool> openNotificationSettings({
+    bool openCompletionChannel = false,
+  }) async {
+    return await _channel.invokeMethod<bool>(
+          'openNotificationSettings',
+          {'openCompletionChannel': openCompletionChannel},
+        ) ??
+        false;
+  }
+
+  static Future<bool> openExactAlarmSettings() async {
+    return await _channel.invokeMethod<bool>('openExactAlarmSettings') ?? false;
   }
 
   static Future<bool> stopSetupService() async {
@@ -1476,4 +1573,24 @@ class NativeBridge {
     _pickedContentUriStagerForTesting = stager;
     _pickedContentCacheDisposerForTesting = disposer;
   }
+}
+
+class NotificationReadinessStatus {
+  const NotificationReadinessStatus({
+    required this.granted,
+    required this.notificationsEnabled,
+    required this.completionChannelEnabled,
+    required this.completionChannelHigh,
+    required this.canScheduleExactAlarms,
+  });
+
+  final bool granted;
+  final bool notificationsEnabled;
+  final bool completionChannelEnabled;
+  final bool completionChannelHigh;
+  final bool canScheduleExactAlarms;
+
+  bool get canNotify =>
+      granted && notificationsEnabled && completionChannelEnabled;
+  bool get hasBannerAlert => canNotify && completionChannelHigh;
 }

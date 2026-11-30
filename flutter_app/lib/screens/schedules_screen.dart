@@ -110,7 +110,7 @@ class _SchedulesScreenState extends State<SchedulesScreen> {
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                   child: Text(
-                    '应用在前台运行或切回前台时自动触发到期任务，每次运行都会生成独立对话方便回溯。',
+                    '已接入 Android 系统闹钟唤醒：后台/锁屏到点自动执行并推送完成通知；若进程曾被系统清理，将弹到期提醒一键执行。',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: cs.onSurfaceVariant,
                     ),

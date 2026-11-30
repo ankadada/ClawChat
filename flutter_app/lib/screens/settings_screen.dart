@@ -235,6 +235,7 @@ class _SettingsScreenState extends State<SettingsScreen>
         : (_batteryOptimized == true ? '受省电限制' : null);
     final permSubtitle = [
       '审批：$approvalShort',
+      provider.notifyOnComplete ? '通知已开' : '通知已关',
       a11yShort,
       if (batteryShort != null) batteryShort,
     ].join(' · ');

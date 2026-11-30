@@ -211,6 +211,17 @@ class AgentTaskService : Service() {
             instance?.invalidateCallbackOwner(invalidated)
         }
 
+        fun dispatchScheduledTasksDue(): Boolean {
+            val channel = callbackOwnership.current?.value ?: return false
+            Handler(Looper.getMainLooper()).post {
+                try {
+                    channel.invokeMethod("scheduledTasksDue", null)
+                } catch (_: Exception) {
+                }
+            }
+            return true
+        }
+
         fun start(
             context: Context,
             sessionId: String,
@@ -500,7 +511,15 @@ class AgentTaskService : Service() {
             sessionTitle: String,
             summary: String
         ) {
-            val manager = context.getSystemService(NotificationManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS
+                ) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return
+            }
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
             val launchIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                 putExtra("navigateToSession", sessionId)
@@ -512,6 +531,8 @@ class AgentTaskService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val text = summary.ifBlank { "点击查看回复" }
+            val isError = text.startsWith("任务出错")
+            val titleSuffix = if (isError) "任务出错" else "回复已完成"
             val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Notification.Builder(context, MainActivity.AGENT_COMPLETE_CHANNEL_ID)
             } else {
@@ -520,7 +541,7 @@ class AgentTaskService : Service() {
             }
             val notification = builder
                 .setSmallIcon(R.mipmap.ic_launcher)
-                .setContentTitle("${sessionTitle.ifBlank { "ClawChat" }} - 机器任务完成")
+                .setContentTitle("${sessionTitle.ifBlank { "ClawChat" }} · $titleSuffix")
                 .setContentText(text)
                 .setStyle(Notification.BigTextStyle().bigText(text))
                 .setContentIntent(pendingIntent)

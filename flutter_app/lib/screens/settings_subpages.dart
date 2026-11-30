@@ -647,6 +647,7 @@ class PermissionsSettingsScreen extends StatefulWidget {
 class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
     with WidgetsBindingObserver {
   bool? _batteryOptimized;
+  NotificationReadinessStatus? _notificationStatus;
 
   @override
   void initState() {
@@ -656,6 +657,7 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
       if (!mounted) return;
       context.read<ChatProvider>().refreshAccessibilityStatus();
       _refreshBatteryOptimization();
+      _refreshNotificationStatus();
     });
   }
 
@@ -670,7 +672,45 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
     if (state == AppLifecycleState.resumed && mounted) {
       context.read<ChatProvider>().refreshAccessibilityStatus();
       _refreshBatteryOptimization();
+      _refreshNotificationStatus();
     }
+  }
+
+  Future<void> _refreshNotificationStatus() async {
+    try {
+      final status = await NativeBridge.getNotificationStatus();
+      if (!mounted) return;
+      setState(() => _notificationStatus = status);
+    } catch (_) {
+      // Safe on host tests or non-Android platforms.
+    }
+  }
+
+  Future<void> _handleNotificationSettingsTap() async {
+    final openChannel = _notificationStatus?.canNotify == true;
+    try {
+      await NativeBridge.openNotificationSettings(
+        openCompletionChannel: openChannel,
+      );
+    } catch (_) {}
+    await _refreshNotificationStatus();
+  }
+
+  Future<void> _handleExactAlarmTap() async {
+    if (_notificationStatus?.canScheduleExactAlarms == true) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('已开启精确闹钟权限，定时任务在省电/锁屏下可准时唤醒'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    try {
+      await NativeBridge.openExactAlarmSettings();
+    } catch (_) {}
+    await _refreshNotificationStatus();
   }
 
   Future<void> _refreshBatteryOptimization() async {
@@ -972,6 +1012,114 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
                             : null,
                       ),
                       onTap: _handleBatteryOptimizationTap,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 18),
+              const SettingsSectionHeader('完成提醒与定时唤醒'),
+              Card(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    SwitchListTile(
+                      key: const ValueKey('settings-notify-on-complete-switch'),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 4,
+                      ),
+                      secondary: Icon(
+                        Icons.notifications_active_outlined,
+                        size: 20,
+                        color: provider.notifyOnComplete ? cs.primary : null,
+                      ),
+                      title: const Text('任务完成通知提醒'),
+                      subtitle: const Text(
+                        '后台回复完成、定时任务结束，或在 App 内切去其他会话时提醒',
+                      ),
+                      value: provider.notifyOnComplete,
+                      onChanged: provider.setNotifyOnComplete,
+                    ),
+                    const Divider(),
+                    ListTile(
+                      key: const ValueKey('settings-notification-status-entry'),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 4,
+                      ),
+                      leading: Icon(
+                        _notificationStatus == null
+                            ? Icons.notifications_outlined
+                            : (_notificationStatus!.hasBannerAlert
+                                ? Icons.mark_chat_read_outlined
+                                : Icons.notifications_off_outlined),
+                        size: 20,
+                        color: _notificationStatus == null
+                            ? null
+                            : (_notificationStatus!.hasBannerAlert
+                                ? AppColors.statusGreen
+                                : AppColors.statusAmber),
+                      ),
+                      title: const Text('系统通知与横幅通道'),
+                      subtitle: Text(
+                        _notificationStatus == null
+                            ? '检查系统通知权限与「ClawChat Agent」横幅提醒通道'
+                            : (!_notificationStatus!.granted ||
+                                    !_notificationStatus!.notificationsEnabled
+                                ? '系统通知未授权，后台完成将无法弹窗 · 点此一键开启'
+                                : (!_notificationStatus!.completionChannelEnabled
+                                    ? '「ClawChat Agent」完成通知通道已关闭 · 点此开启'
+                                    : (!_notificationStatus!.completionChannelHigh
+                                        ? '完成通道未开启横幅/提醒（部分 ROM 默认折叠）· 点此调整'
+                                        : '系统通知与高优横幅已就绪 · 点此管理通道'))),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: Icon(
+                        _notificationStatus?.hasBannerAlert == true
+                            ? Icons.check_circle_outline_rounded
+                            : Icons.chevron_right_rounded,
+                        color: _notificationStatus?.hasBannerAlert == true
+                            ? AppColors.statusGreen
+                            : null,
+                      ),
+                      onTap: _handleNotificationSettingsTap,
+                    ),
+                    const Divider(),
+                    ListTile(
+                      key: const ValueKey('settings-exact-alarm-entry'),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 4,
+                      ),
+                      leading: Icon(
+                        Icons.alarm_on_rounded,
+                        size: 20,
+                        color: _notificationStatus?.canScheduleExactAlarms == true
+                            ? AppColors.statusGreen
+                            : (_notificationStatus?.canScheduleExactAlarms == false
+                                ? AppColors.statusAmber
+                                : null),
+                      ),
+                      title: const Text('定时任务精确闹钟唤醒'),
+                      subtitle: Text(
+                        _notificationStatus?.canScheduleExactAlarms == true
+                            ? '已允许精确唤醒 · 锁屏省电也能准时触发到期任务'
+                            : (_notificationStatus?.canScheduleExactAlarms == false
+                                ? '当前使用省电近似唤醒，可能延迟几分钟 · 点此开启精确闹钟'
+                                : '通过 Android AlarmManager 在后台/锁屏按计划唤醒任务'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: Icon(
+                        _notificationStatus?.canScheduleExactAlarms == true
+                            ? Icons.check_circle_outline_rounded
+                            : Icons.chevron_right_rounded,
+                        color: _notificationStatus?.canScheduleExactAlarms == true
+                            ? AppColors.statusGreen
+                            : null,
+                      ),
+                      onTap: _handleExactAlarmTap,
                     ),
                   ],
                 ),

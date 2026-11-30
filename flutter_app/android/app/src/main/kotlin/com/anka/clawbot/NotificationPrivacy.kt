@@ -46,7 +46,10 @@ internal object NotificationPrivacy {
         PublicNotificationCopy(APP_NAME, "$activeCount 个机器任务运行中")
 
     fun completion(): PublicNotificationCopy =
-        PublicNotificationCopy(APP_NAME, "机器任务完成，请在应用内查看")
+        PublicNotificationCopy(APP_NAME, "任务已完成，请在应用内查看")
+
+    fun scheduledTaskDue(): PublicNotificationCopy =
+        PublicNotificationCopy(APP_NAME, "有定时任务已到期，请打开应用执行")
 
     fun toolAutoApproved(): PublicNotificationCopy =
         PublicNotificationCopy(APP_NAME, "有工具已自动允许执行，请在应用内查看")
