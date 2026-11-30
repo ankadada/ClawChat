@@ -158,13 +158,21 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('settings-dual-column')), findsNothing);
-    expect(find.text('模型与 API'), findsOneWidget);
-    expect(find.text('启用 Android 无障碍 UI 自动化'), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings-model-entry')), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings-skills-entry')), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings-permissions-entry')), findsOneWidget);
+    expect(find.byKey(const ValueKey('settings-environment-entry')), findsOneWidget);
 
-    await tester.scrollUntilVisible(find.text('本地 Skills（SKILL.md）'), 250);
-    expect(find.text('本地 Skills（SKILL.md）'), findsOneWidget);
+    final appearanceEntry =
+        find.byKey(const ValueKey('settings-appearance-entry'));
+    await tester.scrollUntilVisible(appearanceEntry, 250);
+    await tester.ensureVisible(appearanceEntry);
+    await tester.pumpAndSettle();
+    expect(appearanceEntry, findsOneWidget);
 
-    await tester.scrollUntilVisible(find.text('主题外观'), 250);
+    // Open Level-2 Appearance subpage and verify controls render cleanly at 1.3x.
+    await tester.tap(appearanceEntry);
+    await tester.pumpAndSettle();
     expect(find.text('主题外观'), findsOneWidget);
     expect(find.text('字体缩放'), findsOneWidget);
     expect(tester.takeException(), isNull);
@@ -185,8 +193,8 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('settings-dual-column')), findsOneWidget);
-    final leftHeader = tester.getTopLeft(find.text('模型与 API'));
-    final rightHeader = tester.getTopLeft(find.text('本地 Skills（SKILL.md）'));
+    final leftHeader = tester.getTopLeft(find.text('核心配置'));
+    final rightHeader = tester.getTopLeft(find.text('能力与安全'));
     expect(rightHeader.dx, greaterThan(leftHeader.dx + 200));
     expect(tester.takeException(), isNull);
   });
@@ -251,7 +259,22 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.byKey(const ValueKey('settings-dual-column')), findsOneWidget);
+    // Level 1 shows concise skill count without dumping every skill inline.
+    expect(find.textContaining('1 个技能'), findsOneWidget);
+    expect(find.text('每日简报助手'), findsNothing);
+
+    // Level 2 SkillsSettingsScreen shows full list and supports live search.
+    await tester.tap(find.byKey(const ValueKey('settings-skills-entry')));
+    await tester.pumpAndSettle();
     expect(find.text('每日简报助手'), findsOneWidget);
+    await tester.enterText(
+      find.byKey(const ValueKey('skills-search-field')),
+      '简报',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('每日简报助手'), findsOneWidget);
+    Navigator.of(tester.element(find.text('本地 Skills 与密钥'))).pop();
+    await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
 
     await tester.pumpWidget(
@@ -657,6 +680,10 @@ void main() {
     await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
     await tester.pumpAndSettle();
 
+    // Open Level-2 EnvironmentSettingsScreen -> Diagnostics sheet.
+    await tester.tap(find.byKey(const ValueKey('settings-environment-entry')));
+    await tester.pumpAndSettle();
+
     final diagEntry = find.byKey(const ValueKey('settings-diagnostics-entry'));
     await tester.scrollUntilVisible(diagEntry, 250);
     await tester.ensureVisible(diagEntry);
@@ -669,12 +696,20 @@ void main() {
     expect(find.text('复制'), findsOneWidget);
     Navigator.of(tester.element(find.text('脱敏诊断快照'))).pop();
     await tester.pumpAndSettle();
-
-    final accentToggle = find.byKey(const ValueKey('settings-theme-accent-segmented'));
-    await tester.scrollUntilVisible(accentToggle, 250);
-    await tester.ensureVisible(accentToggle);
+    Navigator.of(tester.element(find.text('Linux 沙箱与数据'))).pop();
     await tester.pumpAndSettle();
 
+    // Open Level-2 AppearanceSettingsScreen -> Accent toggle.
+    final appearanceEntry =
+        find.byKey(const ValueKey('settings-appearance-entry'));
+    await tester.scrollUntilVisible(appearanceEntry, 250);
+    await tester.ensureVisible(appearanceEntry);
+    await tester.pumpAndSettle();
+    await tester.tap(appearanceEntry);
+    await tester.pumpAndSettle();
+
+    final accentToggle = find.byKey(const ValueKey('settings-theme-accent-segmented'));
+    expect(accentToggle, findsOneWidget);
     expect(find.text('雾蓝'), findsOneWidget);
     expect(find.text('石墨'), findsOneWidget);
 
@@ -698,8 +733,10 @@ void main() {
     await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
     await tester.pumpAndSettle();
 
+    await tester.tap(find.byKey(const ValueKey('settings-skills-entry')));
+    await tester.pumpAndSettle();
+
     final envEntry = find.byKey(const ValueKey('settings-env-vars-entry'));
-    await tester.scrollUntilVisible(envEntry, 250);
     await tester.ensureVisible(envEntry);
     await tester.pumpAndSettle();
     await tester.tap(envEntry);
@@ -763,6 +800,9 @@ void main() {
     await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
     await tester.pumpAndSettle();
 
+    await tester.tap(find.byKey(const ValueKey('settings-permissions-entry')));
+    await tester.pumpAndSettle();
+
     final batteryEntry =
         find.byKey(const ValueKey('settings-battery-optimization-entry'));
     await tester.scrollUntilVisible(batteryEntry, 250);
@@ -793,10 +833,10 @@ void main() {
     await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
     await tester.pumpAndSettle();
 
-    final importBtn = find.text('导入');
-    await tester.scrollUntilVisible(importBtn, 250);
-    await tester.ensureVisible(importBtn);
+    await tester.tap(find.byKey(const ValueKey('settings-skills-entry')));
     await tester.pumpAndSettle();
+
+    final importBtn = find.byKey(const ValueKey('skills-import-button'));
     await tester.tap(importBtn);
     await tester.pumpAndSettle();
 
@@ -1093,7 +1133,10 @@ void main() {
     await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
     await tester.pumpAndSettle();
 
-    // 1) Manage allowed bash prefixes.
+    // 1) Manage allowed bash prefixes in Level-2 PermissionsSettingsScreen.
+    await tester.tap(find.byKey(const ValueKey('settings-permissions-entry')));
+    await tester.pumpAndSettle();
+
     final prefixEntry = find.byKey(const ValueKey('settings-bash-allow-prefixes-entry'));
     await tester.scrollUntilVisible(
       prefixEntry,
@@ -1112,8 +1155,13 @@ void main() {
     expect(find.byKey(const ValueKey('allowed-bash-prefix-pytest')), findsOneWidget);
     Navigator.of(tester.element(find.byKey(const ValueKey('bash-prefix-input')))).pop();
     await tester.pumpAndSettle();
+    Navigator.of(tester.element(find.text('权限、审批与保活'))).pop();
+    await tester.pumpAndSettle();
 
-    // 2) Manage local memories (add -> delete -> undo).
+    // 2) Manage local memories (add -> delete -> undo) in Level-2 EnvironmentSettingsScreen.
+    await tester.tap(find.byKey(const ValueKey('settings-environment-entry')));
+    await tester.pumpAndSettle();
+
     final memEntry = find.byKey(const ValueKey('settings-memory-manager-entry'));
     await tester.scrollUntilVisible(
       memEntry,
@@ -1475,9 +1523,11 @@ __CLAW_GIT_DIFF__
     expect(find.text('每日早报'), findsOneWidget);
     expect(tester.takeException(), isNull);
 
-    // 3) SettingsScreen opt-in /sdcard switch defaults to false and toggles cleanly.
+    // 3) SettingsScreen opt-in /sdcard switch inside Level-2 EnvironmentSettingsScreen defaults to false and toggles cleanly.
     expect(provider.mountSharedStorage, isFalse);
     await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('settings-environment-entry')));
     await tester.pumpAndSettle();
     final mountTile =
         find.byKey(const ValueKey('settings-mount-shared-storage-tile'));

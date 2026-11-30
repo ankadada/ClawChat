@@ -2430,7 +2430,22 @@ class LlmService {
     final finishReason = choice['finish_reason'] as String? ?? 'stop';
 
     final blocks = <ContentBlock>[];
-    final content = message['content'] as String?;
+    final rawContent = message['content'];
+    String? content;
+    if (rawContent is String) {
+      content = rawContent;
+    } else if (rawContent is List) {
+      final buf = StringBuffer();
+      for (final part in rawContent) {
+        if (part is String) {
+          buf.write(part);
+        } else if (part is Map) {
+          final text = part['text']?.toString();
+          if (text != null) buf.write(text);
+        }
+      }
+      content = buf.toString();
+    }
     final reasoningContent = message['reasoning_content'] as String?;
     if ((content != null && content.isNotEmpty) ||
         (reasoningContent != null && reasoningContent.isNotEmpty)) {

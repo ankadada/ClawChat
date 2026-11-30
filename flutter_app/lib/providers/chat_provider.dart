@@ -2080,9 +2080,8 @@ class ChatProvider extends ChangeNotifier {
       baseUrl: baseUrl,
       model: auxModel,
       format: apiFormat,
-      maxTokens: 32,
+      maxTokens: 256,
       thinkingBudget: 0,
-      temperature: 0.2,
     ));
     try {
       final response = await auxLlm.chat(
@@ -2122,8 +2121,16 @@ class ChatProvider extends ChangeNotifier {
   /// Cleans LLM output into at most 2 concise, concrete next-turn suggestions.
   @visibleForTesting
   static List<String> parseFollowUpSuggestions(String raw) {
-    final trimmed = raw.trim();
+    var trimmed = raw.trim();
     if (trimmed.isEmpty) return const [];
+    // Unwrap accidental Markdown code fences (e.g. ```json ["..."] ```).
+    final fenceMatch =
+        RegExp(r'^```[a-zA-Z0-9_-]*\s*\n?([\s\S]*?)\n?```$').firstMatch(trimmed);
+    if (fenceMatch != null) {
+      trimmed = (fenceMatch.group(1) ?? '').trim();
+    }
+    if (trimmed.isEmpty) return const [];
+
     final seen = <String>{};
     final out = <String>[];
 
@@ -2147,10 +2154,14 @@ class ChatProvider extends ChangeNotifier {
     for (final line in candidates) {
       var cleaned = line
           .replaceAll(RegExp(r'^[\s\-*•·✦✨\d.)、]+'), '')
+          .replaceFirst(
+            RegExp(r'^(?:建议回复|回复建议|建议|追问|下一步)\s*[:：]\s*'),
+            '',
+          )
           .replaceAll(RegExp(r'^["「『《`]+|["」』》`]+$'), '')
           .replaceAll(RegExp(r'[。！？.!?;；]+$'), '')
           .trim();
-      if (cleaned.length < 2 || cleaned.length > 26) continue;
+      if (cleaned.length < 2 || cleaned.length > 36) continue;
       if (cleaned.toLowerCase() == 'none' ||
           cleaned.toLowerCase() == 'null' ||
           cleaned == '无' ||
@@ -2166,8 +2177,9 @@ class ChatProvider extends ChangeNotifier {
   }
 
   /// Zero-cost contextual fallback when an auxiliary HTTP suggestion call is
-  /// unavailable (e.g. offline/OAuth-only Codex CLI). Stays quietly empty
-  /// rather than emitting generic canned filler.
+  /// unavailable or returns empty (e.g. offline/OAuth-only Codex CLI or
+  /// non-chat proxy). Stays quietly empty on trivial greetings rather than
+  /// emitting generic canned filler.
   @visibleForTesting
   static List<String> extractHeuristicFollowUpSuggestions({
     required String lastUserText,
@@ -2176,15 +2188,21 @@ class ChatProvider extends ChangeNotifier {
     final reply = lastAssistantText.trim();
     if (reply.isEmpty) return const [];
 
-    // 1) Explicit confirmation/approval request from assistant.
+    // 1) Explicit confirmation/approval request or proactive offer from assistant.
     if (RegExp(
-      r'(?:请确认|是否继续|是否执行|需要我.*吗|要我.*吗|确认后|可以开始吗|是否要|确认一下)',
+      r'(?:请确认|是否继续|是否执行|需要我.*吗|要我.*吗|确认后|可以开始吗|是否要|确认一下|如果你想|需要的话我可以|如需要我可以)',
     ).hasMatch(reply)) {
       return const ['确认，继续执行'];
     }
 
-    // 2) Extract a concrete short numbered/bulleted next step if listed near the end.
-    final tail = reply.length > 420 ? reply.substring(reply.length - 420) : reply;
+    final tail = reply.length > 480 ? reply.substring(reply.length - 480) : reply;
+
+    // 2) Assistant asks user to pick among listed items.
+    if (RegExp(r'(?:哪一个|哪些|哪项|想先看哪|告诉我.*查哪)').hasMatch(tail)) {
+      return const ['先看第一个的详情'];
+    }
+
+    // 3) Extract a concrete short numbered/bulleted next step if listed near the end.
     if (RegExp(r'(?:接下来|下一步|你可以|建议|还可以|可选)').hasMatch(tail)) {
       final optionMatches = RegExp(
         r'^(?:[-*•]|\d+[.)、])\s*\*{0,2}([^\n：:（(]{3,18})',
@@ -2201,9 +2219,21 @@ class ChatProvider extends ChangeNotifier {
       }
     }
 
-    // 3) Failure / error diagnosis follow-up.
+    // 4) Failure / error diagnosis follow-up.
     if (RegExp(r'(?:失败|报错|出错|Exception|Error:|failed)').hasMatch(tail)) {
       return const ['帮我定位并修复这个问题'];
+    }
+
+    // 5) Substantial code or multi-item list reply -> concise contextual next action.
+    if (reply.length >= 80 && reply.contains('```')) {
+      return const ['解释关键改动并帮我验证'];
+    }
+    final listItemCount = RegExp(
+      r'^\s*(?:[-*•]|\d+[.)、])\s+\S',
+      multiLine: true,
+    ).allMatches(reply).length;
+    if (reply.length >= 90 && listItemCount >= 3) {
+      return const ['帮我按重点整理成精简摘要'];
     }
 
     return const [];
@@ -2248,27 +2278,29 @@ class ChatProvider extends ChangeNotifier {
         (!isCodex || baseUrl.trim().isNotEmpty);
 
     if (canCallHttp) {
-      final clippedUser = lastUser.length > 240
-          ? lastUser.substring(0, 240)
+      final clippedUser = lastUser.length > 260
+          ? lastUser.substring(0, 260)
           : lastUser;
-      final clippedReply = lastAssistant.length > 520
-          ? lastAssistant.substring(lastAssistant.length - 520)
+      final clippedReply = lastAssistant.length > 600
+          ? lastAssistant.substring(lastAssistant.length - 600)
           : lastAssistant;
       final effectiveFormat = isCodex ? ApiFormat.openai : apiFormat;
+      // Omit `temperature` and give generous `maxTokens` so reasoning models
+      // (gpt-5 / o3 / o4-mini / proxy-prefixed gateways) neither HTTP-400 on
+      // temperature nor starve visible output under internal reasoning tokens.
       final suggestionLlm = factory(LlmConfig(
         apiKey: profile.apiKey,
         baseUrl: baseUrl,
         model: targetModel,
         format: effectiveFormat,
-        maxTokens: 60,
+        maxTokens: 512,
         thinkingBudget: 0,
-        temperature: 0.35,
       ));
       try {
         final response = await suggestionLlm
             .chat(
               system:
-                  '你是用户的快捷输入建议助手。根据最近一轮对话，预测用户下一步最可能直接发给助手的 1 条最贴合场景的简短指令（最多 2 条）。要求：1) 必须紧扣上下文具体内容（如待确认动作、继续下一项任务、追问或验证），禁止空泛套话；2) 每条 4~18 个字，与用户语言一致；3) 每行一条，不要编号、引号、前缀或解释；4) 如果没有自然后续可留空。',
+                  '你是用户的快捷输入建议助手。根据最近一轮对话，预测用户下一步最可能直接发给助手的 1 条最贴合场景的简短指令（最多 2 条）。要求：1) 必须紧扣上下文具体内容（如待确认动作、继续下一项任务、筛选/追问某项或验证结果），禁止空泛套话；2) 每条 4~20 个字，与用户语言一致；3) 每行一条，不要编号、引号、前缀、代码块或解释；4) 仅在纯寒暄无后续时留空。',
               messages: [
                 {
                   'role': 'user',
@@ -2277,14 +2309,26 @@ class ChatProvider extends ChangeNotifier {
               ],
               tools: const [],
             )
-            .timeout(const Duration(seconds: 10));
+            .timeout(const Duration(seconds: 18));
         final rawText = response.content
             .where((b) => b.type == 'text' && b.text != null)
             .map((b) => b.text!)
             .join('\n');
         suggestions = parseFollowUpSuggestions(rawText);
-      } catch (_) {
-        // Fall back quietly to lightweight contextual heuristics below.
+        if (suggestions.isEmpty) {
+          NativeBridge.logDiagnostic(
+            'followup_suggest_empty model=$targetModel rawLen=${rawText.length}',
+          );
+        }
+      } catch (e) {
+        final safeErr = _redactNotificationText(
+          e.toString(),
+          _secretValuesForRedaction(),
+          maxLength: 180,
+        );
+        NativeBridge.logDiagnostic(
+          'followup_suggest_err model=$targetModel err=$safeErr',
+        );
       } finally {
         suggestionLlm.dispose();
       }

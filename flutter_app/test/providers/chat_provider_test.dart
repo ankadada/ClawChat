@@ -887,7 +887,7 @@ void main() {
   });
 
   test('generates contextual AI follow-up suggestion after reply and clears on next turn', () async {
-    final suggestionModelsUsed = <String>[];
+    final suggestionConfigsUsed = <LlmConfig>[];
     final provider = ChatProvider(
       draftStore: DraftStore(storage: _InMemoryDraftStorage()),
       skillService: SkillService(
@@ -910,10 +910,15 @@ void main() {
         config,
         onStream: (_) => const Stream.empty(),
         onChat: (cfg) async {
-          suggestionModelsUsed.add(cfg.model);
+          suggestionConfigsUsed.add(cfg);
           return const LlmResponse(
             stopReason: 'end_turn',
-            content: [ContentBlock(type: 'text', text: '处理下下一个待办工单')],
+            content: [
+              ContentBlock(
+                type: 'text',
+                text: '```json\n["建议：处理下下一个待办工单"]\n```',
+              ),
+            ],
           );
         },
       ),
@@ -925,7 +930,7 @@ void main() {
         apiFormat: ProviderProfile.openaiFormat,
         apiKey: 'sk-test-suggest',
         baseUrl: 'https://api.example/v1',
-        model: 'main-model',
+        model: 'byok-openai/gpt-5',
       ),
     );
     provider.prefs.auxModel = 'fast-mini';
@@ -933,10 +938,37 @@ void main() {
     await provider.sendMessage('确认，处理吧');
     await Future<void>.delayed(const Duration(milliseconds: 30));
 
-    expect(suggestionModelsUsed, ['fast-mini']);
+    expect(suggestionConfigsUsed.map((c) => c.model).toList(), ['fast-mini']);
+    // Regression guard for reasoning/proxy models (byok-openai/gpt-5/o3):
+    // must omit temperature and provide >= 256 maxTokens so reasoning tokens
+    // do not starve visible suggestion output or trigger HTTP 400.
+    expect(suggestionConfigsUsed.single.temperature, isNull);
+    expect(suggestionConfigsUsed.single.maxTokens, greaterThanOrEqualTo(256));
     expect(provider.currentFollowUpSuggestions, ['处理下下一个待办工单']);
 
     provider.dismissFollowUpSuggestion('处理下下一个待办工单');
     expect(provider.currentFollowUpSuggestions, isEmpty);
+
+    // Heuristic fallback stays empty on trivial greetings, but handles long
+    // structured lists and code blocks when HTTP suggestion fails/unavailable.
+    expect(
+      ChatProvider.extractHeuristicFollowUpSuggestions(
+        lastUserText: '你好',
+        lastAssistantText: '你好！有什么可以帮你？',
+      ),
+      isEmpty,
+    );
+    expect(
+      ChatProvider.extractHeuristicFollowUpSuggestions(
+        lastUserText: '看下 xds 项目列表',
+        lastAssistantText: [
+          '当前项目列表如下：',
+          '- 铃兰 日服、铃兰 海外、铃兰 港澳台、铃兰 韩服、雷顿教授与不可思议的小镇',
+          '- 韵律源点 Arcaea 国内、韵律源点 国内测试、风来之国、香肠 国内、香肠 海外',
+          '- 麦芬 国内、麦芬 日本、麦芬 海外媒体、麦芬 港澳台、麦芬 韩国、麦芬小游戏、黑漆漆',
+        ].join('\n'),
+      ),
+      isNotEmpty,
+    );
   });
 }

@@ -1371,43 +1371,50 @@ class _ChatScreenState extends State<ChatScreen> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (showSuggestions)
-              Padding(
-                key: const ValueKey('composer-followup-suggestions'),
-                padding: const EdgeInsets.only(bottom: 8),
-                child: suggestions.length == 1
-                    ? _buildFollowUpPill(
-                        context,
-                        provider: provider,
-                        cs: cs,
-                        isDark: isDark,
-                        text: suggestions.first,
-                        index: 0,
-                        fullWidth: true,
-                      )
-                    : SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        child: Row(
-                          children: [
-                            for (var i = 0; i < suggestions.length; i++)
-                              Padding(
-                                padding: EdgeInsets.only(
-                                  right: i == suggestions.length - 1 ? 0 : 8,
-                                ),
-                                child: _buildFollowUpPill(
-                                  context,
-                                  provider: provider,
-                                  cs: cs,
-                                  isDark: isDark,
-                                  text: suggestions[i],
-                                  index: i,
-                                  fullWidth: false,
-                                ),
+            AnimatedSize(
+              duration: const Duration(milliseconds: 180),
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.bottomCenter,
+              child: showSuggestions
+                  ? Padding(
+                      key: const ValueKey('composer-followup-suggestions'),
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: suggestions.length == 1
+                          ? _buildFollowUpPill(
+                              context,
+                              provider: provider,
+                              cs: cs,
+                              isDark: isDark,
+                              text: suggestions.first,
+                              index: 0,
+                              fullWidth: true,
+                            )
+                          : SingleChildScrollView(
+                              scrollDirection: Axis.horizontal,
+                              child: Row(
+                                children: [
+                                  for (var i = 0; i < suggestions.length; i++)
+                                    Padding(
+                                      padding: EdgeInsets.only(
+                                        right:
+                                            i == suggestions.length - 1 ? 0 : 8,
+                                      ),
+                                      child: _buildFollowUpPill(
+                                        context,
+                                        provider: provider,
+                                        cs: cs,
+                                        isDark: isDark,
+                                        text: suggestions[i],
+                                        index: i,
+                                        fullWidth: false,
+                                      ),
+                                    ),
+                                ],
                               ),
-                          ],
-                        ),
-                      ),
-              ),
+                            ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
             if (queuedText != null && queuedText.isNotEmpty)
               Container(
                 key: const ValueKey('queued-message-banner'),
@@ -1943,6 +1950,16 @@ class _MessageBubble extends StatelessWidget {
   final ValueChanged<ReplyPreviewTarget>? onOpenPreviewTarget;
   final ValueChanged<String>? onOpenInAppUrl;
 
+  static String _formatCompactTokens(int count) {
+    if (count >= 1000000) {
+      return '${(count / 1000000).toStringAsFixed(1)}M';
+    }
+    if (count >= 1000) {
+      return '${(count / 1000).toStringAsFixed(1)}k';
+    }
+    return '$count';
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
@@ -2105,12 +2122,21 @@ class _MessageBubble extends StatelessWidget {
               padding: const EdgeInsets.only(top: 6),
               child: Wrap(
                 crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: 0,
+                spacing: 2,
+                runSpacing: 2,
                 children: [
                   IconButton(
                     tooltip: '复制',
-                    icon: const Icon(Icons.copy_rounded, size: 16),
-                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(
+                      width: 32,
+                      height: 32,
+                    ),
+                    icon: Icon(
+                      Icons.copy_rounded,
+                      size: 16,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
                     onPressed: () {
                       Clipboard.setData(ClipboardData(text: bodyText));
                       ScaffoldMessenger.of(context).showSnackBar(
@@ -2125,30 +2151,54 @@ class _MessageBubble extends StatelessWidget {
                     IconButton(
                       key: ValueKey('speak-message-$originalIndex'),
                       tooltip: '离线朗读',
-                      icon: const Icon(Icons.volume_up_outlined, size: 16),
-                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints.tightFor(
+                        width: 32,
+                        height: 32,
+                      ),
+                      icon: Icon(
+                        Icons.volume_up_outlined,
+                        size: 16,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
                       onPressed: () => onSpeak!(bodyText),
                     ),
                   if (onFork != null)
                     IconButton(
                       key: ValueKey('fork-message-$originalIndex'),
                       tooltip: '从此处分支',
-                      icon: const Icon(Icons.call_split_rounded, size: 16),
-                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints.tightFor(
+                        width: 32,
+                        height: 32,
+                      ),
+                      icon: Icon(
+                        Icons.call_split_rounded,
+                        size: 16,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
                       onPressed: onFork,
                     ),
                   if (showRegenerate)
                     IconButton(
                       tooltip: '重新生成',
-                      icon: const Icon(Icons.refresh_rounded, size: 16),
-                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints.tightFor(
+                        width: 32,
+                        height: 32,
+                      ),
+                      icon: Icon(
+                        Icons.refresh_rounded,
+                        size: 16,
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
                       onPressed: onRegenerate,
                     ),
                   if (message.outputTokens != null)
                     Padding(
                       padding: const EdgeInsets.only(left: 6),
                       child: Text(
-                        '${message.inputTokens ?? 0}↑ ${message.outputTokens}↓ tok',
+                        '${_formatCompactTokens(message.inputTokens ?? 0)}↑ ${_formatCompactTokens(message.outputTokens!)}↓ tok',
                         style: const TextStyle(
                           fontSize: 11,
                           color: AppColors.mutedText,
