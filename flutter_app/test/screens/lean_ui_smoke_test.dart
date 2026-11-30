@@ -1053,10 +1053,13 @@ void main() {
     expect(find.text('预览 report.html'), findsOneWidget);
     expect(find.text('打开 localhost:8080/app'), findsOneWidget);
 
-    // Toggle voice conversation mode from AppBar.
+    // Toggle voice conversation mode from AppBar overflow menu.
+    await tester.tap(find.byKey(const ValueKey('chat-more-menu')));
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('chat-voice-conversation-toggle')));
     await tester.pumpAndSettle();
     expect(provider.voiceConversationMode, isTrue);
+    expect(find.byKey(const ValueKey('chat-voice-active-indicator')), findsOneWidget);
 
     // Open model picker and check context composition + Prompt Cache hit %.
     await tester.tap(find.text(provider.currentModelLabel));
@@ -1668,6 +1671,115 @@ __CLAW_GIT_DIFF__
       await sendFuture;
     });
     await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'ChatScreen renders user image attachments, edit-resend, compact reasoning, coalesced multi-turn tools & distinct notices',
+      (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    // Minimal valid 1x1 transparent PNG.
+    const png1x1Base64 =
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(provider.dispose);
+
+    provider.currentSession!.messages.addAll([
+      ChatMessage(
+        role: 'user',
+        content: [
+          ImageContent(
+            data: png1x1Base64,
+            mediaType: 'image/png',
+            filename: 'screen.png',
+          ),
+          TextContent('帮我看看这张截图'),
+        ],
+      ),
+      // Two consecutive tool-only assistant turns should coalesce into one step group above final reply.
+      ChatMessage(
+        role: 'assistant',
+        content: [
+          ToolUseContent(id: 'mt-1', name: 'bash', input: const {'command': 'ls'}),
+        ],
+      ),
+      ChatMessage(
+        role: 'user',
+        content: [ToolResultContent(toolUseId: 'mt-1', output: 'ok', durationMs: 300)],
+      ),
+      ChatMessage(
+        role: 'assistant',
+        content: [
+          ToolUseContent(id: 'mt-2', name: 'read_file', input: const {'path': '/root/workspace/a.txt'}),
+        ],
+      ),
+      ChatMessage(
+        role: 'user',
+        content: [ToolResultContent(toolUseId: 'mt-2', output: 'done', durationMs: 700)],
+      ),
+      ChatMessage(
+        role: 'assistant',
+        content: [
+          TextContent(
+            '已经帮你核对完毕。',
+            reasoningContent: '第一步检查目录，第二步读取文件内容并验证。',
+          ),
+        ],
+        inputTokens: 125000,
+        outputTokens: 1400,
+      ),
+      ChatMessage(
+        role: 'assistant',
+        content: [TextContent('主模型暂不可用，已自动切换备用模型继续')],
+        isSystemNotice: true,
+      ),
+      ChatMessage(
+        role: 'assistant',
+        content: [TextContent('⚠️ 请求超时，请稍后重试')],
+        isSystemNotice: true,
+      ),
+    ]);
+
+    await tester.pumpWidget(wrapWithProviders(provider, const ChatScreen()));
+    await tester.pumpAndSettle();
+
+    // 1) User image attachment renders inside user bubble.
+    expect(find.byKey(const ValueKey('user-image-attachment-0-0')), findsOneWidget);
+
+    // 2) Multi-turn tool steps coalesced into ONE collapsed summary bar with summed duration (1.0s).
+    expect(find.byKey(const ValueKey('collapsed-tool-steps')), findsOneWidget);
+    expect(find.textContaining('已完成 2 步操作'), findsOneWidget);
+    expect(find.textContaining('1.0s'), findsOneWidget);
+
+    // 3) Reasoning panel defaults to 1-line compact collapsed pill and expands on tap.
+    final reasoningToggle =
+        find.byKey(const ValueKey('reasoning-panel-compact-toggle'));
+    expect(reasoningToggle, findsOneWidget);
+    expect(find.textContaining('第一步检查目录'), findsNothing);
+    await tester.tap(reasoningToggle);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('第一步检查目录'), findsOneWidget);
+
+    // 4) Compact token formatting (125.0k↑ 1.4k↓ tok).
+    expect(find.text('125.0k↑ 1.4k↓ tok'), findsOneWidget);
+
+    // 5) Distinct info pill & red-tinted error notice with retry button.
+    expect(find.byKey(const ValueKey('system-info-notice')), findsOneWidget);
+    expect(find.byKey(const ValueKey('system-error-notice')), findsOneWidget);
+    expect(find.byKey(const ValueKey('system-error-retry-button')), findsOneWidget);
+
+    // 6) Quiet edit-resend button fills user text into composer.
+    await tester.tap(find.byKey(const ValueKey('user-edit-0')));
+    await tester.pumpAndSettle();
+    final composerField = tester.widget<TextField>(find.byType(TextField));
+    expect(composerField.controller?.text, '帮我看看这张截图');
     expect(tester.takeException(), isNull);
   });
 }

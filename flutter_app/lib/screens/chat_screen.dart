@@ -56,6 +56,7 @@ class _ChatScreenState extends State<ChatScreen> {
   final Map<int, GlobalKey> _messageKeys = {};
   String? _messageKeysSessionId;
   bool _userScrolledUp = false;
+  bool _showScrollToBottomButton = false;
   bool _streamingScrollScheduled = false;
 
   @override
@@ -399,6 +400,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (sid == null || sid == _loadedDraftSessionId) return;
     _loadedDraftSessionId = sid;
     _userScrolledUp = false;
+    _showScrollToBottomButton = false;
     final draft = provider.draftForSession(sid);
     if (_inputController.text != draft) {
       _inputController.text = draft;
@@ -423,6 +425,10 @@ class _ChatScreenState extends State<ChatScreen> {
         _userScrolledUp = false;
       }
     }
+    final shouldShowBtn = _userScrolledUp && distanceFromBottom > 120;
+    if (shouldShowBtn != _showScrollToBottomButton && mounted) {
+      setState(() => _showScrollToBottomButton = shouldShowBtn);
+    }
     return false;
   }
 
@@ -442,6 +448,9 @@ class _ChatScreenState extends State<ChatScreen> {
   void _scrollToBottom({bool resetUserScroll = true}) {
     if (resetUserScroll) {
       _userScrolledUp = false;
+      if (_showScrollToBottomButton && mounted) {
+        setState(() => _showScrollToBottomButton = false);
+      }
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || _userScrolledUp || !_scrollController.hasClients) return;
@@ -451,6 +460,19 @@ class _ChatScreenState extends State<ChatScreen> {
         curve: Curves.easeOut,
       );
     });
+  }
+
+  void _editUserMessage(ChatProvider provider, String text) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return;
+    _inputController.text = trimmed;
+    _inputController.selection =
+        TextSelection.collapsed(offset: trimmed.length);
+    final sid = provider.currentSessionId;
+    if (sid != null) {
+      provider.saveDraft(sid, trimmed);
+    }
+    _inputFocus.requestFocus();
   }
 
   Future<void> _send(ChatProvider provider, [String? presetText]) async {
@@ -782,39 +804,32 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
             ),
             actions: [
-              SizedBox(
-                width: 38,
-                height: 40,
-                child: IconButton(
-                  key: const ValueKey('chat-voice-conversation-toggle'),
-                  tooltip: provider.voiceConversationMode
-                      ? '关闭语音对话模式'
-                      : '开启语音对话模式（识别自动发送并离线朗读）',
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints.tightFor(width: 38, height: 40),
-                  onPressed: () {
-                    final next = !provider.voiceConversationMode;
-                    provider.setVoiceConversationMode(next);
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text(
-                          next
-                              ? '已开启语音对话模式：语音自动发送，回复离线朗读'
-                              : '已关闭语音对话模式',
+              if (provider.voiceConversationMode)
+                SizedBox(
+                  width: 38,
+                  height: 40,
+                  child: IconButton(
+                    key: const ValueKey('chat-voice-active-indicator'),
+                    tooltip: '关闭语音对话模式',
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints.tightFor(width: 38, height: 40),
+                    onPressed: () {
+                      provider.setVoiceConversationMode(false);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(
+                          content: Text('已关闭语音对话模式'),
+                          duration: Duration(seconds: 2),
                         ),
-                        duration: const Duration(seconds: 2),
-                      ),
-                    );
-                  },
-                  icon: Icon(
-                    provider.voiceConversationMode
-                        ? Icons.record_voice_over_rounded
-                        : Icons.record_voice_over_outlined,
-                    size: 20,
-                    color: provider.voiceConversationMode ? cs.primary : null,
+                      );
+                    },
+                    icon: Icon(
+                      Icons.record_voice_over_rounded,
+                      size: 20,
+                      color: cs.primary,
+                    ),
                   ),
                 ),
-              ),
               if (browser.hasSession)
                 SizedBox(
                   width: 38,
@@ -881,6 +896,21 @@ class _ChatScreenState extends State<ChatScreen> {
                   padding: EdgeInsets.zero,
                   constraints: const BoxConstraints(minWidth: 38, minHeight: 40),
                   onSelected: (value) {
+                    if (value == 'voice_mode') {
+                      final next = !provider.voiceConversationMode;
+                      provider.setVoiceConversationMode(next);
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        SnackBar(
+                          content: Text(
+                            next
+                                ? '已开启语音对话模式：语音自动发送，回复离线朗读'
+                                : '已关闭语音对话模式',
+                          ),
+                          duration: const Duration(seconds: 2),
+                        ),
+                      );
+                      return;
+                    }
                     if (session == null) return;
                     if (value == 'outline') {
                       _openMessageOutlineSheet(provider, session);
@@ -889,6 +919,29 @@ class _ChatScreenState extends State<ChatScreen> {
                     }
                   },
                   itemBuilder: (_) => [
+                    PopupMenuItem<String>(
+                      key: const ValueKey('chat-voice-conversation-toggle'),
+                      value: 'voice_mode',
+                      child: Row(
+                        children: [
+                          Icon(
+                            provider.voiceConversationMode
+                                ? Icons.record_voice_over_rounded
+                                : Icons.record_voice_over_outlined,
+                            size: 18,
+                            color: provider.voiceConversationMode
+                                ? cs.primary
+                                : null,
+                          ),
+                          const SizedBox(width: 10),
+                          Text(
+                            provider.voiceConversationMode
+                                ? '关闭语音对话模式'
+                                : '开启语音对话模式',
+                          ),
+                        ],
+                      ),
+                    ),
                     PopupMenuItem<String>(
                       key: const ValueKey('chat-menu-outline'),
                       value: 'outline',
@@ -1064,158 +1117,195 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
     ];
 
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 540),
-          child: Column(
-            children: [
-              const ClawBrandMark(size: 62),
-              const SizedBox(height: 16),
-              Text(
-                '口袋本地 Agent',
-                style: Theme.of(context)
-                    .textTheme
-                    .headlineSmall
-                    ?.copyWith(fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                '嵌入式 Alpine Linux · 内置 WebView 浏览器 · Android 原生与无障碍自动化',
-                textAlign: TextAlign.center,
-                style: Theme.of(context)
-                    .textTheme
-                    .bodySmall
-                    ?.copyWith(color: AppColors.mutedText),
-              ),
-              if (!provider.hasConfiguredApiKey) ...[
-                const SizedBox(height: 18),
-                FilledButton.icon(
-                  onPressed: () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(
-                        builder: (_) => const ModelApiSettingsScreen(),
-                      ),
-                    );
-                  },
-                  icon: const Icon(Icons.key_rounded, size: 18),
-                  label: const Text('先配置模型 API Key'),
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: () => _inputFocus.unfocus(),
+      child: Center(
+        child: SingleChildScrollView(
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 540),
+            child: Column(
+              children: [
+                const ClawBrandMark(size: 50),
+                const SizedBox(height: 10),
+                Text(
+                  '口袋本地 Agent',
+                  style: Theme.of(context)
+                      .textTheme
+                      .titleLarge
+                      ?.copyWith(fontWeight: FontWeight.w700),
                 ),
-              ],
-              const SizedBox(height: 22),
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final twoCols = constraints.maxWidth >= 380;
-                  final cardWidth = twoCols
-                      ? (constraints.maxWidth - 10) / 2
-                      : constraints.maxWidth;
-                  return Wrap(
-                    spacing: 10,
-                    runSpacing: 10,
-                    children: [
-                      for (final item in starters)
-                        SizedBox(
-                          width: cardWidth,
-                          child: InkWell(
-                            onTap: () => _send(provider, item.$3),
-                            borderRadius: BorderRadius.circular(AppRadii.m),
-                            child: Container(
-                              padding: const EdgeInsets.all(14),
-                              decoration: BoxDecoration(
-                                color: cs.surfaceContainerLow,
-                                borderRadius: BorderRadius.circular(AppRadii.m),
-                                border: Border.all(color: cs.outlineVariant),
-                              ),
-                              child: Row(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Icon(item.$1, size: 18, color: cs.primary),
-                                  const SizedBox(width: 10),
-                                  Expanded(
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.start,
-                                      children: [
-                                        Text(
-                                          item.$2,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontWeight: FontWeight.w600,
-                                            fontSize: 13,
-                                          ),
-                                        ),
-                                        const SizedBox(height: 3),
-                                        Text(
-                                          item.$3,
-                                          maxLines: 2,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: const TextStyle(
-                                            fontSize: 12,
-                                            color: AppColors.mutedText,
-                                          ),
-                                        ),
-                                      ],
+                const SizedBox(height: 4),
+                Text(
+                  'Alpine Linux · 内置浏览器 · Android 原生自动化',
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context)
+                      .textTheme
+                      .bodySmall
+                      ?.copyWith(color: AppColors.mutedText),
+                ),
+                if (!provider.hasConfiguredApiKey) ...[
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(
+                          builder: (_) => const ModelApiSettingsScreen(),
+                        ),
+                      );
+                    },
+                    icon: const Icon(Icons.key_rounded, size: 17),
+                    label: const Text('先配置模型 API Key'),
+                  ),
+                ],
+                const SizedBox(height: 14),
+                LayoutBuilder(
+                  builder: (context, constraints) {
+                    final twoCols = constraints.maxWidth >= 380;
+                    final cardWidth = twoCols
+                        ? (constraints.maxWidth - 8) / 2
+                        : constraints.maxWidth;
+                    return Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final item in starters)
+                          SizedBox(
+                            width: cardWidth,
+                            child: InkWell(
+                              onTap: () => _send(provider, item.$3),
+                              borderRadius: BorderRadius.circular(AppRadii.m),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 10,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: cs.surfaceContainerLow,
+                                  borderRadius:
+                                      BorderRadius.circular(AppRadii.m),
+                                  border: Border.all(color: cs.outlineVariant),
+                                ),
+                                child: Row(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 1),
+                                      child: Icon(
+                                        item.$1,
+                                        size: 17,
+                                        color: cs.primary,
+                                      ),
                                     ),
-                                  ),
-                                ],
+                                    const SizedBox(width: 9),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            item.$2,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontWeight: FontWeight.w600,
+                                              fontSize: 13,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            item.$3,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              color: AppColors.mutedText,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
                           ),
+                      ],
+                    );
+                  },
+                ),
+                const SizedBox(height: 14),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.center,
+                  children: [
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
                         ),
-                    ],
-                  );
-                },
-              ),
-              const SizedBox(height: 20),
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                alignment: WrapAlignment.center,
-                children: [
-                  OutlinedButton.icon(
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => const BrowserScreen(),
-                        ),
-                      );
-                    },
-                    icon: const Icon(Icons.public_rounded, size: 16),
-                    label: const Text('内置浏览器'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => WorkspaceBrowserScreen(
-                            workspace: provider.activeWorkspace,
+                      ),
+                      onPressed: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const BrowserScreen(),
                           ),
+                        );
+                      },
+                      icon: const Icon(Icons.public_rounded, size: 15),
+                      label: const Text('内置浏览器'),
+                    ),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
                         ),
-                      );
-                    },
-                    icon: const Icon(Icons.folder_outlined, size: 16),
-                    label: const Text('工作区'),
-                  ),
-                  OutlinedButton.icon(
-                    onPressed: () {
-                      Navigator.push(
-                        context,
-                        MaterialPageRoute(
-                          builder: (_) => const TerminalScreen(),
+                      ),
+                      onPressed: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => WorkspaceBrowserScreen(
+                              workspace: provider.activeWorkspace,
+                            ),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.folder_outlined, size: 15),
+                      label: const Text('工作区'),
+                    ),
+                    OutlinedButton.icon(
+                      style: OutlinedButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 8,
                         ),
-                      );
-                    },
-                    icon: const Icon(Icons.terminal_rounded, size: 16),
-                    label: const Text('Linux 终端'),
-                  ),
-                ],
-              ),
-            ],
+                      ),
+                      onPressed: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const TerminalScreen(),
+                          ),
+                        );
+                      },
+                      icon: const Icon(Icons.terminal_rounded, size: 15),
+                      label: const Text('Linux 终端'),
+                    ),
+                  ],
+                ),
+              ],
+            ),
           ),
         ),
       ),
@@ -1242,8 +1332,34 @@ class _ChatScreenState extends State<ChatScreen> {
     }
 
     // Filter out pure tool_result user carrier messages (already shown on
-    // ToolCallCard) while preserving each message's real index for forking.
-    final visible = <({ChatMessage message, int originalIndex})>[];
+    // ToolCallCard) and coalesce consecutive completed tool-only assistant
+    // steps into the following assistant reply so multi-iteration tool runs
+    // fold cleanly into one quiet summary row.
+    final visible = <({
+      ChatMessage message,
+      int originalIndex,
+      List<ToolUseContent> leadingTools,
+    })>[];
+    final pendingCompletedTools = <ToolUseContent>[];
+    int? pendingToolsFirstIndex;
+    ChatMessage? pendingToolsAnchor;
+
+    void flushPendingToolsStandalone() {
+      if (pendingCompletedTools.isEmpty || pendingToolsAnchor == null) return;
+      visible.add((
+        message: ChatMessage(
+          role: 'assistant',
+          content: List<MessageContent>.from(pendingCompletedTools),
+          timestamp: pendingToolsAnchor!.timestamp,
+        ),
+        originalIndex: pendingToolsFirstIndex ?? 0,
+        leadingTools: const [],
+      ));
+      pendingCompletedTools.clear();
+      pendingToolsFirstIndex = null;
+      pendingToolsAnchor = null;
+    }
+
     for (var i = 0; i < messages.length; i++) {
       final m = messages[i];
       if (m.role == 'user' &&
@@ -1251,68 +1367,157 @@ class _ChatScreenState extends State<ChatScreen> {
           m.content.every((c) => c is ToolResultContent)) {
         continue;
       }
-      visible.add((message: m, originalIndex: i));
-    }
 
+      if (m.role == 'assistant' && !m.isSystemNotice) {
+        final hasVisibleText = m.content
+            .whereType<TextContent>()
+            .any((t) => t.text.trim().isNotEmpty);
+        final hasReasoning = m.content
+            .whereType<TextContent>()
+            .any((t) => (t.reasoningContent ?? '').trim().isNotEmpty);
+        final tools = m.content.whereType<ToolUseContent>().toList();
+        final allToolsDone = tools.isNotEmpty &&
+            tools.every((t) => toolOutputs.containsKey(t.id));
+
+        if (!hasVisibleText && !hasReasoning && allToolsDone) {
+          pendingToolsFirstIndex ??= i;
+          pendingToolsAnchor ??= m;
+          pendingCompletedTools.addAll(tools);
+          continue;
+        }
+
+        visible.add((
+          message: m,
+          originalIndex: i,
+          leadingTools: List<ToolUseContent>.from(pendingCompletedTools),
+        ));
+        pendingCompletedTools.clear();
+        pendingToolsFirstIndex = null;
+        pendingToolsAnchor = null;
+        continue;
+      }
+
+      flushPendingToolsStandalone();
+      visible.add((
+        message: m,
+        originalIndex: i,
+        leadingTools: const [],
+      ));
+    }
+    flushPendingToolsStandalone();
+
+    // AgentStatusBar already displays active tool execution cleanly, so only
+    // render the live streaming bubble when text or reasoning is streaming.
     final showStreamingBubble = provider.isRunning &&
         (provider.streamingText.isNotEmpty ||
-            provider.streamingReasoning.isNotEmpty ||
-            provider.activeToolName != null);
+            provider.streamingReasoning.isNotEmpty);
     final sessionId = provider.currentSessionId;
+    final cs = Theme.of(context).colorScheme;
 
-    return NotificationListener<ScrollNotification>(
-      onNotification: _onScrollNotification,
-      child: ListView.builder(
-        controller: _scrollController,
-        padding: const EdgeInsets.fromLTRB(14, 10, 14, 18),
-        itemCount: visible.length + (showStreamingBubble ? 1 : 0),
-        itemBuilder: (context, index) {
-          if (index == visible.length) {
-            return _LiveStreamingBubble(
-              provider: provider,
-              onOpenInAppUrl: _openInAppUrl,
-              onContentUpdated: _followStreamingBottom,
-            );
-          }
-          final entry = visible[index];
-          final msg = entry.message;
-          final isLastAssistant =
-              msg.role == 'assistant' && index == visible.length - 1;
-          return RepaintBoundary(
-            child: KeyedSubtree(
-              key: _messageKeyFor(sessionId, entry.originalIndex),
-              child: _MessageBubble(
-                message: msg,
-                originalIndex: entry.originalIndex,
-                toolOutputs: toolOutputs,
-                toolDurations: toolDurations,
-                showRegenerate: isLastAssistant && !provider.isRunning,
-                onRegenerate: provider.regenerateLastResponse,
-                onFork: (sessionId != null &&
-                        !msg.isSystemNotice &&
-                        !provider.isRunning)
-                    ? () => _forkFromMessage(
-                          provider,
-                          sessionId,
-                          entry.originalIndex,
-                        )
-                    : null,
-                onSpeak: (msg.role == 'assistant' && !msg.isSystemNotice)
-                    ? (text) => provider.speakAssistantText(text)
-                    : null,
-                onOpenPreviewTarget: _openPreviewTarget,
-                onOpenInAppUrl: _openInAppUrl,
-                onOpenBrowser: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => const BrowserScreen()),
+    return Stack(
+      children: [
+        GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onTap: () => _inputFocus.unfocus(),
+          child: NotificationListener<ScrollNotification>(
+            onNotification: _onScrollNotification,
+            child: ListView.builder(
+              controller: _scrollController,
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              padding: const EdgeInsets.fromLTRB(14, 10, 14, 18),
+              itemCount: visible.length + (showStreamingBubble ? 1 : 0),
+              itemBuilder: (context, index) {
+                if (index == visible.length) {
+                  return _LiveStreamingBubble(
+                    provider: provider,
+                    onOpenInAppUrl: _openInAppUrl,
+                    onContentUpdated: _followStreamingBottom,
                   );
-                },
-              ),
+                }
+                final entry = visible[index];
+                final msg = entry.message;
+                final isLastAssistant =
+                    msg.role == 'assistant' && index == visible.length - 1;
+                return RepaintBoundary(
+                  child: KeyedSubtree(
+                    key: _messageKeyFor(sessionId, entry.originalIndex),
+                    child: _MessageBubble(
+                      message: msg,
+                      originalIndex: entry.originalIndex,
+                      leadingTools: entry.leadingTools,
+                      toolOutputs: toolOutputs,
+                      toolDurations: toolDurations,
+                      showRegenerate: isLastAssistant && !provider.isRunning,
+                      onRegenerate: provider.regenerateLastResponse,
+                      onEditUser: (msg.role == 'user' && !provider.isRunning)
+                          ? (text) => _editUserMessage(provider, text)
+                          : null,
+                      onFork: (sessionId != null &&
+                              !msg.isSystemNotice &&
+                              !provider.isRunning)
+                          ? () => _forkFromMessage(
+                                provider,
+                                sessionId,
+                                entry.originalIndex,
+                              )
+                          : null,
+                      onSpeak: (msg.role == 'assistant' && !msg.isSystemNotice)
+                          ? (text) => provider.speakAssistantText(text)
+                          : null,
+                      onOpenPreviewTarget: _openPreviewTarget,
+                      onOpenInAppUrl: _openInAppUrl,
+                      onOpenBrowser: () {
+                        Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (_) => const BrowserScreen(),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                );
+              },
             ),
-          );
-        },
-      ),
+          ),
+        ),
+        Positioned(
+          right: 14,
+          bottom: 12,
+          child: AnimatedSwitcher(
+            duration: const Duration(milliseconds: 160),
+            transitionBuilder: (child, anim) => ScaleTransition(
+              scale: anim,
+              child: FadeTransition(opacity: anim, child: child),
+            ),
+            child: _showScrollToBottomButton
+                ? Material(
+                    key: const ValueKey('chat-scroll-to-bottom-button'),
+                    elevation: 2,
+                    color: cs.surfaceContainerHigh,
+                    shape: CircleBorder(
+                      side: BorderSide(
+                        color: cs.outlineVariant.withValues(alpha: 0.8),
+                      ),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: IconButton(
+                      tooltip: '回到底部',
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints.tightFor(width: 38, height: 38),
+                      icon: Icon(
+                        Icons.arrow_downward_rounded,
+                        size: 19,
+                        color: cs.onSurface,
+                      ),
+                      onPressed: () => _scrollToBottom(resetUserScroll: true),
+                    ),
+                  )
+                : const SizedBox.shrink(),
+          ),
+        ),
+      ],
     );
   }
 
@@ -1845,7 +2050,6 @@ class _LiveStreamingBubble extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
     return RepaintBoundary(
       child: ValueListenableBuilder<int>(
         valueListenable: provider.streamingRevision,
@@ -1853,7 +2057,9 @@ class _LiveStreamingBubble extends StatelessWidget {
           onContentUpdated();
           final reasoning = provider.streamingReasoning;
           final text = provider.streamingText;
-          final activeTool = provider.activeToolName;
+          if (reasoning.isEmpty && text.isEmpty) {
+            return const SizedBox.shrink();
+          }
           return Padding(
             key: const ValueKey('live-streaming-bubble'),
             padding: const EdgeInsets.symmetric(vertical: 8),
@@ -1875,45 +2081,6 @@ class _LiveStreamingBubble extends StatelessWidget {
                     isStreaming: true,
                     onOpenInAppUrl: onOpenInAppUrl,
                   ),
-                if (activeTool != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 8),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      decoration: BoxDecoration(
-                        color: cs.primary.withValues(alpha: 0.08),
-                        borderRadius: BorderRadius.circular(AppRadii.s),
-                        border: Border.all(
-                          color: cs.primary.withValues(alpha: 0.25),
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          SizedBox(
-                            width: 14,
-                            height: 14,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: cs.primary,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Text(
-                            '正在调用 $activeTool...',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              color: cs.primary,
-                              fontWeight: FontWeight.w500,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
               ],
             ),
           );
@@ -1927,11 +2094,13 @@ class _MessageBubble extends StatelessWidget {
   const _MessageBubble({
     required this.message,
     required this.originalIndex,
+    this.leadingTools = const [],
     required this.toolOutputs,
     this.toolDurations = const {},
     required this.showRegenerate,
     required this.onRegenerate,
     required this.onOpenBrowser,
+    this.onEditUser,
     this.onFork,
     this.onSpeak,
     this.onOpenPreviewTarget,
@@ -1940,11 +2109,13 @@ class _MessageBubble extends StatelessWidget {
 
   final ChatMessage message;
   final int originalIndex;
+  final List<ToolUseContent> leadingTools;
   final Map<String, String> toolOutputs;
   final Map<String, int> toolDurations;
   final bool showRegenerate;
   final VoidCallback onRegenerate;
   final VoidCallback onOpenBrowser;
+  final ValueChanged<String>? onEditUser;
   final VoidCallback? onFork;
   final ValueChanged<String>? onSpeak;
   final ValueChanged<ReplyPreviewTarget>? onOpenPreviewTarget;
@@ -1963,10 +2134,13 @@ class _MessageBubble extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final cs = theme.colorScheme;
     final isUser = message.role == 'user';
 
     if (isUser) {
       final bubblePalette = AppBubblePalette.of(context);
+      final imageBlocks = message.content.whereType<ImageContent>().toList();
+      final userText = message.textContent.trim();
 
       return LayoutBuilder(
         builder: (context, constraints) {
@@ -1975,37 +2149,122 @@ class _MessageBubble extends StatelessWidget {
               : MediaQuery.of(context).size.width * 0.82;
           return Align(
             alignment: Alignment.centerRight,
-            child: Container(
-              key: const ValueKey('user-message-bubble'),
-              constraints: BoxConstraints(maxWidth: maxBubble),
-              margin: const EdgeInsets.symmetric(vertical: 6),
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              decoration: BoxDecoration(
-                color: bubblePalette.userBubble,
-                border: Border.all(color: bubblePalette.userBubbleBorder),
-                borderRadius: const BorderRadius.only(
-                  topLeft: Radius.circular(18),
-                  topRight: Radius.circular(18),
-                  bottomLeft: Radius.circular(18),
-                  bottomRight: Radius.circular(4),
-                ),
-              ),
-              child: Theme(
-                data: theme.copyWith(
-                  textSelectionTheme: TextSelectionThemeData(
-                    cursorColor: bubblePalette.selectionHandleColor,
-                    selectionColor: bubblePalette.selectionColor,
-                    selectionHandleColor: bubblePalette.selectionHandleColor,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  key: const ValueKey('user-message-bubble'),
+                  constraints: BoxConstraints(maxWidth: maxBubble),
+                  margin: const EdgeInsets.only(top: 6, bottom: 2),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: bubblePalette.userBubble,
+                    border: Border.all(color: bubblePalette.userBubbleBorder),
+                    borderRadius: const BorderRadius.only(
+                      topLeft: Radius.circular(18),
+                      topRight: Radius.circular(18),
+                      bottomLeft: Radius.circular(18),
+                      bottomRight: Radius.circular(4),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (imageBlocks.isNotEmpty)
+                        Padding(
+                          padding: EdgeInsets.only(
+                            bottom: userText.isNotEmpty ? 8 : 0,
+                          ),
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (var i = 0; i < imageBlocks.length; i++)
+                                _UserImageAttachmentThumb(
+                                  key: ValueKey(
+                                    'user-image-attachment-$originalIndex-$i',
+                                  ),
+                                  image: imageBlocks[i],
+                                ),
+                            ],
+                          ),
+                        ),
+                      if (userText.isNotEmpty)
+                        Theme(
+                          data: theme.copyWith(
+                            textSelectionTheme: TextSelectionThemeData(
+                              cursorColor: bubblePalette.selectionHandleColor,
+                              selectionColor: bubblePalette.selectionColor,
+                              selectionHandleColor:
+                                  bubblePalette.selectionHandleColor,
+                            ),
+                          ),
+                          child: SelectableText(
+                            userText,
+                            style: TextStyle(
+                              color: bubblePalette.userBubbleText,
+                              height: 1.45,
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
                 ),
-                child: SelectableText(
-                  message.textContent,
-                  style: TextStyle(
-                    color: bubblePalette.userBubbleText,
-                    height: 1.45,
+                if (userText.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 4),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          key: ValueKey('user-copy-$originalIndex'),
+                          tooltip: '复制',
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 28,
+                            height: 28,
+                          ),
+                          icon: Icon(
+                            Icons.copy_rounded,
+                            size: 14,
+                            color: cs.onSurfaceVariant.withValues(alpha: 0.65),
+                          ),
+                          onPressed: () {
+                            Clipboard.setData(ClipboardData(text: userText));
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('已复制'),
+                                duration: Duration(seconds: 1),
+                              ),
+                            );
+                          },
+                        ),
+                        if (onEditUser != null)
+                          IconButton(
+                            key: ValueKey('user-edit-$originalIndex'),
+                            tooltip: '编辑重发',
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 28,
+                              height: 28,
+                            ),
+                            icon: Icon(
+                              Icons.edit_outlined,
+                              size: 14,
+                              color:
+                                  cs.onSurfaceVariant.withValues(alpha: 0.65),
+                            ),
+                            onPressed: () => onEditUser!(userText),
+                          ),
+                      ],
+                    ),
                   ),
-                ),
-              ),
+              ],
             ),
           );
         },
@@ -2013,14 +2272,106 @@ class _MessageBubble extends StatelessWidget {
     }
 
     final textBlocks = message.content.whereType<TextContent>().toList();
-    final toolBlocks = message.content.whereType<ToolUseContent>().toList();
+    final bodyText = textBlocks.map((t) => t.text).join('\n\n').trim();
+
+    if (message.isSystemNotice && bodyText.isNotEmpty) {
+      final isErrorNotice =
+          message.hasAssistantError || bodyText.startsWith('⚠️');
+      if (isErrorNotice) {
+        final displayText =
+            bodyText.replaceFirst(RegExp(r'^⚠️\s*'), '').trim();
+        return Container(
+          key: const ValueKey('system-error-notice'),
+          margin: const EdgeInsets.symmetric(vertical: 6),
+          padding: const EdgeInsets.fromLTRB(12, 10, 10, 10),
+          decoration: BoxDecoration(
+            color: AppColors.statusRed.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(AppRadii.m),
+            border: Border.all(
+              color: AppColors.statusRed.withValues(alpha: 0.28),
+            ),
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Padding(
+                padding: EdgeInsets.only(top: 1),
+                child: Icon(
+                  Icons.error_outline_rounded,
+                  size: 17,
+                  color: AppColors.statusRed,
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: SelectableText(
+                  displayText.isEmpty ? bodyText : displayText,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: cs.onSurface,
+                    height: 1.45,
+                  ),
+                ),
+              ),
+              if (showRegenerate) ...[
+                const SizedBox(width: 6),
+                TextButton(
+                  key: const ValueKey('system-error-retry-button'),
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 30),
+                  ),
+                  onPressed: onRegenerate,
+                  child: const Text('重试'),
+                ),
+              ],
+            ],
+          ),
+        );
+      }
+      return Center(
+        child: Container(
+          key: const ValueKey('system-info-notice'),
+          margin: const EdgeInsets.symmetric(vertical: 6),
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+          decoration: BoxDecoration(
+            color: cs.surfaceContainerHigh,
+            borderRadius: BorderRadius.circular(999),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.info_outline_rounded,
+                size: 14,
+                color: cs.onSurfaceVariant,
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  bodyText,
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final toolBlocks = <ToolUseContent>[
+      ...leadingTools,
+      ...message.content.whereType<ToolUseContent>(),
+    ];
     final reasoning = textBlocks
         .map((t) => t.reasoningContent ?? '')
         .where((s) => s.isNotEmpty)
         .join('\n\n');
-    final bodyText = textBlocks.map((t) => t.text).join('\n\n').trim();
-    final collapseTools = toolBlocks.length >= 2 &&
-        toolBlocks.every((t) => toolOutputs.containsKey(t.id));
+    final collapseTools =
+        (toolBlocks.length >= 2 || (leadingTools.isNotEmpty && toolBlocks.isNotEmpty)) &&
+            toolBlocks.every((t) => toolOutputs.containsKey(t.id));
 
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
@@ -2030,7 +2381,10 @@ class _MessageBubble extends StatelessWidget {
           if (reasoning.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(bottom: 8),
-              child: ReasoningTextPanel(text: reasoning),
+              child: ReasoningTextPanel(
+                text: reasoning,
+                compactCollapsed: true,
+              ),
             ),
           if (collapseTools)
             Padding(
@@ -2513,6 +2867,138 @@ class _ToolApprovalBanner extends StatelessWidget {
             ],
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _UserImageAttachmentThumb extends StatefulWidget {
+  const _UserImageAttachmentThumb({
+    super.key,
+    required this.image,
+  });
+
+  final ImageContent image;
+
+  @override
+  State<_UserImageAttachmentThumb> createState() =>
+      _UserImageAttachmentThumbState();
+}
+
+class _UserImageAttachmentThumbState extends State<_UserImageAttachmentThumb> {
+  Uint8List? _bytes;
+
+  @override
+  void initState() {
+    super.initState();
+    _decode();
+  }
+
+  @override
+  void didUpdateWidget(_UserImageAttachmentThumb oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.image.data != widget.image.data) {
+      _decode();
+    }
+  }
+
+  void _decode() {
+    try {
+      final raw = widget.image.data.trim();
+      final payload = raw.contains(',') ? raw.split(',').last : raw;
+      _bytes = base64Decode(payload);
+    } catch (_) {
+      _bytes = null;
+    }
+  }
+
+  void _openFullPreview(BuildContext context, Uint8List bytes) {
+    showDialog<void>(
+      context: context,
+      barrierColor: Colors.black87,
+      builder: (ctx) => Dialog.fullscreen(
+        backgroundColor: Colors.black,
+        child: Stack(
+          children: [
+            Center(
+              child: InteractiveViewer(
+                minScale: 0.6,
+                maxScale: 4.0,
+                child: Image.memory(bytes, fit: BoxFit.contain),
+              ),
+            ),
+            Positioned(
+              top: 12,
+              right: 12,
+              child: SafeArea(
+                child: IconButton.filled(
+                  tooltip: '关闭',
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.black54,
+                    foregroundColor: Colors.white,
+                  ),
+                  icon: const Icon(Icons.close_rounded),
+                  onPressed: () => Navigator.pop(ctx),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bytes = _bytes;
+    final cs = Theme.of(context).colorScheme;
+    if (bytes == null || bytes.isEmpty) {
+      return Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerHighest.withValues(alpha: 0.7),
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.image_outlined, size: 16),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                widget.image.filename?.isNotEmpty == true
+                    ? widget.image.filename!
+                    : '图片附件',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 12),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return GestureDetector(
+      onTap: () => _openFullPreview(context, bytes),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(
+            maxWidth: 200,
+            maxHeight: 160,
+          ),
+          child: Image.memory(
+            bytes,
+            fit: BoxFit.cover,
+            gaplessPlayback: true,
+            errorBuilder: (_, __, ___) => Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              color: cs.surfaceContainerHighest,
+              child: const Icon(Icons.broken_image_outlined, size: 22),
+            ),
+          ),
+        ),
       ),
     );
   }
