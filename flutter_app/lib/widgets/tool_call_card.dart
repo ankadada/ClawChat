@@ -16,14 +16,31 @@ import '../l10n/app_strings.dart';
 export '../services/tool_result_images.dart'
     show ToolResultImage, ToolResultImageKind, extractToolResultImages;
 
+/// Formats a tool execution duration in milliseconds into a compact badge string
+/// (`420ms`, `1.8s`, `1m12s`).
+String formatToolDuration(int durationMs) {
+  if (durationMs < 0) return '0ms';
+  if (durationMs < 1000) return '${durationMs}ms';
+  if (durationMs < 60000) {
+    final seconds = durationMs / 1000.0;
+    return '${seconds.toStringAsFixed(seconds >= 10 ? 0 : 1)}s';
+  }
+  final totalSeconds = durationMs ~/ 1000;
+  final minutes = totalSeconds ~/ 60;
+  final seconds = totalSeconds % 60;
+  return seconds == 0 ? '${minutes}m' : '${minutes}m${seconds}s';
+}
+
 class ToolCallCard extends StatefulWidget {
   final ToolUseContent toolUse;
   final String? toolOutput;
+  final int? durationMs;
 
   const ToolCallCard({
     super.key,
     required this.toolUse,
     this.toolOutput,
+    this.durationMs,
   });
 
   static void clearExpansionState() => ToolCallExpansionState.clear();
@@ -230,6 +247,23 @@ class _ToolCallCardState extends State<ToolCallCard> {
                                 color: _commandLifecycleColor(
                                   commandLifecycle,
                                   theme,
+                                ),
+                              ),
+                            ],
+                            if (!isPending &&
+                                !isExecuting &&
+                                widget.durationMs != null) ...[
+                              const SizedBox(width: 6),
+                              Text(
+                                formatToolDuration(widget.durationMs!),
+                                key: ValueKey(
+                                  'tool-duration-${widget.toolUse.id}',
+                                ),
+                                style: theme.textTheme.labelSmall?.copyWith(
+                                  color: theme.colorScheme.onSurfaceVariant,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
                                 ),
                               ),
                             ],

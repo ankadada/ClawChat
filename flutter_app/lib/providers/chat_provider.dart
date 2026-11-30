@@ -10,6 +10,7 @@ import '../constants.dart';
 import '../models/agent_state.dart';
 import '../models/chat_models.dart';
 import '../models/provider_profile.dart';
+import '../models/scheduled_task.dart';
 import '../models/workspace.dart';
 import '../services/agent_service.dart';
 import '../services/browser_service.dart';
@@ -24,6 +25,7 @@ import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
 import '../services/privacy_filter.dart';
 import '../services/provider_error_classifier.dart';
+import '../services/schedule_service.dart';
 import '../services/session_storage.dart';
 import '../services/shared_content.dart';
 import '../services/skill_service.dart';
@@ -127,6 +129,7 @@ class _SessionRunState {
   ToolCancellationSignal? activeDirectMediaSignal;
   PendingToolApproval? pendingApproval;
   final Set<String> sessionApprovedTools = {};
+  final Map<String, DateTime> toolStartedAt = {};
 
   int runToken = 0;
   DateTime? lastNotificationProgressAt;
@@ -175,9 +178,11 @@ class ChatProvider extends ChangeNotifier {
   final BrowserService _browserService;
   final DraftStore _draftStore;
   final ContextManager _contextManager;
-  final CodexCliRunner Function() _codexRunnerFactory;
+  final ScheduleService _scheduleService;
+  final CodexCliRunner Function()? _codexRunnerFactory;
   final LlmService Function(LlmConfig config) _llmFactory;
   final Duration _longCommandThreshold;
+  final bool _enableScheduleTicker;
 
   List<ChatSession> _sessions = [];
   String? _currentSessionId;
@@ -192,6 +197,8 @@ class ChatProvider extends ChangeNotifier {
   bool _isAppInBackground = false;
   bool _isSpeaking = false;
   Timer? _speakingTimer;
+  Timer? _scheduleTicker;
+  final Set<String> _runningScheduledTaskIds = {};
 
   ChatProvider({
     PreferencesService? prefs,
@@ -200,18 +207,22 @@ class ChatProvider extends ChangeNotifier {
     BrowserService? browserService,
     DraftStore? draftStore,
     ContextManager? contextManager,
+    ScheduleService? scheduleService,
     CodexCliRunner Function()? codexRunnerFactory,
     LlmService Function(LlmConfig config)? llmFactory,
     Duration longCommandThreshold = const Duration(seconds: 10),
+    bool enableScheduleTicker = true,
   })  : _prefs = prefs ?? PreferencesService(),
         _storage = storage ?? SessionStorage(),
         _skillService = skillService ?? SkillService(prefs: prefs),
         _browserService = browserService ?? BrowserService.instance,
         _draftStore = draftStore ?? DraftStore(),
         _contextManager = contextManager ?? ContextManager(),
-        _codexRunnerFactory = codexRunnerFactory ?? CodexCliRunner.new,
+        _scheduleService = scheduleService ?? ScheduleService(),
+        _codexRunnerFactory = codexRunnerFactory,
         _llmFactory = llmFactory ?? LlmService.new,
-        _longCommandThreshold = longCommandThreshold;
+        _longCommandThreshold = longCommandThreshold,
+        _enableScheduleTicker = enableScheduleTicker;
 
   _SessionRunState _runStateFor(String sessionId) =>
       _sessionRuns.putIfAbsent(sessionId, _SessionRunState.new);
@@ -351,6 +362,182 @@ class ChatProvider extends ChangeNotifier {
           unawaited(_showPendingApprovalNotification(pending));
         }
       }
+    } else if (_initialized) {
+      unawaited(checkDueScheduledTasks());
+    }
+  }
+
+  // ── Shared Storage & Quick Prompt Templates ─────────────────────
+
+  bool get mountSharedStorage => _prefs.mountSharedStorage;
+
+  Future<void> setMountSharedStorage(bool enabled) async {
+    await _prefs.init();
+    _prefs.mountSharedStorage = enabled;
+    _safeNotify();
+  }
+
+  List<String> get quickPromptTemplates => _prefs.quickPromptTemplates;
+
+  Future<void> addQuickPromptTemplate(String template) async {
+    final trimmed = template.trim();
+    if (trimmed.isEmpty) return;
+    await _prefs.init();
+    final updated = List<String>.from(_prefs.quickPromptTemplates);
+    updated.remove(trimmed);
+    updated.insert(0, trimmed);
+    _prefs.quickPromptTemplates = updated;
+    _safeNotify();
+  }
+
+  Future<void> removeQuickPromptTemplate(String template) async {
+    await _prefs.init();
+    final updated = List<String>.from(_prefs.quickPromptTemplates)
+      ..remove(template);
+    _prefs.quickPromptTemplates = updated;
+    _safeNotify();
+  }
+
+  // ── Scheduled Tasks ─────────────────────────────────────────────
+
+  List<ScheduledTask> get scheduledTasks => _scheduleService.tasks;
+  List<ScheduleRunRecord> get scheduleHistory => _scheduleService.history;
+
+  Future<ScheduledTask> saveScheduledTask(ScheduledTask task) async {
+    final saved = await _scheduleService.upsertTask(task);
+    _syncScheduleTicker();
+    _safeNotify();
+    return saved;
+  }
+
+  Future<void> deleteScheduledTask(String taskId) async {
+    await _scheduleService.deleteTask(taskId);
+    _syncScheduleTicker();
+    _safeNotify();
+  }
+
+  Future<void> toggleScheduledTask(String taskId, bool enabled) async {
+    await _scheduleService.toggleTask(taskId, enabled);
+    _syncScheduleTicker();
+    _safeNotify();
+  }
+
+  void _syncScheduleTicker() {
+    if (!_enableScheduleTicker || _disposed) {
+      _scheduleTicker?.cancel();
+      _scheduleTicker = null;
+      return;
+    }
+    final hasEnabled = _scheduleService.tasks.any((t) => t.enabled);
+    if (!hasEnabled) {
+      _scheduleTicker?.cancel();
+      _scheduleTicker = null;
+      return;
+    }
+    _scheduleTicker ??= Timer.periodic(
+      const Duration(seconds: 30),
+      (_) => unawaited(checkDueScheduledTasks()),
+    );
+  }
+
+  Future<void> checkDueScheduledTasks({DateTime? now}) async {
+    if (_disposed || !_initialized) return;
+    final current = now ?? DateTime.now();
+    final due = _scheduleService.dueTasks(current);
+    if (due.isEmpty) return;
+
+    final profile = _prefs.activeProfile;
+    final needsApiKey = profile.apiFormat != ProviderProfile.codexCliFormat ||
+        profile.baseUrl.trim().isNotEmpty;
+    if (needsApiKey && profile.apiKey.trim().isEmpty) return;
+
+    for (final task in due) {
+      if (_disposed) break;
+      if (_runningScheduledTaskIds.contains(task.id)) continue;
+      if (runningSessionCount >= _prefs.maxConcurrentAgents) break;
+      unawaited(_executeScheduledTask(
+        task,
+        now: current,
+        advanceSchedule: true,
+      ));
+    }
+  }
+
+  Future<String?> runScheduledTaskNow(String taskId) async {
+    await _scheduleService.load();
+    final task = _scheduleService.tasks
+        .where((t) => t.id == taskId)
+        .firstOrNull;
+    if (task == null) return null;
+    return _executeScheduledTask(task, advanceSchedule: false);
+  }
+
+  Future<String?> _executeScheduledTask(
+    ScheduledTask task, {
+    DateTime? now,
+    required bool advanceSchedule,
+  }) async {
+    if (_runningScheduledTaskIds.contains(task.id)) return null;
+    if (runningSessionCount >= _prefs.maxConcurrentAgents) return null;
+    _runningScheduledTaskIds.add(task.id);
+    ScheduleRunRecord? record;
+    String? sessionId;
+    try {
+      final session = await createNewSession(
+        workspaceId: task.workspaceId ?? _prefs.activeWorkspace.id,
+        reuseEmpty: false,
+      );
+      sessionId = session.id;
+      session.title = '定时 · ${task.title}';
+      session.userRenamed = true;
+      await _storage.saveSession(session);
+
+      record = await _scheduleService.recordRunStart(
+        task,
+        sessionId: session.id,
+        now: now,
+        advanceSchedule: advanceSchedule,
+      );
+      _syncScheduleTicker();
+      _safeNotify();
+
+      await sendMessage(task.prompt, sessionId: session.id);
+
+      final run = _existingRunState(session.id);
+      final failed = run?.status == AgentStatus.error;
+      String? summary;
+      if (failed) {
+        summary = run?.errorMessage;
+      } else {
+        for (final msg in session.messages.reversed) {
+          if (msg.role == 'assistant' && !msg.isSystemNotice) {
+            final text = msg.textContent.trim();
+            if (text.isNotEmpty) {
+              summary = text;
+              break;
+            }
+          }
+        }
+      }
+      await _scheduleService.recordRunFinish(
+        record.id,
+        status: failed ? 'error' : 'ok',
+        summary: summary,
+      );
+      _safeNotify();
+      return session.id;
+    } catch (e) {
+      if (record != null) {
+        await _scheduleService.recordRunFinish(
+          record.id,
+          status: 'error',
+          summary: '$e',
+        );
+        _safeNotify();
+      }
+      return sessionId;
+    } finally {
+      _runningScheduledTaskIds.remove(task.id);
     }
   }
 
@@ -501,10 +688,15 @@ class ChatProvider extends ChangeNotifier {
       await _skillService.loadSkills();
     } catch (_) {}
 
+    try {
+      await _scheduleService.load();
+    } catch (_) {}
+
     await refreshAccessibilityStatus();
     _bindNativeCallbacks();
 
     _initialized = true;
+    _syncScheduleTicker();
     _safeNotify();
   }
 
@@ -1567,6 +1759,7 @@ class ChatProvider extends ChangeNotifier {
 
     var completedNormally = false;
     String? completionPreview;
+    final stopwatch = Stopwatch()..start();
     try {
       final resultPayload = await tool.executeResultWithOperationAndCancellation(
         toolInput,
@@ -1574,6 +1767,7 @@ class ChatProvider extends ChangeNotifier {
         operationId: toolUseId,
         cancellationSignal: signal,
       );
+      stopwatch.stop();
       if (_disposed || runToken != run.runToken) return;
       final output = resultPayload.forUser;
       final isErr = output.startsWith('Error:') ||
@@ -1591,6 +1785,7 @@ class ChatProvider extends ChangeNotifier {
             toolUseId: toolUseId,
             output: output,
             isError: isErr,
+            durationMs: stopwatch.elapsedMilliseconds,
           ),
         ],
       ));
@@ -1719,6 +1914,9 @@ class ChatProvider extends ChangeNotifier {
     run.activeCodexRunner = null;
     run.activeDirectMediaSignal?.cancel();
     run.activeDirectMediaSignal = null;
+    if (_browserService.isAwaitingHumanHandoff) {
+      _browserService.completeHumanHandoff(handedBack: false);
+    }
 
     final pending = run.pendingApproval;
     if (pending != null) {
@@ -1960,7 +2158,9 @@ class ChatProvider extends ChangeNotifier {
 
         Stream<AgentEvent> eventStream;
         if (isCodexCli) {
-          final runner = _codexRunnerFactory();
+          final runner = _codexRunnerFactory != null
+              ? _codexRunnerFactory()
+              : CodexCliRunner(mountStorage: _prefs.mountSharedStorage);
           run.activeCodexRunner = runner;
           final prompt = _buildCodexPrompt(session);
           final workspaceRoot = workspaceForSession(session).rootPath;
@@ -2124,7 +2324,9 @@ class ChatProvider extends ChangeNotifier {
               run.status = AgentStatus.tooling;
               run.activeToolName = event.toolName;
               run.cancelLongToolTimer();
-              run.activeToolStartedAt = DateTime.now();
+              final nowToolStart = DateTime.now();
+              run.activeToolStartedAt = nowToolStart;
+              run.toolStartedAt[event.toolUseId] = nowToolStart;
               run.longToolTimer = Timer(_longCommandThreshold, () {
                 if (_disposed || run.runToken != runToken) return;
                 run.activeToolBackgrounded = true;
@@ -2163,12 +2365,18 @@ class ChatProvider extends ChangeNotifier {
               _safeNotify();
             } else if (event is AgentToolDone) {
               run.cancelLongToolTimer();
+              final startedAt = run.toolStartedAt.remove(event.toolUseId);
+              final durationMs = event.durationMs ??
+                  (startedAt != null
+                      ? DateTime.now().difference(startedAt).inMilliseconds
+                      : null);
               currentTurnToolResults.add(ToolResultContent(
                 toolUseId: event.toolUseId,
                 output: event.output,
                 isError: event.isError,
                 trust: event.metadata['trust']?.toString() ??
                     ToolResultTrust.trusted,
+                durationMs: durationMs,
               ));
               run.activeToolName = null;
               _safeNotify();
@@ -2487,6 +2695,8 @@ class ChatProvider extends ChangeNotifier {
     _disposed = true;
     _speakingTimer?.cancel();
     _speakingTimer = null;
+    _scheduleTicker?.cancel();
+    _scheduleTicker = null;
     for (final run in _sessionRuns.values) {
       run.dispose();
     }

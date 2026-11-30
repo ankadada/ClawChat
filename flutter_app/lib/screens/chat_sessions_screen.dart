@@ -6,6 +6,7 @@ import '../models/chat_models.dart';
 import '../providers/chat_provider.dart';
 import '../widgets/claw_brand_mark.dart';
 import 'browser_screen.dart';
+import 'schedules_screen.dart';
 import 'settings_screen.dart';
 import 'terminal_screen.dart';
 import 'workspace_browser_screen.dart';
@@ -91,7 +92,17 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
                             ?.copyWith(fontWeight: FontWeight.w700),
                       ),
                     ),
-                    const SizedBox(width: 6),
+                    const SizedBox(width: 4),
+                    IconButton(
+                      key: const ValueKey('sessions-schedules-button'),
+                      tooltip: '定时任务',
+                      visualDensity: VisualDensity.compact,
+                      constraints:
+                          const BoxConstraints(minWidth: 34, minHeight: 34),
+                      icon: const Icon(Icons.schedule_rounded, size: 19),
+                      onPressed: () => _openRoute(const SchedulesScreen()),
+                    ),
+                    const SizedBox(width: 2),
                     FilledButton.tonalIcon(
                       onPressed: () async {
                         await provider.createNewSession();

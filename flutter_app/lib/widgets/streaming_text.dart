@@ -4,6 +4,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'code_block.dart';
 import 'markdown_table_view.dart';
+import 'math_renderer.dart';
 import 'tool_call_card.dart';
 import '../l10n/app_strings.dart';
 
@@ -367,6 +368,7 @@ class _StreamingTextState extends State<StreamingText>
 
     final isNewAppend = !_tableRegex.hasMatch(parseText) &&
         !parseText.contains('```') &&
+        !parseText.contains(r'$') &&
         _cachedText != null &&
         _cachedMaxWidth == maxInlineWidth &&
         parseText.length > _cachedText!.length &&
@@ -449,12 +451,15 @@ class _StreamingTextState extends State<StreamingText>
   }
 
   static final _codeBlockRegex = RegExp(r'```([^\n`]*)\n([\s\S]*?)```');
+  static final _mathBlockRegex = RegExp(r'\$\$([\s\S]+?)\$\$');
   static final _tableRegex = RegExp(
     r'^([^\n]*\|[^\n]*\n[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)*\|?[ \t]*(?:\n[^\n]*\|[^\n]*)*(?:\n|$))',
     multiLine: true,
   );
   static final _tableDelimiterCellRegex = RegExp(r'^:?-{3,}:?$');
   static final _inlineCodeRegex = RegExp(r'`([^`]+)`');
+  static final _inlineMathRegex =
+      RegExp(r'(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)');
   static final _boldRegex = RegExp(r'\*\*(.+?)\*\*');
   static final _headingRegex = RegExp(r'^(#{1,3})\s+(.+)$', multiLine: true);
   static final _bulletRegex = RegExp(r'^[-*]\s+(.+)$', multiLine: true);
@@ -502,6 +507,12 @@ class _StreamingTextState extends State<StreamingText>
         }
       }
     }
+    for (final match in _mathBlockRegex.allMatches(text, from)) {
+      if (!allMatches
+          .any((m) => match.start < m.end && match.end > m.start)) {
+        allMatches.add(_MatchInfo(match.start, match.end, 'mathblock', match));
+      }
+    }
     for (final match in _tableRegex.allMatches(text, from)) {
       if (!allMatches
           .any((m) => match.start >= m.start && match.end <= m.end)) {
@@ -512,6 +523,14 @@ class _StreamingTextState extends State<StreamingText>
       if (!allMatches
           .any((m) => match.start >= m.start && match.end <= m.end)) {
         allMatches.add(_MatchInfo(match.start, match.end, 'inline', match));
+      }
+    }
+    for (final match in _inlineMathRegex.allMatches(text, from)) {
+      final candidate = match.group(1) ?? '';
+      if (looksLikeInlineMath(candidate) &&
+          !allMatches
+              .any((m) => match.start < m.end && match.end > m.start)) {
+        allMatches.add(_MatchInfo(match.start, match.end, 'mathinline', match));
       }
     }
     for (final match in _boldRegex.allMatches(text, from)) {
@@ -561,6 +580,7 @@ class _StreamingTextState extends State<StreamingText>
 
     int lastEnd = from;
     for (final info in allMatches) {
+      if (info.start < lastEnd) continue;
       if (info.start > lastEnd) {
         spans.add(TextSpan(text: text.substring(lastEnd, info.start)));
       }
@@ -584,6 +604,30 @@ class _StreamingTextState extends State<StreamingText>
             ),
           ));
           spans.add(const TextSpan(text: '\n'));
+        case 'mathblock':
+          spans.add(const TextSpan(text: '\n'));
+          spans.add(WidgetSpan(
+            alignment: PlaceholderAlignment.middle,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: maxInlineWidth),
+                child: MathFormulaBlock(rawLatex: info.match.group(1) ?? ''),
+              ),
+            ),
+          ));
+          spans.add(const TextSpan(text: '\n'));
+        case 'mathinline':
+          final formatted = formatLatexToUnicode(info.match.group(1) ?? '');
+          spans.add(TextSpan(
+            text: formatted,
+            style: TextStyle(
+              fontStyle: FontStyle.italic,
+              color: theme.colorScheme.primary,
+              backgroundColor:
+                  theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.6),
+            ),
+          ));
         case 'table':
           final tableText = info.match.group(1)!;
           final parsedTable = _parseMarkdownTable(tableText);

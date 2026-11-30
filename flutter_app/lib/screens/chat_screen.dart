@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +11,7 @@ import '../app.dart';
 import '../models/chat_models.dart';
 import '../providers/chat_provider.dart';
 import '../services/browser_service.dart';
+import '../services/chat_export_service.dart';
 import '../services/file_attachment_service.dart';
 import '../services/native_bridge.dart';
 import '../services/tools/tool_policy.dart';
@@ -51,6 +53,8 @@ class _ChatScreenState extends State<ChatScreen> {
   bool _listeningSystemSpeech = false;
   bool _checkedQuarantine = false;
   String? _voiceOperationId;
+  final Map<int, GlobalKey> _messageKeys = {};
+  String? _messageKeysSessionId;
 
   @override
   void initState() {
@@ -112,6 +116,140 @@ class _ChatScreenState extends State<ChatScreen> {
       context,
       MaterialPageRoute(builder: (_) => BrowserScreen(initialUrl: url)),
     );
+  }
+
+  GlobalKey _messageKeyFor(String? sessionId, int originalIndex) {
+    if (_messageKeysSessionId != sessionId) {
+      _messageKeys.clear();
+      _messageKeysSessionId = sessionId;
+    }
+    return _messageKeys.putIfAbsent(originalIndex, GlobalKey.new);
+  }
+
+  void _jumpToMessageIndex(ChatSession session, int originalIndex) {
+    final key = _messageKeys[originalIndex];
+    final existingCtx = key?.currentContext;
+    if (existingCtx != null) {
+      Scrollable.ensureVisible(
+        existingCtx,
+        duration: const Duration(milliseconds: 240),
+        curve: Curves.easeOutCubic,
+        alignment: 0.1,
+      );
+      return;
+    }
+    if (!_scrollController.hasClients) return;
+    final visibleIndices = <int>[];
+    for (var i = 0; i < session.messages.length; i++) {
+      final m = session.messages[i];
+      if (m.role == 'user' &&
+          m.content.isNotEmpty &&
+          m.content.every((c) => c is ToolResultContent)) {
+        continue;
+      }
+      visibleIndices.add(i);
+    }
+    final pos = visibleIndices.indexOf(originalIndex);
+    if (pos < 0 || visibleIndices.isEmpty) return;
+    final ratio = pos / math.max(1, visibleIndices.length - 1);
+    final targetOffset =
+        (_scrollController.position.maxScrollExtent * ratio).clamp(
+      0.0,
+      _scrollController.position.maxScrollExtent,
+    );
+    _scrollController
+        .animateTo(
+          targetOffset,
+          duration: const Duration(milliseconds: 240),
+          curve: Curves.easeOutCubic,
+        )
+        .then((_) {
+      if (!mounted) return;
+      final ctx = _messageKeys[originalIndex]?.currentContext;
+      if (ctx != null && ctx.mounted) {
+        Scrollable.ensureVisible(
+          ctx,
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          alignment: 0.1,
+        );
+      }
+    });
+  }
+
+  Future<void> _openMessageOutlineSheet(
+    ChatProvider provider,
+    ChatSession session,
+  ) async {
+    final selectedIndex = await showModalBottomSheet<int>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => _MessageOutlineSheet(session: session),
+    );
+    if (selectedIndex == null || !mounted) return;
+    _jumpToMessageIndex(session, selectedIndex);
+  }
+
+  Future<void> _exportSessionMarkdown(
+    ChatProvider provider,
+    ChatSession session,
+  ) async {
+    final workspace = provider.workspaceForSession(session);
+    final markdown = ChatExportService.formatSessionMarkdown(
+      session,
+      workspaceName: workspace.name,
+    );
+    await Clipboard.setData(ClipboardData(text: markdown));
+    String? savedPath;
+    try {
+      savedPath = await ChatExportService.saveSessionMarkdownToWorkspace(
+        session,
+        workspaceRootPath: workspace.rootPath,
+        workspaceName: workspace.name,
+      );
+    } catch (_) {
+      // Clipboard export still succeeded even if rootfs write is unavailable.
+    }
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          savedPath != null
+              ? '已导出 Markdown 并复制到剪贴板：$savedPath'
+              : '已复制对话 Markdown 到剪贴板',
+        ),
+        duration: const Duration(seconds: 3),
+      ),
+    );
+  }
+
+  /// Appends a reusable prompt template into the composer without auto-sending.
+  void _appendQuickTemplate(ChatProvider provider, String template) {
+    final trimmed = template.trim();
+    if (trimmed.isEmpty) return;
+    final existing = _inputController.text;
+    final next = existing.trim().isEmpty
+        ? trimmed
+        : '${existing.trimRight()}\n$trimmed';
+    _inputController.text = next;
+    _inputController.selection = TextSelection.collapsed(offset: next.length);
+    final sid = provider.currentSessionId;
+    if (sid != null) {
+      provider.saveDraft(sid, next);
+    }
+    _inputFocus.requestFocus();
+  }
+
+  Future<void> _openQuickTemplatesSheet(ChatProvider provider) async {
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => _QuickTemplatesSheet(provider: provider),
+    );
+    if (picked == null || !mounted) return;
+    _appendQuickTemplate(provider, picked);
   }
 
   Future<void> _forkFromMessage(
@@ -678,11 +816,99 @@ class _ChatScreenState extends State<ChatScreen> {
                   );
                 },
               ),
+              PopupMenuButton<String>(
+                key: const ValueKey('chat-more-menu'),
+                tooltip: '更多操作',
+                icon: const Icon(Icons.more_vert_rounded, size: 20),
+                padding: EdgeInsets.zero,
+                onSelected: (value) {
+                  if (session == null) return;
+                  if (value == 'outline') {
+                    _openMessageOutlineSheet(provider, session);
+                  } else if (value == 'export_md') {
+                    _exportSessionMarkdown(provider, session);
+                  }
+                },
+                itemBuilder: (_) => [
+                  PopupMenuItem<String>(
+                    key: const ValueKey('chat-menu-outline'),
+                    value: 'outline',
+                    enabled: messages.isNotEmpty,
+                    child: const Row(
+                      children: [
+                        Icon(Icons.format_list_bulleted_rounded, size: 18),
+                        SizedBox(width: 10),
+                        Text('消息目录（楼层速跳）'),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem<String>(
+                    key: const ValueKey('chat-menu-export-md'),
+                    value: 'export_md',
+                    enabled: messages.isNotEmpty,
+                    child: const Row(
+                      children: [
+                        Icon(Icons.download_outlined, size: 18),
+                        SizedBox(width: 10),
+                        Text('导出对话 (.md)'),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
             ],
           ),
           body: Column(
             children: [
               const AgentStatusBar(),
+              if (browser.isAwaitingHumanHandoff)
+                Container(
+                  key: const ValueKey('chat-browser-handoff-banner'),
+                  width: double.infinity,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 8,
+                  ),
+                  color: AppColors.statusAmber.withValues(alpha: 0.14),
+                  child: Row(
+                    children: [
+                      const Icon(
+                        Icons.pan_tool_alt_outlined,
+                        size: 17,
+                        color: AppColors.statusAmber,
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          browser.handoffReason ?? '浏览器等待你手动登录或完成验证',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      FilledButton.tonal(
+                        key: const ValueKey('chat-browser-handoff-open-button'),
+                        onPressed: () {
+                          Navigator.push(
+                            context,
+                            MaterialPageRoute(
+                              builder: (_) => const BrowserScreen(),
+                            ),
+                          );
+                        },
+                        style: FilledButton.styleFrom(
+                          visualDensity: VisualDensity.compact,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                        ),
+                        child: const Text('去浏览器接管'),
+                      ),
+                    ],
+                  ),
+                ),
               if (provider.isSpeaking)
                 Container(
                   key: const ValueKey('chat-stop-speaking-pill'),
@@ -940,12 +1166,16 @@ class _ChatScreenState extends State<ChatScreen> {
     ChatProvider provider,
     List<ChatMessage> messages,
   ) {
-    // Map tool_use_id -> output for pairing inline ToolCallCards.
+    // Map tool_use_id -> output & duration for pairing inline ToolCallCards.
     final toolOutputs = <String, String>{};
+    final toolDurations = <String, int>{};
     for (final msg in messages) {
       for (final block in msg.content) {
         if (block is ToolResultContent) {
           toolOutputs[block.toolUseId] = block.output;
+          if (block.durationMs != null) {
+            toolDurations[block.toolUseId] = block.durationMs!;
+          }
         }
       }
     }
@@ -981,26 +1211,35 @@ class _ChatScreenState extends State<ChatScreen> {
         final msg = entry.message;
         final isLastAssistant =
             msg.role == 'assistant' && index == visible.length - 1;
-        return _MessageBubble(
-          message: msg,
-          originalIndex: entry.originalIndex,
-          toolOutputs: toolOutputs,
-          showRegenerate: isLastAssistant && !provider.isRunning,
-          onRegenerate: provider.regenerateLastResponse,
-          onFork: (sessionId != null && !msg.isSystemNotice && !provider.isRunning)
-              ? () => _forkFromMessage(provider, sessionId, entry.originalIndex)
-              : null,
-          onSpeak: (msg.role == 'assistant' && !msg.isSystemNotice)
-              ? (text) => provider.speakAssistantText(text)
-              : null,
-          onOpenPreviewTarget: _openPreviewTarget,
-          onOpenInAppUrl: _openInAppUrl,
-          onOpenBrowser: () {
-            Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const BrowserScreen()),
-            );
-          },
+        return KeyedSubtree(
+          key: _messageKeyFor(sessionId, entry.originalIndex),
+          child: _MessageBubble(
+            message: msg,
+            originalIndex: entry.originalIndex,
+            toolOutputs: toolOutputs,
+            toolDurations: toolDurations,
+            showRegenerate: isLastAssistant && !provider.isRunning,
+            onRegenerate: provider.regenerateLastResponse,
+            onFork:
+                (sessionId != null && !msg.isSystemNotice && !provider.isRunning)
+                    ? () => _forkFromMessage(
+                          provider,
+                          sessionId,
+                          entry.originalIndex,
+                        )
+                    : null,
+            onSpeak: (msg.role == 'assistant' && !msg.isSystemNotice)
+                ? (text) => provider.speakAssistantText(text)
+                : null,
+            onOpenPreviewTarget: _openPreviewTarget,
+            onOpenInAppUrl: _openInAppUrl,
+            onOpenBrowser: () {
+              Navigator.push(
+                context,
+                MaterialPageRoute(builder: (_) => const BrowserScreen()),
+              );
+            },
+          ),
         );
       },
     );
@@ -1211,10 +1450,20 @@ class _ChatScreenState extends State<ChatScreen> {
                 IconButton(
                   tooltip: '添加附件',
                   visualDensity: VisualDensity.compact,
-                  constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                  icon: const Icon(Icons.attach_file_rounded),
+                  constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                  padding: EdgeInsets.zero,
+                  icon: const Icon(Icons.attach_file_rounded, size: 20),
                   onPressed:
                       provider.isRunning ? null : () => _pickAttachment(provider),
+                ),
+                IconButton(
+                  key: const ValueKey('composer-templates-button'),
+                  tooltip: '快捷提示词模板（追加到输入框）',
+                  visualDensity: VisualDensity.compact,
+                  constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                  padding: EdgeInsets.zero,
+                  icon: const Icon(Icons.bolt_rounded, size: 20),
+                  onPressed: () => _openQuickTemplatesSheet(provider),
                 ),
                 IconButton(
                   key: const ValueKey('composer-voice-button'),
@@ -1226,7 +1475,8 @@ class _ChatScreenState extends State<ChatScreen> {
                               ? '正在转写...'
                               : (hasStt ? '语音输入（STT 模型转写）' : '语音输入'))),
                   visualDensity: VisualDensity.compact,
-                  constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
+                  constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                  padding: EdgeInsets.zero,
                   icon: _transcribingVoice
                       ? SizedBox(
                           width: 18,
@@ -1325,6 +1575,7 @@ class _MessageBubble extends StatelessWidget {
     required this.message,
     required this.originalIndex,
     required this.toolOutputs,
+    this.toolDurations = const {},
     required this.showRegenerate,
     required this.onRegenerate,
     required this.onOpenBrowser,
@@ -1337,6 +1588,7 @@ class _MessageBubble extends StatelessWidget {
   final ChatMessage message;
   final int originalIndex;
   final Map<String, String> toolOutputs;
+  final Map<String, int> toolDurations;
   final bool showRegenerate;
   final VoidCallback onRegenerate;
   final VoidCallback onOpenBrowser;
@@ -1423,6 +1675,7 @@ class _MessageBubble extends StatelessWidget {
               child: _ToolStepGroup(
                 toolBlocks: toolBlocks,
                 toolOutputs: toolOutputs,
+                toolDurations: toolDurations,
                 onOpenBrowser: onOpenBrowser,
               ),
             )
@@ -1436,6 +1689,7 @@ class _MessageBubble extends StatelessWidget {
                     ToolCallCard(
                       toolUse: toolUse,
                       toolOutput: toolOutputs[toolUse.id],
+                      durationMs: toolDurations[toolUse.id],
                     ),
                     if (toolUse.name == 'browser')
                       Align(
@@ -1570,11 +1824,13 @@ class _ToolStepGroup extends StatefulWidget {
   const _ToolStepGroup({
     required this.toolBlocks,
     required this.toolOutputs,
+    this.toolDurations = const {},
     required this.onOpenBrowser,
   });
 
   final List<ToolUseContent> toolBlocks;
   final Map<String, String> toolOutputs;
+  final Map<String, int> toolDurations;
   final VoidCallback onOpenBrowser;
 
   @override
@@ -1637,6 +1893,17 @@ class _ToolStepGroupState extends State<_ToolStepGroup> {
         : '${uniqueNames.take(3).join(' · ')} 等';
     final hasError = _hasError;
     final inlineImages = _inlineGeneratedImages;
+    var totalDurationMs = 0;
+    var hasAnyDuration = false;
+    for (final tool in widget.toolBlocks) {
+      final ms = widget.toolDurations[tool.id];
+      if (ms != null) {
+        totalDurationMs += ms;
+        hasAnyDuration = true;
+      }
+    }
+    final durationSuffix =
+        hasAnyDuration ? ' · ${formatToolDuration(totalDurationMs)}' : '';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1671,7 +1938,7 @@ class _ToolStepGroupState extends State<_ToolStepGroup> {
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
-                      '已完成 ${widget.toolBlocks.length} 步操作 · $summaryTools',
+                      '已完成 ${widget.toolBlocks.length} 步操作 · $summaryTools$durationSuffix',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.labelMedium?.copyWith(
@@ -1721,6 +1988,7 @@ class _ToolStepGroupState extends State<_ToolStepGroup> {
                         ToolCallCard(
                           toolUse: toolUse,
                           toolOutput: widget.toolOutputs[toolUse.id],
+                          durationMs: widget.toolDurations[toolUse.id],
                         ),
                         if (toolUse.name == 'browser')
                           Align(
@@ -2006,6 +2274,306 @@ class _ContextBreakdownCard extends StatelessWidget {
             ),
           ],
         ],
+      ),
+    );
+  }
+}
+
+class _MessageOutlineSheet extends StatelessWidget {
+  const _MessageOutlineSheet({required this.session});
+
+  final ChatSession session;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final coveredCount = session.contextSummary?.coveredMessageCount ?? 0;
+
+    final turns = <({int floor, int originalIndex, ChatMessage message})>[];
+    var floor = 0;
+    for (var i = 0; i < session.messages.length; i++) {
+      final msg = session.messages[i];
+      final isToolCarrier = msg.content.isNotEmpty &&
+          msg.content.every((c) => c is ToolResultContent);
+      if (msg.role == 'user' && !isToolCarrier) {
+        floor++;
+        turns.add((floor: floor, originalIndex: i, message: msg));
+      }
+    }
+
+    // Build rows with an optional compaction boundary divider inserted right
+    // after the last user turn that falls inside coveredMessageCount.
+    final rows = <Widget>[];
+    var insertedCompactionMarker = false;
+    for (final turn in turns) {
+      if (!insertedCompactionMarker &&
+          coveredCount > 0 &&
+          turn.originalIndex >= coveredCount) {
+        insertedCompactionMarker = true;
+        rows.add(_buildCompactionDivider(cs, coveredCount));
+      }
+      final preview = turn.message.textContent.trim().replaceAll('\n', ' ');
+      final timeStr =
+          '${turn.message.timestamp.hour.toString().padLeft(2, '0')}:'
+          '${turn.message.timestamp.minute.toString().padLeft(2, '0')}';
+      final isCompacted = coveredCount > 0 && turn.originalIndex < coveredCount;
+
+      rows.add(
+        ListTile(
+          key: ValueKey('outline-turn-${turn.originalIndex}'),
+          dense: true,
+          leading: CircleAvatar(
+            radius: 13,
+            backgroundColor: isCompacted
+                ? cs.surfaceContainerHighest
+                : cs.primaryContainer,
+            child: Text(
+              '#${turn.floor}',
+              style: TextStyle(
+                fontSize: 11,
+                fontWeight: FontWeight.w700,
+                color: isCompacted
+                    ? cs.onSurfaceVariant
+                    : cs.onPrimaryContainer,
+              ),
+            ),
+          ),
+          title: Text(
+            preview.isEmpty ? '（附件消息）' : preview,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: isCompacted ? cs.onSurfaceVariant : null,
+            ),
+          ),
+          trailing: Text(
+            timeStr,
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+          onTap: () => Navigator.of(context).pop(turn.originalIndex),
+        ),
+      );
+    }
+    if (!insertedCompactionMarker && coveredCount > 0) {
+      rows.add(_buildCompactionDivider(cs, coveredCount));
+    }
+
+    return SafeArea(
+      child: ConstrainedBox(
+        key: const ValueKey('chat-outline-sheet'),
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.72,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '消息目录（共 ${turns.length} 轮提问）',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(height: 1),
+            if (rows.isEmpty)
+              const Padding(
+                padding: EdgeInsets.all(24),
+                child: Center(child: Text('暂无可跳转的对话楼层')),
+              )
+            else
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.symmetric(vertical: 6),
+                  children: rows,
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCompactionDivider(ColorScheme cs, int coveredCount) {
+    return Container(
+      key: const ValueKey('outline-compaction-marker'),
+      margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: cs.secondaryContainer.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.compress_rounded, size: 15, color: cs.onSecondaryContainer),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(
+              '以上前 $coveredCount 条消息已压缩为上下文摘要',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: cs.onSecondaryContainer,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _QuickTemplatesSheet extends StatefulWidget {
+  const _QuickTemplatesSheet({required this.provider});
+
+  final ChatProvider provider;
+
+  @override
+  State<_QuickTemplatesSheet> createState() => _QuickTemplatesSheetState();
+}
+
+class _QuickTemplatesSheetState extends State<_QuickTemplatesSheet> {
+  final TextEditingController _newController = TextEditingController();
+
+  @override
+  void dispose() {
+    _newController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _addTemplate() async {
+    final text = _newController.text.trim();
+    if (text.isEmpty) return;
+    await widget.provider.addQuickPromptTemplate(text);
+    _newController.clear();
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _removeTemplate(String item) async {
+    await widget.provider.removeQuickPromptTemplate(item);
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final templates = widget.provider.quickPromptTemplates;
+
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.viewInsetsOf(context).bottom,
+        ),
+        child: ConstrainedBox(
+          key: const ValueKey('quick-templates-sheet'),
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.72,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '快捷提示词模板',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '点选仅追加到输入框，不会自动发送，方便继续补充内容。',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const ValueKey('quick-template-add-input'),
+                        controller: _newController,
+                        decoration: const InputDecoration(
+                          hintText: '新增常用提示词模板...',
+                          isDense: true,
+                          border: OutlineInputBorder(),
+                        ),
+                        onSubmitted: (_) => _addTemplate(),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    FilledButton.tonal(
+                      key: const ValueKey('quick-template-add-button'),
+                      onPressed: _addTemplate,
+                      child: const Text('添加'),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              if (templates.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.all(24),
+                  child: Center(child: Text('暂无快捷模板，可在上方添加')),
+                )
+              else
+                Flexible(
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: templates.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (context, index) {
+                      final item = templates[index];
+                      return ListTile(
+                        key: ValueKey('quick-template-item-$index'),
+                        dense: true,
+                        leading: Icon(
+                          Icons.bolt_rounded,
+                          size: 18,
+                          color: cs.primary,
+                        ),
+                        title: Text(
+                          item,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        trailing: IconButton(
+                          tooltip: '删除模板',
+                          icon: const Icon(Icons.close_rounded, size: 17),
+                          onPressed: () => _removeTemplate(item),
+                        ),
+                        onTap: () => Navigator.of(context).pop(item),
+                      );
+                    },
+                  ),
+                ),
+            ],
+          ),
+        ),
       ),
     );
   }

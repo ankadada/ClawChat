@@ -36,12 +36,15 @@ class LarkCliCredentialScopeException implements Exception {
 
 class BashTool extends Tool {
   BashTool({
+    PreferencesService? prefs,
     Future<Map<String, String>> Function()? larkCredentialLoader,
     Future<Map<String, String>> Function()? skillEnvLoader,
-  })  : _larkCredentialLoader =
+  })  : _prefs = prefs,
+        _larkCredentialLoader =
             larkCredentialLoader ?? _loadConfiguredLarkCredentials,
         _skillEnvLoader = skillEnvLoader ?? _loadConfiguredSkillEnvVars;
 
+  final PreferencesService? _prefs;
   final Future<Map<String, String>> Function() _larkCredentialLoader;
   final Future<Map<String, String>> Function() _skillEnvLoader;
 
@@ -359,7 +362,7 @@ class BashTool extends Tool {
         final output = await NativeBridge.runInProot(
           effectiveCommand,
           timeout: timeout,
-          mountStorage: false,
+          mountStorage: _prefs?.mountSharedStorage == true,
           operationId: operationId,
           continuationSessionId: backgroundContinuation ? sessionId : null,
           requireBackgroundContinuation: backgroundContinuation,

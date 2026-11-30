@@ -1009,9 +1009,14 @@ class CodexCliRunner {
   CodexCliRunner({
     CodexProcessStarter? processStarter,
     Future<Map<String, String>> Function()? prootConfigProvider,
+    this.mountStorage = false,
   })  : _processStarter = processStarter ?? _defaultProcessStarter,
         _prootConfigProvider = prootConfigProvider ??
-            (() => TerminalService.getProotShellConfig(mountStorage: false));
+            (() => TerminalService.getProotShellConfig(
+                  mountStorage: mountStorage,
+                ));
+
+  final bool mountStorage;
 
   static Future<CodexManagedProcess> _defaultProcessStarter(
     String executable,
@@ -1156,7 +1161,7 @@ class CodexCliRunner {
       prootConfig,
       command: codexCmd,
       cwd: cwd,
-      mountStorage: false,
+      mountStorage: mountStorage,
       guestEnv: {
         'CODEX_HOME': CodexCliService.managedCodexHomeGuest,
         'SHELL': '/bin/bash',

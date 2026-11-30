@@ -4,12 +4,16 @@ import 'dart:io';
 import 'package:clawchat/app.dart';
 import 'package:clawchat/models/chat_models.dart';
 import 'package:clawchat/models/provider_profile.dart';
+import 'package:clawchat/models/workspace.dart';
 import 'package:clawchat/providers/chat_provider.dart';
 import 'package:clawchat/screens/browser_screen.dart';
 import 'package:clawchat/screens/chat_screen.dart';
 import 'package:clawchat/screens/chat_sessions_screen.dart';
+import 'package:clawchat/screens/mermaid_preview_screen.dart';
 import 'package:clawchat/screens/model_api_settings_screen.dart';
+import 'package:clawchat/screens/schedules_screen.dart';
 import 'package:clawchat/screens/settings_screen.dart';
+import 'package:clawchat/screens/workspace_browser_screen.dart';
 import 'package:clawchat/services/agent_service.dart';
 import 'package:clawchat/services/browser_service.dart';
 import 'package:clawchat/services/codex_cli_service.dart';
@@ -18,10 +22,14 @@ import 'package:clawchat/services/draft_store.dart';
 import 'package:clawchat/services/memory_service.dart';
 import 'package:clawchat/services/memory_trust_store.dart';
 import 'package:clawchat/services/preferences_service.dart';
+import 'package:clawchat/services/schedule_service.dart';
 import 'package:clawchat/services/skill_service.dart';
 import 'package:clawchat/services/tools/tool_policy.dart';
+import 'package:clawchat/services/workspace_file_service.dart';
+import 'package:clawchat/services/workspace_git_service.dart';
 import 'package:clawchat/widgets/claw_brand_mark.dart';
 import 'package:clawchat/widgets/code_block.dart';
+import 'package:clawchat/widgets/math_renderer.dart';
 import 'package:clawchat/widgets/tool_call_card.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -1168,6 +1176,314 @@ void main() {
       provider.prefs.fallbackModels,
       ['deepseek-chat', 'claude-3-5-haiku'],
     );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('v3.4.0 ChatScreen outline, compaction marker, export, quick templates (append only), handoff banner, math & tool duration on 353dp screen', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    const nativeChannel = MethodChannel('com.anka.clawbot/native');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    String? exportedPath;
+    messenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      if (call.method == 'writeRootfsFile') {
+        final args = Map<String, dynamic>.from(call.arguments as Map? ?? {});
+        exportedPath = args['path']?.toString();
+        return true;
+      }
+      return null;
+    });
+
+    final provider = (await tester.runAsync(buildReadyProvider))!;
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(nativeChannel, null);
+      if (provider.browserService.isAwaitingHumanHandoff) {
+        provider.browserService.completeHumanHandoff(handedBack: false);
+      }
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      provider.dispose();
+    });
+
+    final session = provider.currentSession!;
+    session.title = '长对话测试';
+    session.contextSummary = ContextSummary(
+      version: 1,
+      text: '早期上下文摘要',
+      coveredMessageCount: 2,
+      coveredDigest: 'd1',
+      sourceEstimatedTokens: 1000,
+      summaryEstimatedTokens: 120,
+      createdAt: DateTime(2026, 11, 30, 8, 0),
+      updatedAt: DateTime(2026, 11, 30, 8, 0),
+    );
+    session.messages.addAll([
+      ChatMessage(
+        role: 'user',
+        content: [TextContent('第一轮：查看公式')],
+        timestamp: DateTime(2026, 11, 30, 8, 1),
+      ),
+      ChatMessage(
+        role: 'assistant',
+        content: [
+          TextContent('质能方程：\n\n\$\$E = mc^2\$\$\n\n以及行内 \$\\alpha + \\beta\$'),
+        ],
+        timestamp: DateTime(2026, 11, 30, 8, 2),
+      ),
+      ChatMessage(
+        role: 'user',
+        content: [TextContent('第二轮：跑两个工具')],
+        timestamp: DateTime(2026, 11, 30, 8, 5),
+      ),
+      ChatMessage(
+        role: 'assistant',
+        content: [
+          ToolUseContent(id: 'dur-1', name: 'bash', input: const {'command': 'ls'}),
+          ToolUseContent(id: 'dur-2', name: 'read_file', input: const {'path': '/root/workspace/a.txt'}),
+          TextContent('工具执行完成'),
+        ],
+        timestamp: DateTime(2026, 11, 30, 8, 6),
+      ),
+      ChatMessage(
+        role: 'user',
+        content: [
+          ToolResultContent(toolUseId: 'dur-1', output: 'a.txt', durationMs: 420),
+          ToolResultContent(toolUseId: 'dur-2', output: 'hello', durationMs: 1380),
+        ],
+      ),
+    ]);
+
+    // Trigger human handoff banner on BrowserService.
+    final handoffFuture =
+        provider.browserService.requestHumanHandoff(reason: '请完成账号登录');
+
+    await tester.pumpWidget(wrapWithProviders(provider, const ChatScreen()));
+    await tester.pumpAndSettle();
+
+    // 1) Browser handoff banner appears in ChatScreen.
+    expect(find.byKey(const ValueKey('chat-browser-handoff-banner')), findsOneWidget);
+    expect(find.text('请完成账号登录'), findsOneWidget);
+    provider.browserService.completeHumanHandoff(handedBack: true);
+    expect(await handoffFuture, isTrue);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('chat-browser-handoff-banner')), findsNothing);
+
+    // 2) MathFormulaBlock and collapsed tool duration (420 + 1380 = 1.8s) render cleanly.
+    expect(find.byType(MathFormulaBlock), findsOneWidget);
+    expect(find.textContaining('1.8s'), findsOneWidget);
+
+    // 3) Expand tool group -> individual duration pill displays.
+    await tester.tap(find.byKey(const ValueKey('collapsed-tool-steps')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('tool-duration-dur-1')), findsOneWidget);
+    expect(find.text('420ms'), findsOneWidget);
+
+    // 4) Open AppBar more menu -> Message Outline shows compaction marker and floors.
+    await tester.tap(find.byKey(const ValueKey('chat-more-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('chat-menu-outline')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('chat-outline-sheet')), findsOneWidget);
+    expect(find.byKey(const ValueKey('outline-compaction-marker')), findsOneWidget);
+    expect(find.byKey(const ValueKey('outline-turn-0')), findsOneWidget);
+    expect(find.byKey(const ValueKey('outline-turn-2')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('outline-turn-0')));
+    await tester.pumpAndSettle();
+
+    // 5) Export conversation as Markdown.
+    await tester.tap(find.byKey(const ValueKey('chat-more-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('chat-menu-export-md')));
+    for (var i = 0; i < 30 && exportedPath == null; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 5)),
+      );
+      await tester.pumpAndSettle();
+    }
+    expect(exportedPath, isNotNull);
+    expect(exportedPath, contains('/exports/'));
+    expect(exportedPath, endsWith('.md'));
+
+    // 6) Quick prompt templates append to composer WITHOUT auto-sending.
+    ScaffoldMessenger.of(tester.element(find.byType(ChatScreen)))
+        .clearSnackBars();
+    await tester.pumpAndSettle();
+    final initialMessageCount = session.messages.length;
+    await tester.tap(find.byKey(const ValueKey('composer-templates-button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('quick-templates-sheet')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('quick-template-item-0')));
+    await tester.pumpAndSettle();
+    expect(session.messages.length, initialMessageCount);
+    final composerField = tester.widget<TextField>(find.byType(TextField).last);
+    expect(composerField.controller?.text, isNotEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('WorkspaceBrowserScreen Git diff sheet, SchedulesScreen, SettingsScreen /sdcard switch & Mermaid CodeBlock preview work on 353dp screen', (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 792.0);
+    final tmpSchedDir = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('claw_ui_sched_'),
+    );
+    final scheduleService = ScheduleService(
+      storageDirProvider: () async => tmpSchedDir!,
+    );
+    final provider = (await tester.runAsync(() async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = PreferencesService();
+      await prefs.init();
+      final tmp = await Directory.systemTemp.createTemp('claw_v340_ui_');
+      final p = ChatProvider(
+        prefs: prefs,
+        draftStore: DraftStore(storage: _MemDraftStorage()),
+        browserService: BrowserService(),
+        skillService: SkillService(
+          prefs: prefs,
+          userSkillsDirProvider: () async =>
+              Directory('${tmp.path}/skills')..createSync(recursive: true),
+          extraScanDirsProvider: () async => const [],
+          assetLoader: (_) async => throw StateError('skip'),
+        ),
+        scheduleService: scheduleService,
+        enableScheduleTicker: false,
+      );
+      await p.init();
+      return p;
+    }))!;
+
+    addTearDown(() async {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+      provider.dispose();
+      await tester.runAsync(() async {
+        if (await tmpSchedDir!.exists()) {
+          await tmpSchedDir.delete(recursive: true);
+        }
+      });
+    });
+
+    // 1) WorkspaceBrowserScreen Git status & diff sheet.
+    final workspace = WorkspaceMetadata(
+      id: 'ws-git',
+      name: 'Demo Repo',
+      rootPath: '/root/workspace',
+    );
+    final fakeGit = WorkspaceGitService(
+      commandRunner: (_, {timeout = 15}) async => '''
+__CLAW_GIT_BRANCH__
+main
+__CLAW_GIT_STATUS__
+ M lib/app.dart
+__CLAW_GIT_DIFF__
+@@ -1,2 +1,2 @@
+-old
++new
+''',
+    );
+    final fakeFiles = WorkspaceFileService(
+      workspace: workspace,
+      list: ({
+        required String path,
+        required List<String> allowedRoots,
+        required int maxEntries,
+      }) async =>
+          {
+            'ok': true,
+            'path': path,
+            'entries': <Map<String, dynamic>>[],
+            'truncated': false,
+          },
+    );
+    await tester.pumpWidget(
+      MaterialApp(
+        home: WorkspaceBrowserScreen(
+          workspace: workspace,
+          service: fakeFiles,
+          gitService: fakeGit,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('workspace-git-button')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('workspace-git-sheet')), findsOneWidget);
+    expect(find.textContaining('分支 main'), findsOneWidget);
+    expect(find.byKey(const ValueKey('workspace-git-file-lib/app.dart')), findsOneWidget);
+    expect(find.byType(CodeBlock), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // 2) SchedulesScreen creates a scheduled task.
+    await tester.pumpWidget(wrapWithProviders(provider, const SchedulesScreen()));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('schedules-add-button')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('schedule-title-input')),
+      '每日早报',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('schedule-prompt-input')),
+      '汇总今天的工作区待办',
+    );
+    await tester.tap(find.byKey(const ValueKey('schedule-save-button')));
+    await tester.pumpAndSettle();
+    for (var i = 0;
+        i < 60 &&
+            (find
+                    .byKey(const ValueKey('schedule-save-button'))
+                    .evaluate()
+                    .isNotEmpty ||
+                find.text('每日早报').evaluate().isEmpty);
+        i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 5)),
+      );
+      await tester.pumpAndSettle();
+    }
+    await tester.pumpAndSettle();
+    expect(provider.scheduledTasks.length, 1);
+    expect(find.text('每日早报'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // 3) SettingsScreen opt-in /sdcard switch defaults to false and toggles cleanly.
+    expect(provider.mountSharedStorage, isFalse);
+    await tester.pumpWidget(wrapWithProviders(provider, const SettingsScreen()));
+    await tester.pumpAndSettle();
+    final mountTile =
+        find.byKey(const ValueKey('settings-mount-shared-storage-tile'));
+    await tester.scrollUntilVisible(
+      mountTile,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.ensureVisible(mountTile);
+    await tester.pumpAndSettle();
+    await tester.tap(mountTile);
+    await tester.pumpAndSettle();
+    expect(provider.mountSharedStorage, isTrue);
+    expect(tester.takeException(), isNull);
+
+    // 4) CodeBlock(language: 'mermaid') opens MermaidPreviewScreen diagram canvas.
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: CodeBlock(
+            language: 'mermaid',
+            code: 'flowchart TD\n  A[Start] --> B[Finish]',
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final previewBtn =
+        find.byKey(const ValueKey('codeblock-mermaid-preview-button'));
+    expect(previewBtn, findsOneWidget);
+    await tester.tap(previewBtn);
+    await tester.pumpAndSettle();
+    expect(find.byType(MermaidPreviewScreen), findsOneWidget);
+    expect(find.byKey(const ValueKey('mermaid-diagram-canvas')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

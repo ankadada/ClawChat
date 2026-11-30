@@ -135,7 +135,7 @@ class ToolRegistry {
   }) {
     final registry = ToolRegistry();
     final resolvedPrefs = prefs ?? PreferencesService();
-    registry.register(BashTool(), risk: ToolRisk.dangerous);
+    registry.register(BashTool(prefs: prefs), risk: ToolRisk.dangerous);
     registry.register(ReadFileTool(), risk: ToolRisk.moderate);
     registry.register(WriteFileTool(), risk: ToolRisk.dangerous);
     registry.register(

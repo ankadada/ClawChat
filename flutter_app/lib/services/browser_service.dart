@@ -200,6 +200,20 @@ class WebViewBrowserBackend implements BrowserBackend {
   }
 }
 
+/// Pending human handoff request from [BrowserTool] when a page requires
+/// manual login, QR scan, captcha, or confirmation.
+class BrowserHandoffRequest {
+  BrowserHandoffRequest({
+    required this.reason,
+    required this.completer,
+    DateTime? requestedAt,
+  }) : requestedAt = requestedAt ?? DateTime.now();
+
+  final String reason;
+  final Completer<bool> completer;
+  final DateTime requestedAt;
+}
+
 /// Shared live WebView browser service used by both [BrowserTool] and the
 /// interactive [BrowserScreen] so the user can watch or take over at any time.
 class BrowserService extends ChangeNotifier {
@@ -217,6 +231,7 @@ class BrowserService extends ChangeNotifier {
   String? _lastError;
   String _lastAction = '';
   bool _hasSession = false;
+  BrowserHandoffRequest? _pendingHandoff;
 
   String get currentUrl => _currentUrl;
   String get pageTitle => _pageTitle;
@@ -224,6 +239,45 @@ class BrowserService extends ChangeNotifier {
   String? get lastError => _lastError;
   String get lastAction => _lastAction;
   bool get hasSession => _hasSession;
+  bool get isAwaitingHumanHandoff =>
+      _pendingHandoff != null && !_pendingHandoff!.completer.isCompleted;
+  String? get handoffReason =>
+      isAwaitingHumanHandoff ? _pendingHandoff!.reason : null;
+
+  /// Pauses browser automation without reloading the current WebView so the
+  /// user can sign in, scan a QR code, or complete verification manually, then
+  /// tap "交还给 Agent" (`true`) or "取消" (`false`).
+  Future<bool> requestHumanHandoff({
+    String reason = '请手动完成登录或验证后交还给 Agent',
+  }) {
+    final prev = _pendingHandoff;
+    if (prev != null && !prev.completer.isCompleted) {
+      prev.completer.complete(false);
+    }
+    final cleanReason =
+        reason.trim().isEmpty ? '请手动完成登录或验证后交还给 Agent' : reason.trim();
+    final completer = Completer<bool>();
+    _pendingHandoff = BrowserHandoffRequest(
+      reason: cleanReason,
+      completer: completer,
+    );
+    _hasSession = true;
+    _lastAction = 'handoff ($cleanReason)';
+    notifyListeners();
+    return completer.future;
+  }
+
+  /// Resolves an active human handoff request. Never reloads the WebView so
+  /// cookies and sign-in state created by the user remain intact.
+  void completeHumanHandoff({required bool handedBack}) {
+    final pending = _pendingHandoff;
+    _pendingHandoff = null;
+    if (pending != null && !pending.completer.isCompleted) {
+      pending.completer.complete(handedBack);
+    }
+    _lastAction = handedBack ? 'user handed back control' : 'handoff cancelled';
+    notifyListeners();
+  }
 
   BrowserBackend get _backend {
     if (_injectedBackend != null) return _injectedBackend;
@@ -476,6 +530,13 @@ class BrowserService extends ChangeNotifier {
   try {
     var el = $targetExpr;
     if (!el) return JSON.stringify({ ok: false, error: 'Input element not found.' });
+    var inputType = ((el.getAttribute && el.getAttribute('type')) || el.type || '').toLowerCase();
+    if (el.tagName && el.tagName.toLowerCase() === 'input' && inputType === 'password') {
+      return JSON.stringify({
+        ok: false,
+        error: 'Refused to type into a password field. Use action="handoff" so the user can sign in manually.'
+      });
+    }
     el.scrollIntoView({ behavior: 'instant', block: 'center' });
     el.focus();
     var value = $encodedText;
@@ -628,6 +689,11 @@ class BrowserService extends ChangeNotifier {
 
   @override
   void dispose() {
+    final pending = _pendingHandoff;
+    _pendingHandoff = null;
+    if (pending != null && !pending.completer.isCompleted) {
+      pending.completer.complete(false);
+    }
     _webViewBackend?.dispose();
     super.dispose();
   }

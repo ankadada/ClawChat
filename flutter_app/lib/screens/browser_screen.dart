@@ -178,6 +178,70 @@ class _BrowserScreenState extends State<BrowserScreen> {
                     ],
                   ),
                 ),
+              if (browser.isAwaitingHumanHandoff)
+                Container(
+                  key: const ValueKey('browser-handoff-banner'),
+                  width: double.infinity,
+                  padding: const EdgeInsets.fromLTRB(14, 10, 14, 10),
+                  decoration: BoxDecoration(
+                    color: AppColors.statusAmber.withValues(alpha: 0.14),
+                    border: Border(
+                      bottom: BorderSide(
+                        color: AppColors.statusAmber.withValues(alpha: 0.45),
+                      ),
+                    ),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          const Icon(
+                            Icons.pan_tool_alt_outlined,
+                            size: 16,
+                            color: AppColors.statusAmber,
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              '已交由你接管：${browser.handoffReason ?? '请手动完成操作'}',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          FilledButton.icon(
+                            key: const ValueKey('browser-handoff-return-button'),
+                            onPressed: () =>
+                                browser.completeHumanHandoff(handedBack: true),
+                            icon: const Icon(Icons.check_rounded, size: 16),
+                            label: const Text('已完成，交还给 Agent'),
+                            style: FilledButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                          ),
+                          OutlinedButton(
+                            key: const ValueKey('browser-handoff-cancel-button'),
+                            onPressed: () =>
+                                browser.completeHumanHandoff(handedBack: false),
+                            style: OutlinedButton.styleFrom(
+                              visualDensity: VisualDensity.compact,
+                            ),
+                            child: const Text('取消接管'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
               if (browser.lastError != null && browser.lastError!.isNotEmpty)
                 Container(
                   width: double.infinity,

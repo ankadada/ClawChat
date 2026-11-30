@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../l10n/app_strings.dart';
 import '../screens/artifact_preview_screen.dart';
+import '../screens/mermaid_preview_screen.dart';
 
 class CodeBlock extends StatefulWidget {
   final String code;
@@ -193,12 +194,27 @@ class _CodeBlockState extends State<CodeBlock> {
     return isPreviewableHtml(widget.code, language: widget.language);
   }
 
+  bool get _isMermaidDiagram {
+    return widget.language.trim().toLowerCase() == 'mermaid' &&
+        widget.code.trim().isNotEmpty;
+  }
+
   void _showPreview(BuildContext context) {
     Navigator.of(context).push(
       CupertinoPageRoute(
         builder: (_) => ArtifactPreviewScreen(
           htmlContent: widget.code,
           title: AppStrings.artifactsPreview,
+        ),
+      ),
+    );
+  }
+
+  void _showMermaidPreview(BuildContext context) {
+    Navigator.of(context).push(
+      CupertinoPageRoute(
+        builder: (_) => MermaidPreviewScreen(
+          mermaidSource: widget.code,
         ),
       ),
     );
@@ -270,6 +286,20 @@ class _CodeBlockState extends State<CodeBlock> {
                           icon: Icon(Icons.visibility,
                               size: 18, color: theme.colorScheme.primary),
                           onPressed: () => _showPreview(context),
+                          padding: EdgeInsets.zero,
+                          constraints:
+                              const BoxConstraints(minWidth: 36, minHeight: 36),
+                        ),
+                      if (_isMermaidDiagram)
+                        IconButton(
+                          key: const ValueKey('codeblock-mermaid-preview-button'),
+                          tooltip: '预览图表',
+                          icon: Icon(
+                            Icons.account_tree_outlined,
+                            size: 18,
+                            color: theme.colorScheme.primary,
+                          ),
+                          onPressed: () => _showMermaidPreview(context),
                           padding: EdgeInsets.zero,
                           constraints:
                               const BoxConstraints(minWidth: 36, minHeight: 36),

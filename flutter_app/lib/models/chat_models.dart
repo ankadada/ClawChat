@@ -1420,6 +1420,7 @@ class ToolResultContent extends MessageContent {
   final ToolResultPayload payload;
   final bool isError;
   final String trust;
+  final int? durationMs;
 
   ToolResultContent({
     required this.toolUseId,
@@ -1430,6 +1431,7 @@ class ToolResultContent extends MessageContent {
     ToolResultPayload? payload,
     this.isError = false,
     this.trust = ToolResultTrust.trusted,
+    this.durationMs,
   }) : payload = payload ??
             ToolResultPayload(
               forUser: output ?? '',
@@ -1439,6 +1441,7 @@ class ToolResultContent extends MessageContent {
             );
 
   factory ToolResultContent.fromToolResultJson(Map<dynamic, dynamic> json) {
+    final rawDuration = json['duration_ms'];
     return ToolResultContent(
       toolUseId: json['tool_use_id']?.toString() ?? '',
       output: ToolResultPayload.stringifyContent(
@@ -1451,6 +1454,7 @@ class ToolResultContent extends MessageContent {
       metadata: ToolResultPayload.metadataFromJson(json['metadata']),
       isError: json['is_error'] as bool? ?? false,
       trust: ToolResultTrust.normalize(json['trust']),
+      durationMs: rawDuration is num ? rawDuration.round() : null,
     );
   }
 
@@ -1494,6 +1498,7 @@ class ToolResultContent extends MessageContent {
         if (payload.metadata.isNotEmpty) 'metadata': payload.metadata,
         'is_error': isError,
         'trust': trust,
+        if (durationMs != null) 'duration_ms': durationMs,
       };
 }
 

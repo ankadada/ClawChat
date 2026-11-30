@@ -1,7 +1,9 @@
 import 'package:clawchat/constants.dart';
+import 'package:clawchat/services/preferences_service.dart';
 import 'package:clawchat/services/tools/bash_tool.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// Regression guard for the I3 workspace boundary:
 /// agent bash must never bind shared Android storage (`/storage`, `/sdcard`).
@@ -91,5 +93,46 @@ void main() {
 
   test('the bash description states shared storage is not mounted', () {
     expect(tool.description.toLowerCase(), contains('not mounted'));
+  });
+
+  test('opt-in user preference enables shared-storage mount only when explicitly toggled on', () async {
+    const secureStorageChannel =
+        MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(secureStorageChannel, (_) async => null);
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(secureStorageChannel, null);
+      PreferencesService.resetForTesting();
+    });
+
+    SharedPreferences.setMockInitialValues({});
+    PreferencesService.resetForTesting();
+    final prefs = PreferencesService();
+    await prefs.init();
+    expect(prefs.mountSharedStorage, isFalse);
+
+    MethodCall? runCall;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'runInProot') {
+        runCall = call;
+        return 'ok';
+      }
+      return null;
+    });
+
+    final prefTool = BashTool(prefs: prefs);
+    await prefTool.executeWithContext(
+      {'command': 'ls /sdcard'},
+      sessionId: 'storage-opt-in',
+    );
+    expect((runCall!.arguments as Map)['mountStorage'], isFalse);
+
+    prefs.mountSharedStorage = true;
+    await prefTool.executeWithContext(
+      {'command': 'ls /sdcard'},
+      sessionId: 'storage-opt-in',
+    );
+    expect((runCall!.arguments as Map)['mountStorage'], isTrue);
   });
 }

@@ -10,9 +10,47 @@ import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
 import '../services/terminal_service.dart';
 import '../l10n/app_strings.dart';
+import 'browser_screen.dart';
 
 class TerminalScreen extends StatefulWidget {
   const TerminalScreen({super.key});
+
+  static final _ansiEscapeRegex = RegExp(r'\x1B\[[0-9;?]*[ -/]*[@-~]');
+  static final _loopbackUrlRegex = RegExp(
+    r'''https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{2,5})(?:/[^\s<>\[\]"'\)\x00-\x1f]*)?''',
+    caseSensitive: false,
+  );
+
+  /// Extracts loopback dev-server URLs (`localhost`, `127.0.0.1`, `0.0.0.0`,
+  /// `[::1]`) from raw PTY terminal output, stripping ANSI codes and
+  /// normalizing `0.0.0.0`/`[::1]` to `127.0.0.1` so WebView can open them.
+  @visibleForTesting
+  static List<String> extractLoopbackUrls(String raw) {
+    if (raw.isEmpty) return const [];
+    final cleaned = raw
+        .replaceAll(_ansiEscapeRegex, '')
+        .replaceAll(RegExp(r'[│┤├┬┴┼╮╯╰╭─╌╴╶┌┐└┘◇◆]+'), ' ');
+    final seen = <String>{};
+    final result = <String>[];
+    for (final match in _loopbackUrlRegex.allMatches(cleaned)) {
+      var candidate = match.group(0) ?? '';
+      candidate = candidate.replaceAll(RegExp(r'[.,;:!?\]\)]+$'), '');
+      if (candidate.isEmpty) continue;
+      final normalized = candidate
+          .replaceFirst(
+            RegExp(r'://0\.0\.0\.0:', caseSensitive: false),
+            '://127.0.0.1:',
+          )
+          .replaceFirst(
+            RegExp(r'://\[::1\]:', caseSensitive: false),
+            '://127.0.0.1:',
+          );
+      if (seen.add(normalized)) {
+        result.add(normalized);
+      }
+    }
+    return result;
+  }
 
   @override
   State<TerminalScreen> createState() => _TerminalScreenState();
@@ -30,6 +68,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
   final _screenshotKey = GlobalKey();
   final _prefs = PreferencesService();
   double? _terminalFontSizeOverride;
+  final List<String> _detectedDevUrls = [];
+  String _ptyTailBuffer = '';
   static final _anyUrlRegex = RegExp(r'https?://[^\s<>\[\]"' "'" r'\)]+');
 
   /// Box-drawing and other TUI characters that break URLs when copied
@@ -112,11 +152,16 @@ class _TerminalScreenState extends State<TerminalScreen> {
       } catch (_) {
         // Filesystem fallback remains best effort.
       }
-      final config = await TerminalService.getProotShellConfig();
+      await _prefs.init();
+      final mountStorage = _prefs.mountSharedStorage;
+      final config = await TerminalService.getProotShellConfig(
+        mountStorage: mountStorage,
+      );
       final args = TerminalService.buildProotArgs(
         config,
         columns: _terminal.viewWidth,
         rows: _terminal.viewHeight,
+        mountStorage: mountStorage,
       );
 
       _pty = Pty.start(
@@ -129,7 +174,9 @@ class _TerminalScreenState extends State<TerminalScreen> {
 
       await _ptySubscription?.cancel();
       _ptySubscription = _pty!.output.cast<List<int>>().listen((data) {
-        _terminal.write(utf8.decode(data, allowMalformed: true));
+        final decoded = utf8.decode(data, allowMalformed: true);
+        _terminal.write(decoded);
+        _scanPtyChunkForDevUrls(decoded);
       });
       _pty!.exitCode.then((code) {
         _terminal.write('\r\n[Process exited with code $code]\r\n');
@@ -168,6 +215,36 @@ class _TerminalScreenState extends State<TerminalScreen> {
   }
 
   void _write(List<int> data) => _pty?.write(Uint8List.fromList(data));
+
+  void _scanPtyChunkForDevUrls(String chunk) {
+    final combined = '$_ptyTailBuffer$chunk';
+    _ptyTailBuffer = combined.length > 256
+        ? combined.substring(combined.length - 256)
+        : combined;
+    final found = TerminalScreen.extractLoopbackUrls(combined);
+    if (found.isEmpty) return;
+    var changed = false;
+    for (final url in found) {
+      if (!_detectedDevUrls.contains(url)) {
+        _detectedDevUrls.insert(0, url);
+        if (_detectedDevUrls.length > 6) {
+          _detectedDevUrls.removeLast();
+        }
+        changed = true;
+      }
+    }
+    if (changed && mounted) {
+      setState(() {});
+    }
+  }
+
+  void _openInBuiltInBrowser(String url) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => BrowserScreen(initialUrl: url),
+      ),
+    );
+  }
 
   @override
   void dispose() {
@@ -396,6 +473,8 @@ class _TerminalScreenState extends State<TerminalScreen> {
               setState(() {
                 _loading = true;
                 _error = null;
+                _detectedDevUrls.clear();
+                _ptyTailBuffer = '';
               });
               _startPty();
             },
@@ -478,10 +557,63 @@ class _TerminalScreenState extends State<TerminalScreen> {
                 ),
               ),
             ),
+            if (_detectedDevUrls.isNotEmpty) _buildDevServersBar(),
             _buildSimpleToolbar(),
           ],
         );
       },
+    );
+  }
+
+  Widget _buildDevServersBar() {
+    final cs = Theme.of(context).colorScheme;
+    return Container(
+      key: const ValueKey('terminal-dev-servers-bar'),
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+      decoration: BoxDecoration(
+        color: cs.secondaryContainer.withValues(alpha: 0.45),
+        border: Border(
+          top: BorderSide(color: cs.outline.withAlpha(45)),
+        ),
+      ),
+      child: Row(
+        children: [
+          Icon(Icons.public_rounded, size: 16, color: cs.primary),
+          const SizedBox(width: 6),
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final url in _detectedDevUrls)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: ActionChip(
+                        avatar: const Icon(Icons.open_in_browser_rounded,
+                            size: 15),
+                        label: Text(
+                          url.replaceFirst(RegExp(r'^https?://'), ''),
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        visualDensity: VisualDensity.compact,
+                        onPressed: () => _openInBuiltInBrowser(url),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+          IconButton(
+            tooltip: '关闭提示',
+            icon: const Icon(Icons.close, size: 16),
+            visualDensity: VisualDensity.compact,
+            padding: EdgeInsets.zero,
+            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+            onPressed: () => setState(() => _detectedDevUrls.clear()),
+          ),
+        ],
+      ),
     );
   }
 

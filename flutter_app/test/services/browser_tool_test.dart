@@ -157,4 +157,73 @@ void main() {
     expect(ok.metadata['imageBase64'], base64Encode([137, 80, 78, 71]));
     expect(ok.metadata['trust'], ToolResultTrust.untrusted);
   });
+
+  test('handoff pauses for user intervention without reloading and returns fresh snapshot', () async {
+    await tool.executeResult({'action': 'open', 'url': 'https://login.example.com'});
+    final navBefore = List<String>.from(backend.navHistory);
+
+    final pending = tool.executeResult({
+      'action': 'handoff',
+      'reason': '请完成账号登录和验证码',
+    });
+
+    // Yield microtask so handoff registers on BrowserService.
+    await Future<void>.delayed(Duration.zero);
+    expect(service.isAwaitingHumanHandoff, isTrue);
+    expect(service.handoffReason, '请完成账号登录和验证码');
+
+    service.completeHumanHandoff(handedBack: true);
+    final result = await pending;
+
+    expect(service.isAwaitingHumanHandoff, isFalse);
+    expect(result.metadata['isError'], isNot(isTrue));
+    expect(result.metadata['trust'], ToolResultTrust.untrusted);
+    expect(result.forUser, contains('User completed manual browser handoff'));
+    expect(result.forUser, contains('Welcome to Example News'));
+    // Must not trigger an extra reload/open during handoff.
+    expect(backend.navHistory, equals(navBefore));
+  });
+
+  test('handoff returns clean error when user cancels takeover', () async {
+    await tool.executeResult({'action': 'open', 'url': 'https://login.example.com'});
+
+    final pending = tool.executeResult({
+      'action': 'handoff',
+      'reason': '需要手动验证',
+    });
+    await Future<void>.delayed(Duration.zero);
+    expect(service.isAwaitingHumanHandoff, isTrue);
+
+    service.completeHumanHandoff(handedBack: false);
+    final result = await pending;
+
+    expect(service.isAwaitingHumanHandoff, isFalse);
+    expect(result.metadata['isError'], isTrue);
+    expect(result.forUser, contains('cancelled'));
+  });
+
+  test('type guards password fields in injected JS and surfaces handoff guidance', () async {
+    await tool.executeResult({'action': 'open', 'url': 'https://login.example.com'});
+    backend.onEval = (js) {
+      if (js.contains('password')) {
+        return jsonEncode({
+          'ok': false,
+          'error': 'Refused to type into password input; use action="handoff"',
+        });
+      }
+      return jsonEncode({'ok': true});
+    };
+
+    final res = await tool.executeResult({
+      'action': 'type',
+      'ref': 1,
+      'text': 'super-secret',
+    });
+    expect(res.metadata['isError'], isTrue);
+    expect(res.forUser, contains('handoff'));
+    expect(
+      backend.executedJs.last,
+      contains("inputType === 'password'"),
+    );
+  });
 }

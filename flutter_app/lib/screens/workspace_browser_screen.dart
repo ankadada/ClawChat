@@ -6,6 +6,8 @@ import 'package:flutter/services.dart';
 import '../models/workspace.dart';
 import '../models/workspace_file.dart';
 import '../services/workspace_file_service.dart';
+import '../services/workspace_git_service.dart';
+import '../widgets/code_block.dart';
 
 /// Local-first file browser for one workspace.
 ///
@@ -18,12 +20,16 @@ class WorkspaceBrowserScreen extends StatefulWidget {
     super.key,
     required this.workspace,
     this.service,
+    this.gitService,
   });
 
   final WorkspaceMetadata workspace;
 
   /// Injectable for tests; the production default talks to the native bridge.
   final WorkspaceFileService? service;
+
+  /// Injectable read-only Git status/diff service for tests.
+  final WorkspaceGitService? gitService;
 
   @override
   State<WorkspaceBrowserScreen> createState() => _WorkspaceBrowserScreenState();
@@ -32,6 +38,8 @@ class WorkspaceBrowserScreen extends StatefulWidget {
 class _WorkspaceBrowserScreenState extends State<WorkspaceBrowserScreen> {
   late final WorkspaceFileService _service =
       widget.service ?? WorkspaceFileService(workspace: widget.workspace);
+  late final WorkspaceGitService _gitService =
+      widget.gitService ?? WorkspaceGitService();
   late final String _rootPath = widget.workspace.rootPath;
 
   String _currentPath = '';
@@ -232,12 +240,31 @@ class _WorkspaceBrowserScreenState extends State<WorkspaceBrowserScreen> {
       );
   }
 
+  Future<void> _showGitDiffSheet() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (_) => _WorkspaceGitSheet(
+        workspaceName: widget.workspace.name,
+        rootPath: _rootPath,
+        gitService: _gitService,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.workspace.name),
         actions: [
+          IconButton(
+            key: const ValueKey('workspace-git-button'),
+            tooltip: 'Git 变更',
+            onPressed: _showGitDiffSheet,
+            icon: const Icon(Icons.difference_outlined),
+          ),
           IconButton(
             tooltip: '刷新',
             onPressed: _loading ? null : _load,
@@ -563,5 +590,276 @@ class _PreviewSheet extends StatelessWidget {
           ),
         );
     }
+  }
+}
+
+class _WorkspaceGitSheet extends StatefulWidget {
+  const _WorkspaceGitSheet({
+    required this.workspaceName,
+    required this.rootPath,
+    required this.gitService,
+  });
+
+  final String workspaceName;
+  final String rootPath;
+  final WorkspaceGitService gitService;
+
+  @override
+  State<_WorkspaceGitSheet> createState() => _WorkspaceGitSheetState();
+}
+
+class _WorkspaceGitSheetState extends State<_WorkspaceGitSheet> {
+  WorkspaceGitSnapshot? _snapshot;
+  String? _selectedFile;
+  bool _selectedUntracked = false;
+  bool _loading = true;
+  int _generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load({String? filePath, bool isUntracked = false}) async {
+    final gen = ++_generation;
+    setState(() {
+      _loading = true;
+      _selectedFile = filePath;
+      _selectedUntracked = isUntracked;
+    });
+    final result = await widget.gitService.inspect(
+      widget.rootPath,
+      filePath: filePath,
+      isUntrackedFile: isUntracked,
+    );
+    if (!mounted || gen != _generation) return;
+    setState(() {
+      _snapshot = result;
+      _loading = false;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final snapshot = _snapshot;
+
+    return SafeArea(
+      child: ConstrainedBox(
+        key: const ValueKey('workspace-git-sheet'),
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.sizeOf(context).height * 0.85,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 12, 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'Git 变更 · ${widget.workspaceName}',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        if (snapshot != null && snapshot.isRepo)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 2),
+                            child: Text(
+                              '分支 ${snapshot.branch} · ${snapshot.entries.length} 个变更文件',
+                              style: theme.textTheme.bodySmall?.copyWith(
+                                color: cs.onSurfaceVariant,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: '刷新 Git 状态',
+                    onPressed: _loading
+                        ? null
+                        : () => _load(
+                              filePath: _selectedFile,
+                              isUntracked: _selectedUntracked,
+                            ),
+                    icon: const Icon(Icons.refresh, size: 20),
+                  ),
+                ],
+              ),
+            ),
+            if (_loading && snapshot != null)
+              const LinearProgressIndicator(minHeight: 2),
+            const Divider(height: 1),
+            Flexible(child: _buildBody(theme, cs, snapshot)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBody(
+    ThemeData theme,
+    ColorScheme cs,
+    WorkspaceGitSnapshot? snapshot,
+  ) {
+    if (_loading && snapshot == null) {
+      return const Padding(
+        padding: EdgeInsets.all(32),
+        child: Center(child: CircularProgressIndicator()),
+      );
+    }
+    if (snapshot == null) {
+      return const SizedBox.shrink();
+    }
+    if (snapshot.error != null) {
+      return Padding(
+        padding: const EdgeInsets.all(20),
+        child: Row(
+          children: [
+            Icon(Icons.error_outline, color: cs.error),
+            const SizedBox(width: 8),
+            Expanded(child: Text(snapshot.error!)),
+          ],
+        ),
+      );
+    }
+    if (!snapshot.isRepo) {
+      return Padding(
+        padding: const EdgeInsets.all(24),
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.folder_off_outlined,
+                  size: 36, color: cs.onSurfaceVariant),
+              const SizedBox(height: 10),
+              Text(
+                '当前工作区还不是 Git 仓库',
+                style: theme.textTheme.titleSmall,
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '在终端运行 git init 或克隆项目后，可在这里快速查看修改文件与 Diff。',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (snapshot.isClean) {
+      return Padding(
+        padding: const EdgeInsets.all(24),
+        child: Center(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.check_circle_outline_rounded,
+                  size: 36, color: cs.primary),
+              const SizedBox(height: 10),
+              Text(
+                '工作区干净，暂无未提交变更',
+                style: theme.textTheme.titleSmall,
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (snapshot.entries.isNotEmpty)
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+            child: Row(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: ChoiceChip(
+                    key: const ValueKey('workspace-git-all-chip'),
+                    label: Text('全部 (${snapshot.entries.length})'),
+                    selected: _selectedFile == null,
+                    onSelected: (_) => _load(),
+                  ),
+                ),
+                for (final entry in snapshot.entries)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ChoiceChip(
+                      key: ValueKey('workspace-git-file-${entry.path}'),
+                      label: Text('${entry.shortBadge} ${entry.path}'),
+                      selected: _selectedFile == entry.path,
+                      onSelected: (_) => _load(
+                        filePath: entry.path,
+                        isUntracked: entry.isUntracked,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        Flexible(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (snapshot.diffTruncated)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 6),
+                    child: Text(
+                      'Diff 较长，已截断展示前 32 KB。可点选单个文件查看完整变更。',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                if (snapshot.diffText.isNotEmpty)
+                  CodeBlock(
+                    code: snapshot.diffText,
+                    language: 'diff',
+                    maxLines: 400,
+                  )
+                else
+                  Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 16,
+                    ),
+                    child: Text(
+                      _selectedFile != null
+                          ? '该文件没有文本差异（可能是二进制文件或空文件）。'
+                          : '暂无已跟踪文件的文本差异，请点选上方未跟踪文件查看内容。',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
   }
 }

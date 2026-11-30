@@ -21,6 +21,7 @@ import '../services/tools/tool_policy.dart';
 import '../widgets/claw_brand_mark.dart';
 import 'browser_screen.dart';
 import 'model_api_settings_screen.dart';
+import 'schedules_screen.dart';
 import 'terminal_screen.dart';
 import 'workspaces_screen.dart';
 
@@ -45,6 +46,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   MachineDiskUsage? _diskUsage;
   MachineDnsStatus? _dnsStatus;
   bool? _batteryOptimized;
+  bool? _storagePermissionGranted;
   bool _loadingHealth = false;
   bool _scheduledPostTransitionRefresh = false;
   bool _showAllSkills = false;
@@ -89,6 +91,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     provider.refreshAccessibilityStatus();
     provider.reloadSkills();
     _refreshBatteryOptimization();
+    _refreshStoragePermission();
     _loadHealth();
   }
 
@@ -103,6 +106,48 @@ class _SettingsScreenState extends State<SettingsScreen>
     if (state == AppLifecycleState.resumed && mounted) {
       context.read<ChatProvider>().refreshAccessibilityStatus();
       _refreshBatteryOptimization();
+      _refreshStoragePermission();
+    }
+  }
+
+  Future<void> _refreshStoragePermission() async {
+    try {
+      final granted = await NativeBridge.hasStoragePermission();
+      if (!mounted || granted == _storagePermissionGranted) return;
+      setState(() => _storagePermissionGranted = granted);
+    } catch (_) {
+      // Host tests or platforms without Android storage permission channel.
+    }
+  }
+
+  Future<void> _handleToggleSharedStorage(
+    ChatProvider provider,
+    bool enabled,
+  ) async {
+    await provider.setMountSharedStorage(enabled);
+    if (!enabled) return;
+    bool granted = false;
+    try {
+      granted = await NativeBridge.hasStoragePermission();
+    } catch (_) {
+      granted = false;
+    }
+    if (mounted) {
+      setState(() => _storagePermissionGranted = granted);
+    }
+    if (!granted) {
+      try {
+        await NativeBridge.requestStoragePermission();
+      } catch (_) {}
+      await _refreshStoragePermission();
+      if (mounted && _storagePermissionGranted != true) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          const SnackBar(
+            content: Text('已开启挂载选项，请在系统设置授予文件访问权限后生效（下次命令/终端启动生效）'),
+            duration: Duration(seconds: 3),
+          ),
+        );
+      }
     }
   }
 
@@ -845,6 +890,51 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                   );
                 },
+              ),
+              const Divider(),
+              ListTile(
+                key: const ValueKey('settings-schedules-entry'),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 2,
+                ),
+                leading: const Icon(Icons.schedule_rounded, size: 20),
+                title: const Text('定时任务'),
+                subtitle: Text(
+                  provider.scheduledTasks.isEmpty
+                      ? '按计划自动执行提示词，保留可回溯对话记录'
+                      : '已启用 ${provider.scheduledTasks.where((t) => t.enabled).length} / ${provider.scheduledTasks.length} 个定时任务',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (_) => const SchedulesScreen(),
+                    ),
+                  );
+                },
+              ),
+              const Divider(),
+              SwitchListTile(
+                key: const ValueKey('settings-mount-shared-storage-tile'),
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 2,
+                ),
+                secondary: const Icon(Icons.sd_storage_outlined, size: 20),
+                title: const Text('挂载手机共享存储（/sdcard）'),
+                subtitle: Text(
+                  provider.mountSharedStorage
+                      ? (_storagePermissionGranted == false
+                          ? '已开启，等待授予系统文件访问权限；授权后 bash / Codex / 终端可访问 /sdcard'
+                          : '已开启：bash / Codex / 终端可读写 /sdcard（注意保护隐私文件）')
+                      : '默认关闭（最小权限）；开启后才将手机共享存储挂载到 PRoot /sdcard',
+                ),
+                value: provider.mountSharedStorage,
+                onChanged: (v) => _handleToggleSharedStorage(provider, v),
               ),
               const Divider(),
               SwitchListTile(

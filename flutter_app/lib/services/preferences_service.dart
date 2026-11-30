@@ -110,6 +110,8 @@ class PreferencesService {
   static const _keyAuxModel = 'aux_model';
   static const _keyFallbackModels = 'fallback_models';
   static const _keyVoiceConversationMode = 'voice_conversation_mode';
+  static const _keyMountSharedStorage = 'mount_shared_storage';
+  static const _keyQuickPromptTemplates = 'quick_prompt_templates';
   static const _keyDualPaneSidebarWidth = 'dual_pane_sidebar_width';
   static const _keyTerminalFontSize = 'terminal_font_size';
   static const _keyAllowAccessibilityUi = 'allow_accessibility_ui';
@@ -1344,6 +1346,44 @@ class PreferencesService {
 
   set voiceConversationMode(bool v) {
     if (_initialized) _prefs.setBool(_keyVoiceConversationMode, v);
+  }
+
+  /// Opt-in mounting of Android shared storage (`/sdcard`) into PRoot.
+  /// Strictly off by default so agent bash cannot touch shared storage unless
+  /// the user explicitly turns it on in Settings and grants OS permission.
+  bool get mountSharedStorage => _initialized
+      ? (_prefs.getBool(_keyMountSharedStorage) ?? false)
+      : false;
+
+  set mountSharedStorage(bool v) {
+    if (_initialized) _prefs.setBool(_keyMountSharedStorage, v);
+  }
+
+  static const List<String> defaultQuickPromptTemplates = [
+    '请用要点总结上面的内容',
+    '检查当前工作区的 git diff 并指出潜在问题',
+    '翻译成自然地道的英文：',
+    '查看我今天的日程并整理待办优先级',
+  ];
+
+  /// User-editable quick prompt snippets appended to the chat composer (never
+  /// auto-submitted so the user can review or add context first).
+  List<String> get quickPromptTemplates {
+    if (!_initialized) return defaultQuickPromptTemplates;
+    final stored = _prefs.getStringList(_keyQuickPromptTemplates);
+    if (stored == null) return defaultQuickPromptTemplates;
+    return List.unmodifiable(
+      stored.map((e) => e.trim()).where((e) => e.isNotEmpty),
+    );
+  }
+
+  set quickPromptTemplates(List<String> templates) {
+    if (!_initialized) return;
+    final cleaned = templates
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    _prefs.setStringList(_keyQuickPromptTemplates, cleaned);
   }
 
   static String normalizeToolApprovalPolicy(String? value) {

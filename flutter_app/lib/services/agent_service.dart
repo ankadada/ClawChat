@@ -53,12 +53,14 @@ class AgentToolDone extends AgentEvent {
   final String output;
   final bool isError;
   final Map<String, dynamic> metadata;
+  final int? durationMs;
   AgentToolDone(
     this.toolUseId,
     this.output, {
     required this.operationId,
     this.isError = false,
     this.metadata = const {},
+    this.durationMs,
   });
 }
 
@@ -351,6 +353,7 @@ class AgentService {
           operationId: operationId,
         );
 
+        final toolStopwatch = Stopwatch()..start();
         final outcome = await _executeSingleTool(
           toolName: call.name,
           arguments: repairedInput,
@@ -361,6 +364,7 @@ class AgentService {
           runTaintSet: runTaintSet,
           envVars: envVars,
         );
+        toolStopwatch.stop();
 
         if (isUntrustedResultTool(call.name) ||
             outcome.payload.metadata['trust'] == ToolResultTrust.untrusted) {
@@ -376,6 +380,7 @@ class AgentService {
           operationId: operationId,
           isError: outcome.isError,
           metadata: outcome.payload.metadata,
+          durationMs: toolStopwatch.elapsedMilliseconds,
         );
 
         toolResultBlocks.add(
