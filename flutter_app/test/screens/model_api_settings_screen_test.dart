@@ -136,4 +136,104 @@ void main() {
     ]);
     expect(prefs.ttsModel, 'qwen/qwen-audio-3.1-tts-plus');
   });
+
+  testWidgets(
+      'aux model and fallback models support searchable picker dialogs, clear buttons, and toggle chips',
+      (tester) async {
+    await prefs.setProfiles([
+      ProviderProfile(
+        id: 'byok',
+        name: 'BYOK',
+        apiFormat: ProviderProfile.openaiFormat,
+        apiKey: 'sk-byok',
+        baseUrl: 'https://proxy.example/v1',
+        model: 'byok-openai/gpt-5',
+        savedModels: const [
+          'byok-openai/gpt-5',
+          'byok-openai-codex/gpt-6.1-terra',
+        ],
+        maxTokens: 8192,
+        thinkingBudget: 0,
+        temperature: 0.7,
+      ),
+    ]);
+    prefs.activeProfileId = 'byok';
+
+    await tester.pumpWidget(MaterialApp(
+      home: MediaQuery(
+        data: const MediaQueryData(
+          size: Size(353, 792),
+          textScaler: TextScaler.linear(1.3),
+        ),
+        child: ModelApiSettingsScreen(
+          modelFetcher: ({
+            required String apiFormat,
+            required String apiKey,
+            String? baseUrl,
+          }) async =>
+              const [
+            'byok-openai/gpt-5',
+            'byok-openai/gpt-5-mini',
+            'byok-openai-codex/gpt-6.1-terra',
+          ],
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    final auxPicker = find.byKey(const ValueKey('aux-model-picker-button'));
+    await tester.scrollUntilVisible(
+      auxPicker,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+
+    // 1) Pick auxiliary model via searchable dialog (1-tap select).
+    await tester.tap(auxPicker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('byok-openai-codex/gpt-6.1-terra').last);
+    await tester.pumpAndSettle();
+    expect(prefs.auxModel, 'byok-openai-codex/gpt-6.1-terra');
+
+    // Clear auxiliary model via clear button.
+    await tester.tap(find.byKey(const ValueKey('aux-model-clear-button')));
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    expect(prefs.auxModel, isNull);
+
+    // 2) Pick fallback models via multi-select dialog.
+    final fallbackPicker =
+        find.byKey(const ValueKey('fallback-models-picker-button'));
+    await tester.scrollUntilVisible(
+      fallbackPicker,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(fallbackPicker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('byok-openai-codex/gpt-6.1-terra').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('multi-model-confirm-button')));
+    await tester.pumpAndSettle();
+    expect(prefs.fallbackModels, ['byok-openai-codex/gpt-6.1-terra']);
+
+    // FilterChip reflects selected state and toggles removal cleanly.
+    final chip = find.widgetWithText(
+      FilterChip,
+      'byok-openai-codex/gpt-6.1-terra',
+    );
+    await tester.scrollUntilVisible(
+      chip,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(tester.widget<FilterChip>(chip).selected, isTrue);
+    await tester.tap(chip);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    expect(prefs.fallbackModels, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
 }

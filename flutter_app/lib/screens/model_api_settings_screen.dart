@@ -1653,14 +1653,100 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
     ]);
   }
 
-  Widget _auxAndFallbackModelsSettings(ThemeData theme) {
-    final quickModels = <String>{
+  List<String> _allCandidateModels() {
+    return ProviderProfile.normalizeSavedModels([
       ..._savedModels,
       ..._availableModels,
-    }
-        .where((m) => m.trim().isNotEmpty && m.trim() != _modelController.text.trim())
-        .take(6)
+      _modelController.text.trim(),
+      for (final p in _profiles) ...p.selectableModels,
+    ]);
+  }
+
+  List<String> _parseFallbackModelsText() {
+    return _fallbackModelsController.text
+        .split(RegExp(r'[\n,，]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
         .toList();
+  }
+
+  Future<void> _openAuxModelPicker() async {
+    final current = _auxModelController.text.trim();
+    final result = await showDialog<List<String>>(
+      context: context,
+      builder: (_) => _MultiModelPickerDialog(
+        title: '选择辅助模型（自动标题）',
+        singleSelect: true,
+        allowEmpty: true,
+        initialSelected: current.isEmpty ? const [] : [current],
+        initialAvailable: _allCandidateModels(),
+        apiFormat: _apiFormat,
+        apiKey: _apiKeyController.text.trim(),
+        baseUrl: _baseUrlController.text.trim(),
+        modelFetcher: widget.modelFetcher ?? LlmService.fetchModels,
+        onCatalogFetched: (catalog) {
+          if (mounted && catalog.isNotEmpty) {
+            setState(() => _availableModels = catalog);
+          }
+        },
+      ),
+    );
+    if (result == null || !mounted) return;
+    setState(() {
+      _auxModelController.text = result.isEmpty ? '' : result.first.trim();
+    });
+    _scheduleSave();
+    await _flushSave();
+  }
+
+  Future<void> _openFallbackModelsPicker() async {
+    final current = _parseFallbackModelsText();
+    final result = await showDialog<List<String>>(
+      context: context,
+      builder: (_) => _MultiModelPickerDialog(
+        title: '选择备用模型（按顺序回退）',
+        singleSelect: false,
+        allowEmpty: true,
+        initialSelected: current,
+        initialAvailable: _allCandidateModels(),
+        apiFormat: _apiFormat,
+        apiKey: _apiKeyController.text.trim(),
+        baseUrl: _baseUrlController.text.trim(),
+        modelFetcher: widget.modelFetcher ?? LlmService.fetchModels,
+        onCatalogFetched: (catalog) {
+          if (mounted && catalog.isNotEmpty) {
+            setState(() => _availableModels = catalog);
+          }
+        },
+      ),
+    );
+    if (result == null || !mounted) return;
+    final normalized = ProviderProfile.normalizeSavedModels(result);
+    setState(() {
+      _fallbackModelsController.text = normalized.join(', ');
+    });
+    _scheduleSave();
+    await _flushSave();
+  }
+
+  Widget _auxAndFallbackModelsSettings(ThemeData theme) {
+    final currentAux = _auxModelController.text.trim();
+    final currentFallbacks = _parseFallbackModelsText();
+    final fallbackSet = currentFallbacks.toSet();
+    final activeMain = _modelController.text.trim();
+    final savedPool = ProviderProfile.normalizeSavedModels([
+      ..._savedModels,
+      if (activeMain.isNotEmpty) activeMain,
+    ]);
+
+    final auxQuickModels = <String>{
+      if (currentAux.isNotEmpty) currentAux,
+      ...savedPool,
+    }.take(6).toList();
+    final fallbackQuickModels = <String>{
+      ...currentFallbacks,
+      ...savedPool.where((m) => m != activeMain),
+    }.take(6).toList();
 
     return KeyedSubtree(
       key: const ValueKey('aux-fallback-models-card'),
@@ -1671,56 +1757,133 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
           child: TextField(
             key: const ValueKey('aux-model-field'),
             controller: _auxModelController,
-            onChanged: (_) => _scheduleSave(),
-            decoration: const InputDecoration(
+            onChanged: (_) {
+              setState(() {});
+              _scheduleSave();
+            },
+            decoration: InputDecoration(
               labelText: '辅助模型（自动标题，可选）',
-              hintText: '例如 claude-3-5-haiku 或 gpt-4o-mini',
+              hintText: '点右侧选择，或手输模型 ID',
               helperText: '首轮回复后自动生成简短会话标题，不会覆盖你手动重命名的标题',
               helperMaxLines: 2,
+              suffixIcon: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (currentAux.isNotEmpty)
+                    IconButton(
+                      key: const ValueKey('aux-model-clear-button'),
+                      tooltip: '清空辅助模型',
+                      icon: const Icon(Icons.close_rounded, size: 18),
+                      onPressed: () {
+                        setState(() => _auxModelController.clear());
+                        _scheduleSave();
+                      },
+                    ),
+                  IconButton(
+                    key: const ValueKey('aux-model-picker-button'),
+                    tooltip: '从模型列表选择',
+                    icon: const Icon(Icons.list_alt_rounded, size: 20),
+                    onPressed: _openAuxModelPicker,
+                  ),
+                ],
+              ),
             ),
           ),
         ),
+        if (auxQuickModels.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+            child: Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final model in auxQuickModels)
+                  ChoiceChip(
+                    visualDensity: VisualDensity.compact,
+                    label: Text(
+                      model,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    selected: currentAux == model,
+                    onSelected: (selected) {
+                      setState(() {
+                        _auxModelController.text = selected ? model : '';
+                      });
+                      _scheduleSave();
+                    },
+                  ),
+              ],
+            ),
+          ),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
           child: TextField(
             key: const ValueKey('fallback-models-field'),
             controller: _fallbackModelsController,
-            onChanged: (_) => _scheduleSave(),
+            onChanged: (_) {
+              setState(() {});
+              _scheduleSave();
+            },
             maxLines: 2,
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               labelText: '备用模型列表（逗号分隔，可选）',
-              hintText: '例如 gpt-4o-mini, deepseek-chat',
+              hintText: '点右侧多选，或用逗号分隔输入',
               helperText: '主模型遇限流 (429)、超时或服务端异常 (5xx) 时按顺序自动切换继续',
               helperMaxLines: 2,
+              suffixIcon: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (currentFallbacks.isNotEmpty)
+                    IconButton(
+                      key: const ValueKey('fallback-models-clear-button'),
+                      tooltip: '清空备用模型',
+                      icon: const Icon(Icons.close_rounded, size: 18),
+                      onPressed: () {
+                        setState(() => _fallbackModelsController.clear());
+                        _scheduleSave();
+                      },
+                    ),
+                  IconButton(
+                    key: const ValueKey('fallback-models-picker-button'),
+                    tooltip: '多选备用模型',
+                    icon: const Icon(Icons.checklist_rounded, size: 20),
+                    onPressed: _openFallbackModelsPicker,
+                  ),
+                ],
+              ),
             ),
           ),
         ),
-        if (quickModels.isNotEmpty)
+        if (fallbackQuickModels.isNotEmpty)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
             child: Wrap(
               spacing: 6,
               runSpacing: 6,
               children: [
-                for (final model in quickModels)
-                  ActionChip(
+                for (final model in fallbackQuickModels)
+                  FilterChip(
                     visualDensity: VisualDensity.compact,
+                    selected: fallbackSet.contains(model),
                     label: Text(
-                      '+ $model',
+                      model,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontSize: 11.5),
                     ),
-                    onPressed: () {
-                      final existing = _fallbackModelsController.text
-                          .split(RegExp(r'[\n,，]+'))
-                          .map((e) => e.trim())
-                          .where((e) => e.isNotEmpty)
-                          .toList();
-                      if (!existing.contains(model)) {
-                        existing.add(model);
-                        _fallbackModelsController.text = existing.join(', ');
-                        _scheduleSave();
-                        setState(() {});
+                    onSelected: (selected) {
+                      final updated = List<String>.from(currentFallbacks);
+                      if (selected) {
+                        if (!updated.contains(model)) updated.add(model);
+                      } else {
+                        updated.remove(model);
                       }
+                      setState(() {
+                        _fallbackModelsController.text = updated.join(', ');
+                      });
+                      _scheduleSave();
                     },
                   ),
               ],
@@ -1890,6 +2053,9 @@ class _MultiModelPickerDialog extends StatefulWidget {
     required this.baseUrl,
     required this.modelFetcher,
     required this.onCatalogFetched,
+    this.title = '选择该代理下的模型',
+    this.singleSelect = false,
+    this.allowEmpty = false,
   });
 
   final List<String> initialSelected;
@@ -1899,6 +2065,9 @@ class _MultiModelPickerDialog extends StatefulWidget {
   final String baseUrl;
   final ModelListFetcher modelFetcher;
   final ValueChanged<List<String>> onCatalogFetched;
+  final String title;
+  final bool singleSelect;
+  final bool allowEmpty;
 
   @override
   State<_MultiModelPickerDialog> createState() =>
@@ -1966,6 +2135,10 @@ class _MultiModelPickerDialogState extends State<_MultiModelPickerDialog> {
   }
 
   void _toggleModel(String model) {
+    if (widget.singleSelect) {
+      Navigator.pop(context, [model]);
+      return;
+    }
     setState(() {
       if (_selectedSet.contains(model)) {
         _selectedSet.remove(model);
@@ -1980,6 +2153,10 @@ class _MultiModelPickerDialogState extends State<_MultiModelPickerDialog> {
   void _addCustomModel() {
     final id = _customController.text.trim();
     if (id.isEmpty) return;
+    if (widget.singleSelect) {
+      Navigator.pop(context, [id]);
+      return;
+    }
     setState(() {
       if (_selectedSet.add(id)) {
         _selectedOrder.add(id);
@@ -2005,9 +2182,9 @@ class _MultiModelPickerDialogState extends State<_MultiModelPickerDialog> {
     return AlertDialog(
       title: Row(
         children: [
-          const Expanded(
+          Expanded(
             child: Text(
-              '选择该代理下的模型',
+              widget.title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
             ),
@@ -2097,6 +2274,31 @@ class _MultiModelPickerDialogState extends State<_MultiModelPickerDialog> {
                       itemBuilder: (_, index) {
                         final model = filtered[index];
                         final checked = _selectedSet.contains(model);
+                        if (widget.singleSelect) {
+                          return ListTile(
+                            dense: true,
+                            contentPadding:
+                                const EdgeInsets.symmetric(horizontal: 6),
+                            leading: Icon(
+                              checked
+                                  ? Icons.radio_button_checked_rounded
+                                  : Icons.radio_button_unchecked_rounded,
+                              size: 20,
+                              color: checked
+                                  ? Theme.of(context).colorScheme.primary
+                                  : Theme.of(context)
+                                      .colorScheme
+                                      .onSurfaceVariant,
+                            ),
+                            title: Text(
+                              model,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                            onTap: () => _toggleModel(model),
+                          );
+                        }
                         return CheckboxListTile(
                           dense: true,
                           contentPadding:
@@ -2118,17 +2320,24 @@ class _MultiModelPickerDialogState extends State<_MultiModelPickerDialog> {
         ),
       ),
       actions: [
+        if (widget.singleSelect && widget.allowEmpty && _selectedOrder.isNotEmpty)
+          TextButton(
+            key: const ValueKey('multi-model-clear-button'),
+            onPressed: () => Navigator.pop(context, const <String>[]),
+            child: const Text('清空'),
+          ),
         TextButton(
           onPressed: () => Navigator.pop(context),
           child: const Text(AppStrings.cancel),
         ),
-        FilledButton(
-          key: const ValueKey('multi-model-confirm-button'),
-          onPressed: _selectedOrder.isEmpty
-              ? null
-              : () => Navigator.pop(context, _selectedOrder),
-          child: Text('确定（已选 ${_selectedOrder.length}）'),
-        ),
+        if (!widget.singleSelect)
+          FilledButton(
+            key: const ValueKey('multi-model-confirm-button'),
+            onPressed: (!widget.allowEmpty && _selectedOrder.isEmpty)
+                ? null
+                : () => Navigator.pop(context, _selectedOrder),
+            child: Text('确定（已选 ${_selectedOrder.length}）'),
+          ),
       ],
     );
   }
