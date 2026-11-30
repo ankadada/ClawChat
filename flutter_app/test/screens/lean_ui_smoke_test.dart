@@ -1312,11 +1312,17 @@ void main() {
         .clearSnackBars();
     await tester.pumpAndSettle();
 
-    // Capsule keeps TextField generously wide on 353dp screen (no 3-icon squeeze).
-    final textFieldSize = tester.getSize(find.byType(TextField).last);
-    expect(textFieldSize.width, greaterThanOrEqualTo(200));
-    expect(find.byKey(const ValueKey('composer-attach-button')), findsOneWidget);
-    expect(find.byKey(const ValueKey('composer-voice-button')), findsOneWidget);
+    // Capsule keeps TextField generously wide and dead-center vertically aligned
+    // with both + and mic buttons on 353dp screens.
+    final textFieldRect = tester.getRect(find.byType(TextField).last);
+    final attachRect =
+        tester.getRect(find.byKey(const ValueKey('composer-attach-button')));
+    final voiceRect =
+        tester.getRect(find.byKey(const ValueKey('composer-voice-button')));
+    expect(textFieldRect.width, greaterThanOrEqualTo(200));
+    expect((attachRect.center.dy - textFieldRect.center.dy).abs(), lessThanOrEqualTo(1.0));
+    expect((voiceRect.center.dy - textFieldRect.center.dy).abs(), lessThanOrEqualTo(1.0));
+    expect((attachRect.center.dy - voiceRect.center.dy).abs(), lessThanOrEqualTo(0.5));
     expect(find.byKey(const ValueKey('composer-send-button')), findsNothing);
     expect(find.byKey(const ValueKey('composer-templates-button')), findsNothing);
 

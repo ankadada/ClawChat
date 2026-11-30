@@ -742,122 +742,141 @@ class _ChatScreenState extends State<ChatScreen> {
               ),
             ),
             actions: [
-              IconButton(
-                key: const ValueKey('chat-voice-conversation-toggle'),
-                tooltip: provider.voiceConversationMode
-                    ? '关闭语音对话模式'
-                    : '开启语音对话模式（识别自动发送并离线朗读）',
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                onPressed: () {
-                  final next = !provider.voiceConversationMode;
-                  provider.setVoiceConversationMode(next);
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        next
-                            ? '已开启语音对话模式：语音自动发送，回复离线朗读'
-                            : '已关闭语音对话模式',
+              SizedBox(
+                width: 38,
+                height: 40,
+                child: IconButton(
+                  key: const ValueKey('chat-voice-conversation-toggle'),
+                  tooltip: provider.voiceConversationMode
+                      ? '关闭语音对话模式'
+                      : '开启语音对话模式（识别自动发送并离线朗读）',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(width: 38, height: 40),
+                  onPressed: () {
+                    final next = !provider.voiceConversationMode;
+                    provider.setVoiceConversationMode(next);
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          next
+                              ? '已开启语音对话模式：语音自动发送，回复离线朗读'
+                              : '已关闭语音对话模式',
+                        ),
+                        duration: const Duration(seconds: 2),
                       ),
-                      duration: const Duration(seconds: 2),
-                    ),
-                  );
-                },
-                icon: Icon(
-                  provider.voiceConversationMode
-                      ? Icons.record_voice_over_rounded
-                      : Icons.record_voice_over_outlined,
-                  size: 20,
-                  color: provider.voiceConversationMode ? cs.primary : null,
+                    );
+                  },
+                  icon: Icon(
+                    provider.voiceConversationMode
+                        ? Icons.record_voice_over_rounded
+                        : Icons.record_voice_over_outlined,
+                    size: 20,
+                    color: provider.voiceConversationMode ? cs.primary : null,
+                  ),
                 ),
               ),
               if (browser.hasSession)
-                IconButton(
-                  tooltip: browser.isLoading ? '浏览器加载中' : '查看内置浏览器',
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                  onPressed: () {
-                    Navigator.push(
-                      context,
-                      MaterialPageRoute(builder: (_) => const BrowserScreen()),
-                    );
-                  },
-                  icon: Badge(
-                    smallSize: 8,
-                    backgroundColor: browser.isLoading
-                        ? AppColors.statusAmber
-                        : cs.primary,
-                    child: Icon(
-                      Icons.public_rounded,
-                      size: 20,
-                      color: cs.primary,
+                SizedBox(
+                  width: 38,
+                  height: 40,
+                  child: IconButton(
+                    tooltip: browser.isLoading ? '浏览器加载中' : '查看内置浏览器',
+                    padding: EdgeInsets.zero,
+                    constraints:
+                        const BoxConstraints.tightFor(width: 38, height: 40),
+                    onPressed: () {
+                      Navigator.push(
+                        context,
+                        MaterialPageRoute(builder: (_) => const BrowserScreen()),
+                      );
+                    },
+                    icon: Badge(
+                      smallSize: 8,
+                      backgroundColor: browser.isLoading
+                          ? AppColors.statusAmber
+                          : cs.primary,
+                      child: Icon(
+                        Icons.public_rounded,
+                        size: 20,
+                        color: cs.primary,
+                      ),
                     ),
                   ),
                 ),
-              IconButton(
-                tooltip: '新对话',
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                icon: const Icon(Icons.edit_square, size: 20),
-                onPressed: () => provider.createNewSession(),
+              SizedBox(
+                width: 38,
+                height: 40,
+                child: IconButton(
+                  tooltip: '新对话',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(width: 38, height: 40),
+                  icon: const Icon(Icons.edit_square, size: 20),
+                  onPressed: () => provider.createNewSession(),
+                ),
               ),
-              IconButton(
-                tooltip: '设置',
-                visualDensity: VisualDensity.compact,
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                icon: const Icon(Icons.tune_rounded, size: 20),
-                onPressed: () {
-                  Navigator.push(
-                    context,
-                    MaterialPageRoute(builder: (_) => const SettingsScreen()),
-                  );
-                },
+              SizedBox(
+                width: 38,
+                height: 40,
+                child: IconButton(
+                  tooltip: '设置',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(width: 38, height: 40),
+                  icon: const Icon(Icons.tune_rounded, size: 20),
+                  onPressed: () {
+                    Navigator.push(
+                      context,
+                      MaterialPageRoute(builder: (_) => const SettingsScreen()),
+                    );
+                  },
+                ),
               ),
-              PopupMenuButton<String>(
-                key: const ValueKey('chat-more-menu'),
-                tooltip: '更多操作',
-                icon: const Icon(Icons.more_vert_rounded, size: 20),
-                padding: EdgeInsets.zero,
-                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                onSelected: (value) {
-                  if (session == null) return;
-                  if (value == 'outline') {
-                    _openMessageOutlineSheet(provider, session);
-                  } else if (value == 'export_md') {
-                    _exportSessionMarkdown(provider, session);
-                  }
-                },
-                itemBuilder: (_) => [
-                  PopupMenuItem<String>(
-                    key: const ValueKey('chat-menu-outline'),
-                    value: 'outline',
-                    enabled: messages.isNotEmpty,
-                    child: const Row(
-                      children: [
-                        Icon(Icons.format_list_bulleted_rounded, size: 18),
-                        SizedBox(width: 10),
-                        Text('消息目录（楼层速跳）'),
-                      ],
+              SizedBox(
+                width: 38,
+                height: 40,
+                child: PopupMenuButton<String>(
+                  key: const ValueKey('chat-more-menu'),
+                  tooltip: '更多操作',
+                  icon: const Icon(Icons.more_vert_rounded, size: 20),
+                  iconSize: 20,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 38, minHeight: 40),
+                  onSelected: (value) {
+                    if (session == null) return;
+                    if (value == 'outline') {
+                      _openMessageOutlineSheet(provider, session);
+                    } else if (value == 'export_md') {
+                      _exportSessionMarkdown(provider, session);
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    PopupMenuItem<String>(
+                      key: const ValueKey('chat-menu-outline'),
+                      value: 'outline',
+                      enabled: messages.isNotEmpty,
+                      child: const Row(
+                        children: [
+                          Icon(Icons.format_list_bulleted_rounded, size: 18),
+                          SizedBox(width: 10),
+                          Text('消息目录（楼层速跳）'),
+                        ],
+                      ),
                     ),
-                  ),
-                  PopupMenuItem<String>(
-                    key: const ValueKey('chat-menu-export-md'),
-                    value: 'export_md',
-                    enabled: messages.isNotEmpty,
-                    child: const Row(
-                      children: [
-                        Icon(Icons.download_outlined, size: 18),
-                        SizedBox(width: 10),
-                        Text('导出对话 (.md)'),
-                      ],
+                    PopupMenuItem<String>(
+                      key: const ValueKey('chat-menu-export-md'),
+                      value: 'export_md',
+                      enabled: messages.isNotEmpty,
+                      child: const Row(
+                        children: [
+                          Icon(Icons.download_outlined, size: 18),
+                          SizedBox(width: 10),
+                          Text('导出对话 (.md)'),
+                        ],
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
+              const SizedBox(width: 4),
             ],
           ),
           body: Column(
@@ -1335,22 +1354,28 @@ class _ChatScreenState extends State<ChatScreen> {
     final isVoiceActive =
         _recordingVoice || _listeningSystemSpeech || _transcribingVoice;
     final canSendIdle = trimmedInput.isNotEmpty || attachments.isNotEmpty;
+    final isMultiLine = currentText.contains('\n');
 
     final capsuleBg = isDark
         ? cs.surfaceContainerHigh
-        : cs.surfaceContainerHigh.withValues(alpha: 0.65);
+        : cs.surfaceContainerHigh.withValues(alpha: 0.72);
     final capsuleBorder = _inputFocus.hasFocus
         ? cs.primary.withValues(alpha: 0.7)
-        : cs.outlineVariant.withValues(alpha: 0.8);
+        : cs.outlineVariant.withValues(alpha: 0.85);
     final innerBtnBg =
-        isDark ? cs.surfaceContainerHighest : cs.surfaceContainerLowest;
+        isDark ? cs.surfaceContainerHighest : cs.surface;
 
     return SafeArea(
       top: false,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
         decoration: BoxDecoration(
-          color: cs.surface,
+          color: cs.surfaceContainerLowest,
+          border: Border(
+            top: BorderSide(
+              color: cs.outlineVariant.withValues(alpha: 0.55),
+            ),
+          ),
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -1508,18 +1533,21 @@ class _ChatScreenState extends State<ChatScreen> {
             AnimatedContainer(
               key: const ValueKey('composer-capsule'),
               duration: const Duration(milliseconds: 140),
-              padding: const EdgeInsets.fromLTRB(6, 5, 6, 5),
+              constraints: const BoxConstraints(minHeight: 50),
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
               decoration: BoxDecoration(
                 color: capsuleBg,
                 borderRadius: BorderRadius.circular(28),
                 border: Border.all(color: capsuleBorder, width: 1),
               ),
               child: Row(
-                crossAxisAlignment: CrossAxisAlignment.end,
+                crossAxisAlignment: isMultiLine
+                    ? CrossAxisAlignment.end
+                    : CrossAxisAlignment.center,
                 children: [
                   SizedBox(
-                    width: 36,
-                    height: 36,
+                    width: 38,
+                    height: 38,
                     child: Material(
                       color: innerBtnBg,
                       shape: const CircleBorder(),
@@ -1528,6 +1556,8 @@ class _ChatScreenState extends State<ChatScreen> {
                         key: const ValueKey('composer-attach-button'),
                         tooltip: '添加附件',
                         padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints.tightFor(width: 38, height: 38),
                         icon: Icon(
                           Icons.add_rounded,
                           size: 20,
@@ -1548,7 +1578,18 @@ class _ChatScreenState extends State<ChatScreen> {
                         focusNode: _inputFocus,
                         minLines: 1,
                         maxLines: 5,
+                        textAlignVertical: TextAlignVertical.center,
                         textInputAction: TextInputAction.newline,
+                        strutStyle: const StrutStyle(
+                          fontSize: 15,
+                          height: 1.3,
+                          forceStrutHeight: true,
+                        ),
+                        style: TextStyle(
+                          fontSize: 15,
+                          height: 1.3,
+                          color: cs.onSurface,
+                        ),
                         onChanged: (value) {
                           final sid = provider.currentSessionId;
                           if (sid != null) {
@@ -1556,7 +1597,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           }
                         },
                         decoration: InputDecoration(
-                          isDense: true,
+                          isCollapsed: true,
                           filled: false,
                           hintText: _recordingVoice
                               ? '正在录音，点击停止...'
@@ -1569,12 +1610,14 @@ class _ChatScreenState extends State<ChatScreen> {
                                           : '给 Agent 下达任务...'))),
                           hintMaxLines: 1,
                           hintStyle: TextStyle(
+                            fontSize: 15,
+                            height: 1.3,
                             color: cs.onSurfaceVariant.withValues(alpha: 0.78),
                             overflow: TextOverflow.ellipsis,
                           ),
                           contentPadding: const EdgeInsets.symmetric(
                             horizontal: 10,
-                            vertical: 8,
+                            vertical: 9,
                           ),
                           border: InputBorder.none,
                           enabledBorder: InputBorder.none,
@@ -1585,12 +1628,14 @@ class _ChatScreenState extends State<ChatScreen> {
                   ),
                   if (provider.isRunning && trimmedInput.isNotEmpty) ...[
                     SizedBox(
-                      width: 36,
-                      height: 36,
+                      width: 38,
+                      height: 38,
                       child: IconButton.filledTonal(
                         key: const ValueKey('composer-queue-send-button'),
                         tooltip: '排队发送',
                         padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints.tightFor(width: 38, height: 38),
                         icon: const Icon(Icons.schedule_send_rounded, size: 18),
                         onPressed: () => _send(provider),
                       ),
@@ -1599,8 +1644,8 @@ class _ChatScreenState extends State<ChatScreen> {
                   ],
                   if (isVoiceActive)
                     SizedBox(
-                      width: 36,
-                      height: 36,
+                      width: 38,
+                      height: 38,
                       child: Material(
                         color: (_recordingVoice || _listeningSystemSpeech)
                             ? AppColors.statusRed.withValues(alpha: 0.14)
@@ -1615,6 +1660,10 @@ class _ChatScreenState extends State<ChatScreen> {
                                   ? '结束系统语音识别'
                                   : '正在转写...'),
                           padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 38,
+                            height: 38,
+                          ),
                           icon: _transcribingVoice
                               ? SizedBox(
                                   width: 16,
@@ -1637,11 +1686,13 @@ class _ChatScreenState extends State<ChatScreen> {
                     )
                   else if (provider.isRunning)
                     SizedBox(
-                      width: 36,
-                      height: 36,
+                      width: 38,
+                      height: 38,
                       child: IconButton.filled(
                         tooltip: '停止',
                         padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints.tightFor(width: 38, height: 38),
                         style: IconButton.styleFrom(
                           backgroundColor: AppColors.statusRed,
                           foregroundColor: Colors.white,
@@ -1652,20 +1703,22 @@ class _ChatScreenState extends State<ChatScreen> {
                     )
                   else if (canSendIdle)
                     SizedBox(
-                      width: 36,
-                      height: 36,
+                      width: 38,
+                      height: 38,
                       child: IconButton.filled(
                         key: const ValueKey('composer-send-button'),
                         tooltip: '发送',
                         padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints.tightFor(width: 38, height: 38),
                         icon: const Icon(Icons.arrow_upward_rounded, size: 20),
                         onPressed: () => _send(provider),
                       ),
                     )
                   else
                     SizedBox(
-                      width: 36,
-                      height: 36,
+                      width: 38,
+                      height: 38,
                       child: Material(
                         color: innerBtnBg,
                         shape: const CircleBorder(),
@@ -1674,6 +1727,10 @@ class _ChatScreenState extends State<ChatScreen> {
                           key: const ValueKey('composer-voice-button'),
                           tooltip: hasStt ? '语音输入（STT 模型转写）' : '语音输入',
                           padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints.tightFor(
+                            width: 38,
+                            height: 38,
+                          ),
                           icon: Icon(
                             Icons.mic_none_rounded,
                             size: 20,
