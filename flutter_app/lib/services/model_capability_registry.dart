@@ -316,6 +316,12 @@ class CapabilityRegistry {
 
   int? _maxContextTokensForModel(String modelId) {
     final model = modelId.toLowerCase();
+    if (model.contains('1m') ||
+        model.contains('gemini-2.5') ||
+        model.contains('gemini-2.0')) {
+      return 1000000;
+    }
+    if (model.contains('400k')) return 400000;
     if (model.contains('200k') || model.startsWith('claude-')) return 200000;
     if (model.contains('128k')) return 128000;
     if (model.contains('64k')) return 65536;

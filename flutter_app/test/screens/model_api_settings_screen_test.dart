@@ -236,4 +236,118 @@ void main() {
     expect(prefs.fallbackModels, isEmpty);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'generation & context cards configure thinking chips, maxTokens, 32K..1M context budgets & smart temperature',
+      (tester) async {
+    await prefs.setProfiles([
+      ProviderProfile(
+        id: 'std',
+        name: '标准代理',
+        apiFormat: ProviderProfile.openaiFormat,
+        apiKey: 'sk-std',
+        baseUrl: 'https://proxy.example/v1',
+        model: 'deepseek-chat',
+        maxTokens: 8192,
+        thinkingBudget: 0,
+        temperature: 0.7,
+      ),
+      ProviderProfile(
+        id: 'claude-native',
+        name: 'Claude',
+        apiFormat: ProviderProfile.anthropicFormat,
+        apiKey: 'sk-ant',
+        baseUrl: 'https://api.anthropic.com',
+        model: 'claude-sonnet-4-20250514',
+        maxTokens: 8192,
+        thinkingBudget: 20000,
+        temperature: 0.7,
+      ),
+    ]);
+    prefs.activeProfileId = 'std';
+
+    await tester.pumpWidget(const MaterialApp(
+      home: MediaQuery(
+        data: MediaQueryData(
+          size: Size(353, 792),
+          textScaler: TextScaler.linear(1.3),
+        ),
+        child: ModelApiSettingsScreen(),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    // 1) Thinking chip updates profile thinkingBudget and shows OpenAI reasoning_effort mapping.
+    final thinkHigh = find.byKey(const ValueKey('thinking-chip-20000'));
+    await tester.scrollUntilVisible(
+      thinkHigh,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(thinkHigh);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('reasoning_effort = "high"'), findsOneWidget);
+
+    // 2) Max output tokens chip updates profile.maxTokens.
+    final max32k = find.byKey(const ValueKey('max-tokens-chip-32768'));
+    await tester.scrollUntilVisible(
+      max32k,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(max32k);
+    await tester.pumpAndSettle();
+
+    // 3) Temperature quick preset works on standard non-reasoning chat model.
+    final temp03 = find.byKey(const ValueKey('temp-preset-0.3'));
+    await tester.scrollUntilVisible(
+      temp03,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(temp03);
+    await tester.pumpAndSettle();
+
+    // 4) Context budget supports 128K / 400K / 1M cleanly.
+    final ctx400k = find.byKey(const ValueKey('context-budget-chip-400000'));
+    await tester.scrollUntilVisible(
+      ctx400k,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.tap(ctx400k);
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+
+    expect(prefs.activeProfile.thinkingBudget, 20000);
+    expect(prefs.activeProfile.maxTokens, 32768);
+    expect(prefs.activeProfile.temperature, closeTo(0.3, 0.01));
+    expect(prefs.contextTokenBudget, 400000);
+    expect(tester.takeException(), isNull);
+
+    // 5) Anthropic profile with thinking enabled shows smart temperature auto notice.
+    await tester.pumpWidget(const MaterialApp(
+      home: MediaQuery(
+        data: MediaQueryData(
+          size: Size(353, 792),
+          textScaler: TextScaler.linear(1.3),
+        ),
+        child: ModelApiSettingsScreen(
+          key: ValueKey('claude-view'),
+          initialProfileId: 'claude-native',
+        ),
+      ),
+    ));
+    await tester.pumpAndSettle();
+
+    final autoNotice = find.byKey(const ValueKey('temperature-auto-notice'));
+    await tester.scrollUntilVisible(
+      autoNotice,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(autoNotice, findsOneWidget);
+    expect(find.textContaining('Anthropic 协议要求由模型固定温度'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 }

@@ -126,12 +126,16 @@ class CodexCliService {
         .replaceAll('\t', r'\t');
   }
 
-  static String? _reasoningEffortForBudget(int thinkingBudget) {
+  static String? reasoningEffortForBudget(int thinkingBudget) {
     if (thinkingBudget <= 0) return null;
     if (thinkingBudget <= 4096) return 'low';
     if (thinkingBudget <= 12000) return 'medium';
-    return 'high';
+    if (thinkingBudget <= 24000) return 'high';
+    return 'xhigh';
   }
+
+  static String? _reasoningEffortForBudget(int thinkingBudget) =>
+      reasoningEffortForBudget(thinkingBudget);
 
   /// Generates ClawChat's managed `config.toml` for the official Codex CLI.
   ///

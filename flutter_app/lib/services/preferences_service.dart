@@ -142,7 +142,17 @@ class PreferencesService {
   static const int maxAgentMaxIterations = 99;
   static const int defaultMaxConcurrentAgents = 3;
   static const int maxMaxConcurrentAgents = 5;
-  static const _validContextTokenBudgets = [32768, 65536, 200000];
+  static const validContextTokenBudgets = [
+    32768,
+    65536,
+    131072,
+    200000,
+    400000,
+    1000000,
+  ];
+  static const validMaxOutputTokens = [4096, 8192, 16384, 32768, 65536];
+  static const validThinkingBudgets = [0, 4096, 10000, 20000, 32000];
+  static const _validContextTokenBudgets = validContextTokenBudgets;
 
   static const _secureStorage = FlutterSecureStorage(
     aOptions: AndroidOptions(encryptedSharedPreferences: true),

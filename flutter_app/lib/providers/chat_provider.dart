@@ -656,6 +656,18 @@ class ChatProvider extends ChangeNotifier {
   List<ProviderProfile> get profiles => _prefs.profiles;
   ProviderProfile get activeProfile => _prefs.activeProfile;
   bool get hasConfiguredApiKey => _prefs.activeProfile.apiKey.trim().isNotEmpty;
+  int get activeThinkingBudget => _prefs.activeProfile.thinkingBudget;
+
+  Future<void> setActiveThinkingBudget(int budget) async {
+    final normalized = PreferencesService.validThinkingBudgets.contains(budget)
+        ? budget
+        : 0;
+    if (_prefs.activeProfile.thinkingBudget == normalized) return;
+    await _prefs.updateActiveProfile(
+      _prefs.activeProfile.copyWith(thinkingBudget: normalized),
+    );
+    _safeNotify();
+  }
 
   String get currentModelLabel {
     final session = currentSession;

@@ -271,7 +271,9 @@ void main() {
 
     await expectNormalized(4096, 32768);
     await expectNormalized(33333, 32768);
-    await expectNormalized(100000, 65536);
+    await expectNormalized(100000, 131072);
+    await expectNormalized(360000, 400000);
+    await expectNormalized(950000, 1000000);
   });
 
   test('context token budget migration is idempotent after normalization',
@@ -317,9 +319,9 @@ void main() {
       'contextTokenBudget': 100000,
     });
 
-    expect(service.contextTokenBudget, 65536);
+    expect(service.contextTokenBudget, 131072);
     final prefs = await SharedPreferences.getInstance();
-    expect(prefs.getInt('context_token_budget'), 65536);
+    expect(prefs.getInt('context_token_budget'), 131072);
   });
 
   test('delegates API getters and setters to the active profile', () async {

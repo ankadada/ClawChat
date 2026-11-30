@@ -458,6 +458,17 @@ class LlmService {
   final LlmTimeoutScheduler _timeoutScheduler;
   final CapabilityRegistry _capabilityRegistry;
   bool _disposed = false;
+  bool _reasoningEffortUnsupported = false;
+  bool _temperatureUnsupported = false;
+
+  /// Maps a numeric [thinkingBudget] (0, 4096, 10000, 20000, 32000) to the
+  /// standard OpenAI Chat Completions `reasoning_effort` value.
+  static String? openAIReasoningEffortForBudget(int thinkingBudget) {
+    if (thinkingBudget <= 0) return null;
+    if (thinkingBudget <= 4096) return 'low';
+    if (thinkingBudget <= 12000) return 'medium';
+    return 'high';
+  }
 
   static const _allowedApiHosts = {
     'api.anthropic.com',
@@ -1927,7 +1938,9 @@ class LlmService {
       );
       if (response.statusCode == 400 &&
           (_tryTokenKeyFallback(response.body) ||
-              _tryReasoningContentFallback(response.body))) {
+              _tryReasoningContentFallback(response.body) ||
+              _tryReasoningEffortFallback(response.body) ||
+              _tryTemperatureFallback(response.body))) {
         final retryBody =
             _buildOpenAIBody(system, messages, tools, stream: false);
         final retryResponse = await _postJson(
@@ -2010,7 +2023,9 @@ class LlmService {
             return retryResp;
           }
           if (_tryTokenKeyFallback(errorBody) ||
-              _tryReasoningContentFallback(errorBody)) {
+              _tryReasoningContentFallback(errorBody) ||
+              _tryReasoningEffortFallback(errorBody) ||
+              _tryTemperatureFallback(errorBody)) {
             body = _buildOpenAIBody(
               system,
               messages,
@@ -2294,6 +2309,9 @@ class LlmService {
     ));
     final thinkingEnabled = config.thinkingBudget > 0 &&
         resolvedModelProfile.provider.kind == ProviderKind.anthropicCompatible;
+    final reasoningEffort = (!thinkingEnabled && !_reasoningEffortUnsupported)
+        ? openAIReasoningEffortForBudget(config.thinkingBudget)
+        : null;
     final tokenLimitKey = capabilities.tokenLimitParameter.requestKey;
     final body = <String, dynamic>{
       'model': modelIdFromDisplay(config.model),
@@ -2308,7 +2326,8 @@ class LlmService {
     };
     if (config.temperature != null &&
         capabilities.acceptsTemperature &&
-        !thinkingEnabled) {
+        !thinkingEnabled &&
+        !_temperatureUnsupported) {
       body['temperature'] = config.temperature;
     }
     if (capabilities.supportsTools && tools.isNotEmpty) {
@@ -2319,6 +2338,8 @@ class LlmService {
         'type': 'enabled',
         'budget_tokens': config.thinkingBudget,
       };
+    } else if (reasoningEffort != null) {
+      body['reasoning_effort'] = reasoningEffort;
     }
     return body;
   }
@@ -2381,6 +2402,39 @@ class LlmService {
       modelId: modelIdFromDisplay(config.model),
     );
     return true;
+  }
+
+  bool _tryReasoningEffortFallback(String errorBody) {
+    if (_reasoningEffortUnsupported || config.thinkingBudget <= 0) {
+      return false;
+    }
+    final lower = errorBody.toLowerCase();
+    if (!lower.contains('reasoning_effort') &&
+        !(lower.contains('reasoning') &&
+            (lower.contains('unsupported') ||
+                lower.contains('not supported') ||
+                lower.contains('unknown') ||
+                lower.contains('unrecognized') ||
+                lower.contains('extra_forbidden')))) {
+      return false;
+    }
+    _reasoningEffortUnsupported = true;
+    return true;
+  }
+
+  bool _tryTemperatureFallback(String errorBody) {
+    if (_temperatureUnsupported || config.temperature == null) return false;
+    final lower = errorBody.toLowerCase();
+    if (!lower.contains('temperature')) return false;
+    if (lower.contains('unsupported') ||
+        lower.contains('not supported') ||
+        lower.contains('only the default') ||
+        lower.contains('must be 1') ||
+        lower.contains('invalid')) {
+      _temperatureUnsupported = true;
+      return true;
+    }
+    return false;
   }
 
   bool _isReasoningContentUnsupportedError(String lowerErrorBody) {

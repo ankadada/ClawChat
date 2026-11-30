@@ -12,8 +12,11 @@ import '../models/chat_models.dart';
 import '../providers/chat_provider.dart';
 import '../services/browser_service.dart';
 import '../services/chat_export_service.dart';
+import '../services/codex_cli_service.dart';
 import '../services/file_attachment_service.dart';
+import '../services/llm_service.dart';
 import '../services/native_bridge.dart';
+import '../services/preferences_service.dart';
 import '../services/tools/tool_policy.dart';
 import '../widgets/agent_status_bar.dart';
 import '../widgets/claw_brand_mark.dart';
@@ -571,6 +574,104 @@ class _ChatScreenState extends State<ChatScreen> {
                           breakdown: breakdown,
                           auxModel: provider.prefs.auxModel,
                           fallbackModels: provider.prefs.fallbackModels,
+                        ),
+                        const SizedBox(height: 10),
+                        StatefulBuilder(
+                          builder: (sheetCtx, setSheetState) {
+                            final currentBudget = provider.activeThinkingBudget;
+                            final apiFmt = provider.activeProfile.apiFormat;
+                            const options = <(int, String)>[
+                              (0, '关闭'),
+                              (4096, '低'),
+                              (10000, '中'),
+                              (20000, '高'),
+                              (32000, '极高'),
+                            ];
+                            final detail = currentBudget <= 0
+                                ? '默认策略'
+                                : (apiFmt == 'codex_cli'
+                                    ? 'effort: ${CodexCliService.reasoningEffortForBudget(currentBudget)}'
+                                    : (apiFmt == 'anthropic'
+                                        ? 'budget: ${currentBudget ~/ 1000}K'
+                                        : 'effort: ${LlmService.openAIReasoningEffortForBudget(currentBudget)}'));
+                            return Container(
+                              key: const ValueKey('model-picker-thinking-card'),
+                              padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+                              decoration: BoxDecoration(
+                                color: cs.surfaceContainerLowest,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: cs.outlineVariant.withValues(alpha: 0.7),
+                                  width: 0.8,
+                                ),
+                              ),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Icon(
+                                        Icons.psychology_outlined,
+                                        size: 16,
+                                        color: cs.primary,
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        '思考强度',
+                                        style: Theme.of(sheetCtx)
+                                            .textTheme
+                                            .labelMedium
+                                            ?.copyWith(fontWeight: FontWeight.w600),
+                                      ),
+                                      const Spacer(),
+                                      Text(
+                                        detail,
+                                        style: Theme.of(sheetCtx)
+                                            .textTheme
+                                            .labelSmall
+                                            ?.copyWith(
+                                              color: cs.onSurfaceVariant,
+                                            ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 6,
+                                    children: [
+                                      for (final (budget, label) in options)
+                                        ChoiceChip(
+                                          key: ValueKey(
+                                            'model-picker-thinking-$budget',
+                                          ),
+                                          visualDensity: VisualDensity.compact,
+                                          materialTapTargetSize:
+                                              MaterialTapTargetSize.shrinkWrap,
+                                          label: Text(
+                                            label,
+                                            style: const TextStyle(fontSize: 12),
+                                          ),
+                                          selected: currentBudget == budget ||
+                                              (!PreferencesService
+                                                      .validThinkingBudgets
+                                                      .contains(currentBudget) &&
+                                                  budget == 0),
+                                          onSelected: (_) async {
+                                            HapticFeedback.selectionClick();
+                                            await provider
+                                                .setActiveThinkingBudget(budget);
+                                            if (sheetCtx.mounted) {
+                                              setSheetState(() {});
+                                            }
+                                          },
+                                        ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
                         ),
                         const SizedBox(height: 12),
                         for (var idx = 0; idx < profiles.length; idx++) ...[
