@@ -482,6 +482,193 @@ void main() {
     },
   );
 
+  testWidgets(
+    'Non-foldable phones keep exact single-pane drawer UX, avoid ghost drawer across portrait/landscape rotation, and handle landscape notch insets without overflow',
+    (tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(390.0, 844.0);
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final provider = (await tester.runAsync(() async {
+        final p = await buildReadyProvider();
+        await p.createNewSession(reuseEmpty: false);
+        p.setVoiceConversationMode(true);
+        return p;
+      }))!;
+      addTearDown(provider.dispose);
+
+      // 1) Normal non-foldable phone portrait (390x844 @ 1.3x text scale + voice indicator).
+      await tester.pumpWidget(
+        wrapWithProviders(provider, const ResponsiveHomeShell(), textScale: 1.3),
+      );
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('responsive-dual-pane-shell')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('chat-sidebar-toggle-button')),
+        findsNothing,
+      );
+      expect(find.byType(ChatSessionsScreen), findsNothing);
+      expect(find.byTooltip('会话列表'), findsOneWidget);
+
+      // Ctrl+B is a no-op on single-pane phones.
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyB);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+      await tester.pumpAndSettle();
+      expect(find.byType(ChatSessionsScreen), findsNothing);
+
+      // Open drawer on portrait phone.
+      await tester.tap(find.byTooltip('会话列表'));
+      await tester.pumpAndSettle();
+      expect(find.byType(ChatSessionsScreen), findsOneWidget);
+      expect(
+        tester.state<ScaffoldState>(find.byType(Scaffold)).isDrawerOpen,
+        isTrue,
+      );
+
+      // 2) Rotate to landscape WHILE drawer is open -> drawer closes cleanly,
+      // embedded dual-pane appears without duplicate drawer.
+      tester.view.physicalSize = const Size(844.0, 390.0);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('responsive-dual-pane-shell')),
+        findsOneWidget,
+      );
+      expect(find.byType(ChatSessionsScreen), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('chat-sidebar-toggle-button')),
+        findsOneWidget,
+      );
+      expect(tester.takeException(), isNull);
+
+      // Rotate back to portrait -> drawer must stay CLOSED (no ghost reopen).
+      tester.view.physicalSize = const Size(390.0, 844.0);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('responsive-dual-pane-shell')),
+        findsNothing,
+      );
+      expect(find.byType(ChatSessionsScreen), findsNothing);
+      expect(
+        tester.state<ScaffoldState>(find.byType(Scaffold)).isDrawerOpen,
+        isFalse,
+      );
+      expect(tester.takeException(), isNull);
+
+      // Compact 320dp portrait phone @ 1.3x scale stays overflow-free.
+      tester.view.physicalSize = const Size(320.0, 640.0);
+      await tester.pumpAndSettle();
+      expect(find.byTooltip('会话列表'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // 3) Landscape non-foldable phone with 44dp left camera cutout (640x360 @ 1.3x).
+      tester.view.physicalSize = const Size(640.0, 360.0);
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<ChatProvider>.value(value: provider),
+            ChangeNotifierProvider<BrowserService>.value(
+              value: provider.browserService,
+            ),
+          ],
+          child: MaterialApp(
+            builder: (context, inner) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: const TextScaler.linear(1.3),
+                padding: const EdgeInsets.only(left: 44.0, right: 16.0),
+                viewPadding: const EdgeInsets.only(left: 44.0, right: 16.0),
+              ),
+              child: inner ?? const SizedBox.shrink(),
+            ),
+            home: const ResponsiveHomeShell(
+              key: ValueKey('notched-landscape-shell'),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Sidebar absorbs the 44dp left notch -> ChatScreen has 0 phantom left padding.
+      expect(find.byType(ChatSessionsScreen), findsOneWidget);
+      expect(
+        MediaQuery.of(tester.element(find.byType(ChatScreen))).padding.left,
+        closeTo(0.0, 0.1),
+      );
+      expect(tester.takeException(), isNull);
+
+      // Collapse sidebar -> ChatScreen spans full 640dp and regains 44dp left notch padding.
+      await tester.tap(find.byKey(const ValueKey('chat-sidebar-toggle-button')));
+      await tester.pumpAndSettle();
+      expect(find.byType(ChatSessionsScreen), findsNothing);
+      expect(tester.getRect(find.byType(ChatScreen)).width, closeTo(640.0, 1.0));
+      expect(
+        MediaQuery.of(tester.element(find.byType(ChatScreen))).padding.left,
+        closeTo(44.0, 0.1),
+      );
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'WorkspaceImagePreview stays compact on narrow 320dp phone and expands smoothly on wide 718dp canvas',
+    (tester) async {
+      // Valid 1x1 PNG data URL (rendered inside an unconstrained aspect test container).
+      const tinyPngDataUrl =
+          'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2d8AAAAASUVORK5CYII=';
+      const preview = WorkspaceImagePreview(
+        image: ToolResultImage(
+          ToolResultImageKind.data,
+          tinyPngDataUrl,
+        ),
+      );
+
+      // Narrow 320dp non-foldable phone column (288dp content width).
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: SizedBox(width: 288, child: preview),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final narrowBox = tester.widget<ConstrainedBox>(
+        find.descendant(
+          of: find.byType(WorkspaceImagePreview),
+          matching: find.byType(ConstrainedBox),
+        ).first,
+      );
+      expect(narrowBox.constraints.maxWidth, closeTo(288.0, 0.5));
+      expect(narrowBox.constraints.maxHeight, closeTo(280.0, 0.5));
+      expect(tester.takeException(), isNull);
+
+      // Wide 718dp unfolded canvas (686dp content width) -> expands to 680x420 cap.
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: Scaffold(
+            body: SizedBox(width: 686, child: preview),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final wideBox = tester.widget<ConstrainedBox>(
+        find.descendant(
+          of: find.byType(WorkspaceImagePreview),
+          matching: find.byType(ConstrainedBox),
+        ).first,
+      );
+      expect(wideBox.constraints.maxWidth, closeTo(680.0, 0.5));
+      expect(wideBox.constraints.maxHeight, closeTo(420.0, 0.5));
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('SettingsScreen with loaded skills and ModelApiSettingsScreen stay overflow-free at 718dp + 1.3x scale', (tester) async {
     tester.view.devicePixelRatio = 1.0;
     tester.view.physicalSize = const Size(718.67, 781.33);

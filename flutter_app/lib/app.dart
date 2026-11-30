@@ -519,30 +519,74 @@ class _ResponsiveHomeShellState extends State<ResponsiveHomeShell>
     Size size,
     FoldableLayout foldable,
   ) {
-    final sidebarWidth = foldable.leftPaneWidth(
+    final mq = MediaQuery.of(context);
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+    final startInset = isRtl ? mq.padding.right : mq.padding.left;
+    final hingeGap = foldable.hingeGapWidth;
+    final dividerWidth = hingeGap > 0 ? (hingeGap < 1.0 ? 1.0 : hingeGap) : 1.0;
+    final maxAllowedSidebar =
+        (size.width - dividerWidth).clamp(0.0, double.infinity);
+
+    final rawSidebarWidth = foldable.leftPaneWidth(
       size,
       minWidth: 248.0,
       maxWidth: 316.0,
       fraction: 0.36,
     );
-    final hingeGap = foldable.hingeGapWidth;
-    final dividerWidth = hingeGap > 0 ? (hingeGap < 1.0 ? 1.0 : hingeGap) : 1.0;
+    final notchAwareWidth = startInset > 0
+        ? (rawSidebarWidth + startInset)
+            .clamp(rawSidebarWidth, size.width * 0.48)
+        : rawSidebarWidth;
+    final sidebarWidth = notchAwareWidth > maxAllowedSidebar
+        ? maxAllowedSidebar
+        : notchAwareWidth;
     final totalSidebarWidth = sidebarWidth + dividerWidth;
 
-    final chatPane = Expanded(
-      child: ChatScreen(
-        key: _chatKey,
-        showDrawerButton: false,
-        isSidebarCollapsed: _sidebarCollapsed,
-        onToggleSidebar: _toggleSidebar,
-      ),
+    final chatWidget = ChatScreen(
+      key: _chatKey,
+      showDrawerButton: false,
+      isSidebarCollapsed: _sidebarCollapsed,
+      onToggleSidebar: _toggleSidebar,
     );
+
+    final hasStartInset = isRtl
+        ? (mq.padding.right > 0 || mq.viewPadding.right > 0)
+        : (mq.padding.left > 0 || mq.viewPadding.left > 0);
 
     return AnimatedBuilder(
       animation: _sidebarAnimation,
-      child: chatPane,
+      child: chatWidget,
       builder: (context, child) {
         final factor = _sidebarAnimation.value.clamp(0.0, 1.0);
+        final visibleSidebarWidth = totalSidebarWidth * factor;
+        Widget chatPaneChild = child!;
+        if (hasStartInset) {
+          if (isRtl) {
+            final remPad = (mq.padding.right - visibleSidebarWidth)
+                .clamp(0.0, mq.padding.right);
+            final remViewPad = (mq.viewPadding.right - visibleSidebarWidth)
+                .clamp(0.0, mq.viewPadding.right);
+            chatPaneChild = MediaQuery(
+              data: mq.copyWith(
+                padding: mq.padding.copyWith(right: remPad),
+                viewPadding: mq.viewPadding.copyWith(right: remViewPad),
+              ),
+              child: chatPaneChild,
+            );
+          } else {
+            final remPad = (mq.padding.left - visibleSidebarWidth)
+                .clamp(0.0, mq.padding.left);
+            final remViewPad = (mq.viewPadding.left - visibleSidebarWidth)
+                .clamp(0.0, mq.viewPadding.left);
+            chatPaneChild = MediaQuery(
+              data: mq.copyWith(
+                padding: mq.padding.copyWith(left: remPad),
+                viewPadding: mq.viewPadding.copyWith(left: remViewPad),
+              ),
+              child: chatPaneChild,
+            );
+          }
+        }
         return Material(
           key: const ValueKey('responsive-dual-pane-shell'),
           color: Theme.of(context).scaffoldBackgroundColor,
@@ -584,7 +628,7 @@ class _ResponsiveHomeShellState extends State<ResponsiveHomeShell>
                     ),
                   ),
                 ),
-              child!,
+              Expanded(child: chatPaneChild),
             ],
           ),
         );

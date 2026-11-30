@@ -90,8 +90,10 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
         }
         final hasActiveGroups = needsYou.isNotEmpty || running.isNotEmpty;
 
+        final isRtl = Directionality.of(context) == TextDirection.rtl;
         final body = SafeArea(
-          right: !widget.embedded,
+          left: !widget.embedded || !isRtl,
+          right: !widget.embedded || isRtl,
           child: Column(
             children: [
               Padding(

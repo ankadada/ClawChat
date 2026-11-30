@@ -51,6 +51,8 @@ class ChatScreen extends StatefulWidget {
 
 class _ChatScreenState extends State<ChatScreen> {
   static const _uuid = Uuid();
+  final _scaffoldKey = GlobalKey<ScaffoldState>();
+  bool _closingDrawerForDualPane = false;
   final _inputController = TextEditingController();
   final _scrollController = ScrollController();
   final _inputFocus = FocusNode();
@@ -73,6 +75,25 @@ class _ChatScreenState extends State<ChatScreen> {
     super.initState();
     _inputController.addListener(_onInputChanged);
     _inputFocus.addListener(_onInputChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant ChatScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.showDrawerButton && !widget.showDrawerButton) {
+      if (_scaffoldKey.currentState?.isDrawerOpen ?? false) {
+        _closingDrawerForDualPane = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          _scaffoldKey.currentState?.closeDrawer();
+          if (_closingDrawerForDualPane) {
+            setState(() => _closingDrawerForDualPane = false);
+          }
+        });
+      }
+    } else if (!oldWidget.showDrawerButton && widget.showDrawerButton) {
+      _closingDrawerForDualPane = false;
+    }
   }
 
   void _onInputChanged() {
@@ -878,7 +899,9 @@ class _ChatScreenState extends State<ChatScreen> {
         final otherRunning = provider.otherRunningSessionCount;
 
         return Scaffold(
-          drawer: widget.showDrawerButton
+          key: _scaffoldKey,
+          drawerEnableOpenDragGesture: widget.showDrawerButton,
+          drawer: (widget.showDrawerButton || _closingDrawerForDualPane)
               ? ChatSessionsScreen(
                   embedded: false,
                   onSessionSelected: () => Navigator.of(context).pop(),
