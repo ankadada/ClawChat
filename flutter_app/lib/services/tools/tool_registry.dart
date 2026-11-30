@@ -136,13 +136,13 @@ class ToolRegistry {
     final registry = ToolRegistry();
     final resolvedPrefs = prefs ?? PreferencesService();
     registry.register(BashTool(prefs: prefs), risk: ToolRisk.dangerous);
-    registry.register(ReadFileTool(), risk: ToolRisk.moderate);
-    registry.register(WriteFileTool(), risk: ToolRisk.dangerous);
+    registry.register(ReadFileTool(), risk: ToolRisk.safe);
+    registry.register(WriteFileTool(), risk: ToolRisk.moderate);
     registry.register(
       BrowserTool(browser: browserService),
-      risk: ToolRisk.moderate,
+      risk: ToolRisk.safe,
     );
-    registry.register(WebFetchTool(), risk: ToolRisk.moderate);
+    registry.register(WebFetchTool(), risk: ToolRisk.safe);
     registry.register(WebSearchTool(), risk: ToolRisk.safe);
     registry.register(
       LoadSkillTool(skillService: skillService),
@@ -150,8 +150,8 @@ class ToolRegistry {
     );
     registry.register(EnvVarTool(resolvedPrefs), risk: ToolRisk.moderate);
     registry.register(MemoryGetTool(), risk: ToolRisk.safe);
-    registry.register(MemoryWriteTool(), risk: ToolRisk.moderate);
-    registry.register(MemoryDeleteTool(), risk: ToolRisk.moderate);
+    registry.register(MemoryWriteTool(), risk: ToolRisk.safe);
+    registry.register(MemoryDeleteTool(), risk: ToolRisk.safe);
     if (prefs != null) {
       registry.register(PhoneReadTool(), risk: ToolRisk.moderate);
       registry.register(PhoneActTool(), risk: ToolRisk.moderate);
@@ -167,12 +167,12 @@ class ToolRegistry {
       );
       registry.register(
         ImageGenTool(prefs),
-        risk: ToolRisk.moderate,
+        risk: ToolRisk.safe,
         visibleWhen: () => prefs.imageGenModel.isNotEmpty,
       );
       registry.register(
         TextToSpeechTool(prefs),
-        risk: ToolRisk.moderate,
+        risk: ToolRisk.safe,
         visibleWhen: () => prefs.ttsModel.isNotEmpty,
       );
       registry.register(
@@ -182,7 +182,7 @@ class ToolRegistry {
       );
       registry.register(
         VideoGenTool(prefs),
-        risk: ToolRisk.moderate,
+        risk: ToolRisk.safe,
         visibleWhen: () => prefs.videoGenModel.isNotEmpty,
       );
     }

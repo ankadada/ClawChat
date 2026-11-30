@@ -346,10 +346,33 @@ class ChatProvider extends ChangeNotifier {
     _safeNotify();
   }
 
+  String get toolApprovalPolicy => _prefs.toolApprovalPolicy;
+
+  void setToolApprovalPolicy(String policy) {
+    final normalized = PreferencesService.normalizeToolApprovalPolicy(policy);
+    final changed = _prefs.toolApprovalPolicy != normalized;
+    _prefs.toolApprovalPolicy = normalized;
+
+    final autoApproveSessions = <String>[];
+    for (final entry in _sessionRuns.entries) {
+      final pending = entry.value.pendingApproval;
+      if (pending != null &&
+          _shouldAutoApproveRequest(pending.request, entry.value)) {
+        autoApproveSessions.add(entry.key);
+      }
+    }
+    for (final sid in autoApproveSessions) {
+      respondToToolApproval(true, sessionId: sid);
+    }
+    if (changed || autoApproveSessions.isNotEmpty) {
+      _safeNotify();
+    }
+  }
+
   List<String> get bashCommandAllowPrefixes => _prefs.bashCommandAllowPrefixes;
 
   void addAllowedBashPrefix(String commandOrPrefix) {
-    final safe = ToolPolicy.extractSafeBashPrefix(commandOrPrefix);
+    final safe = ToolPolicy.extractAllowableBashPrefix(commandOrPrefix);
     if (safe == null) return;
     final current = _prefs.bashCommandAllowPrefixes;
     if (current.contains(safe)) return;
@@ -1376,6 +1399,42 @@ class ChatProvider extends ChangeNotifier {
 
   // ── Tool Approval ───────────────────────────────────────────────
 
+  static const Set<String> _neverSessionApproveTools = {'phone_send'};
+  static const Set<String> _sandboxAutoProtectedTools = {
+    'phone_send',
+    'android_ui',
+  };
+
+  bool _shouldAutoApproveRequest(
+    ToolApprovalRequest request,
+    _SessionRunState run,
+  ) {
+    final policyMode = _prefs.toolApprovalPolicy;
+    if (policyMode == PreferencesService.toolApprovalSandboxAuto &&
+        !_sandboxAutoProtectedTools.contains(request.toolName)) {
+      return true;
+    }
+    if (policyMode == PreferencesService.toolApprovalAuto &&
+        request.risk != ToolRisk.dangerous) {
+      return true;
+    }
+    if (run.sessionApprovedTools.contains(request.toolName) &&
+        !_neverSessionApproveTools.contains(request.toolName)) {
+      return true;
+    }
+    if (request.toolName == 'bash') {
+      final cmd = request.arguments['command']?.toString() ?? '';
+      if (cmd.isNotEmpty &&
+          ToolPolicy.isCommandAllowedByPrefix(
+            cmd,
+            _prefs.bashCommandAllowPrefixes,
+          )) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void respondToToolApproval(
     bool approved, {
     bool allowForSession = false,
@@ -1388,7 +1447,9 @@ class ChatProvider extends ChangeNotifier {
     final pending = run?.pendingApproval;
     if (run == null || pending == null) return;
     run.pendingApproval = null;
-    if (approved && allowForSession) {
+    if (approved &&
+        allowForSession &&
+        !_neverSessionApproveTools.contains(pending.toolName)) {
       run.sessionApprovedTools.add(pending.toolName);
     }
     if (approved && allowBashPrefix && pending.toolName == 'bash') {
@@ -1426,7 +1487,15 @@ class ChatProvider extends ChangeNotifier {
     if (pending.sessionId != sessionId || pending.approvalId != approvalId) {
       return false;
     }
-    respondToToolApproval(approved, sessionId: sessionId, fromNative: true);
+    final rememberForSession = approved &&
+        _prefs.toolApprovalPolicy != PreferencesService.toolApprovalAlways &&
+        !_neverSessionApproveTools.contains(pending.toolName);
+    respondToToolApproval(
+      approved,
+      allowForSession: rememberForSession,
+      sessionId: sessionId,
+      fromNative: true,
+    );
     return true;
   }
 
@@ -1437,14 +1506,7 @@ class ChatProvider extends ChangeNotifier {
   }) async {
     final resolvedSessionId = sessionId ?? _currentSessionId ?? 'default';
     final run = _runStateFor(resolvedSessionId);
-    final policyMode = _prefs.toolApprovalPolicy;
-    if (policyMode == PreferencesService.toolApprovalAuto &&
-        request.risk != ToolRisk.dangerous) {
-      return true;
-    }
-    if (policyMode == PreferencesService.toolApprovalSessionFirst &&
-        run.sessionApprovedTools.contains(request.toolName) &&
-        request.toolName != 'phone_send') {
+    if (_shouldAutoApproveRequest(request, run)) {
       return true;
     }
 
@@ -2527,6 +2589,9 @@ class ChatProvider extends ChangeNotifier {
             ToolRisk.dangerous,
           },
         PreferencesService.toolApprovalAuto => const {ToolRisk.dangerous},
+        PreferencesService.toolApprovalSandboxAuto => const {
+            ToolRisk.dangerous,
+          },
         _ => const {ToolRisk.moderate, ToolRisk.dangerous},
       },
       onApprovalRequired: (request) => _requestToolApproval(

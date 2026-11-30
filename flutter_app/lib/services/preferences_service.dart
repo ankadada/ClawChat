@@ -136,6 +136,7 @@ class PreferencesService {
   static const toolApprovalAlways = 'always';
   static const toolApprovalSessionFirst = 'session_first';
   static const toolApprovalAuto = 'auto';
+  static const toolApprovalSandboxAuto = 'sandbox_auto';
   static const defaultToolApprovalPolicy = toolApprovalSessionFirst;
   static const defaultDualPaneSidebarWidth = 280.0;
   static const int defaultAgentMaxIterations = 25;
@@ -1400,6 +1401,7 @@ class PreferencesService {
     return switch (value) {
       toolApprovalAlways => toolApprovalAlways,
       toolApprovalAuto => toolApprovalAuto,
+      toolApprovalSandboxAuto => toolApprovalSandboxAuto,
       toolApprovalSessionFirst => toolApprovalSessionFirst,
       _ => defaultToolApprovalPolicy,
     };

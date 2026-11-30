@@ -1177,6 +1177,8 @@ class _ChatScreenState extends State<ChatScreen> {
               if (provider.pendingApproval != null)
                 _ToolApprovalBanner(
                   approval: provider.pendingApproval!,
+                  policyMode: provider.toolApprovalPolicy,
+                  onChangePolicy: provider.setToolApprovalPolicy,
                   onRespond: (
                     approved, {
                     bool allowForSession = false,
@@ -2965,15 +2967,104 @@ class _ToolStepGroupState extends State<_ToolStepGroup> {
 class _ToolApprovalBanner extends StatelessWidget {
   const _ToolApprovalBanner({
     required this.approval,
+    required this.policyMode,
+    required this.onChangePolicy,
     required this.onRespond,
   });
 
   final PendingToolApproval approval;
+  final String policyMode;
+  final ValueChanged<String> onChangePolicy;
   final void Function(
     bool approved, {
     bool allowForSession,
     bool allowBashPrefix,
   }) onRespond;
+
+  static String _policyShortLabel(String mode) => switch (mode) {
+        PreferencesService.toolApprovalAlways => '每次询问',
+        PreferencesService.toolApprovalAuto => '仅高危',
+        PreferencesService.toolApprovalSandboxAuto => '沙盒自动',
+        _ => '会话首次',
+      };
+
+  Future<void> _showPolicyPicker(BuildContext context) async {
+    const options = [
+      (
+        PreferencesService.toolApprovalSandboxAuto,
+        '沙盒自动',
+        '沙盒内读写与 bash 自动执行，仅外发与无障碍操作询问',
+      ),
+      (
+        PreferencesService.toolApprovalAuto,
+        '仅高危',
+        '仅 bash / 无障碍首次询问，本会话允许后不再重复',
+      ),
+      (
+        PreferencesService.toolApprovalSessionFirst,
+        '会话首次',
+        '写入、bash、手机工具在当前会话首次调用时询问',
+      ),
+      (
+        PreferencesService.toolApprovalAlways,
+        '每次询问',
+        '除只读安全工具外，每次执行前都征求同意',
+      ),
+    ];
+    final cs = Theme.of(context).colorScheme;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '切换工具审批策略',
+                style: Theme.of(ctx)
+                    .textTheme
+                    .titleMedium
+                    ?.copyWith(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 8),
+              for (final (value, label, subtitle) in options)
+                ListTile(
+                  key: ValueKey('approval-policy-option-$value'),
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+                  dense: true,
+                  leading: Icon(
+                    policyMode == value
+                        ? Icons.radio_button_checked_rounded
+                        : Icons.radio_button_off_rounded,
+                    size: 20,
+                    color: policyMode == value ? cs.primary : cs.outline,
+                  ),
+                  title: Text(
+                    label,
+                    style: TextStyle(
+                      fontWeight: policyMode == value
+                          ? FontWeight.w700
+                          : FontWeight.w500,
+                    ),
+                  ),
+                  subtitle: Text(
+                    subtitle,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  onTap: () {
+                    Navigator.of(ctx).pop();
+                    onChangePolicy(value);
+                  },
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -2983,8 +3074,10 @@ class _ToolApprovalBanner extends StatelessWidget {
     final prettyArgs = const JsonEncoder.withIndent('  ')
         .convert(approval.arguments);
     final allowSessionOption = approval.toolName != 'phone_send';
+    final preferSessionPrimary = allowSessionOption &&
+        policyMode != PreferencesService.toolApprovalAlways;
     final safeBashPrefix = approval.toolName == 'bash'
-        ? ToolPolicy.extractSafeBashPrefix(
+        ? ToolPolicy.extractAllowableBashPrefix(
             approval.arguments['command']?.toString() ?? '',
           )
         : null;
@@ -3014,6 +3107,38 @@ class _ToolApprovalBanner extends StatelessWidget {
                   ),
                 ),
               ),
+              InkWell(
+                key: const ValueKey('approval-policy-pill'),
+                borderRadius: BorderRadius.circular(999),
+                onTap: () => _showPolicyPicker(context),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: cs.surfaceContainerHighest.withValues(alpha: 0.7),
+                    borderRadius: BorderRadius.circular(999),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        _policyShortLabel(policyMode),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      Icon(
+                        Icons.keyboard_arrow_down_rounded,
+                        size: 14,
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 8),
@@ -3040,15 +3165,30 @@ class _ToolApprovalBanner extends StatelessWidget {
             spacing: 8,
             runSpacing: 8,
             children: [
-              FilledButton(
-                onPressed: () => onRespond(true),
-                child: const Text('仅本次允许'),
-              ),
-              if (allowSessionOption)
-                FilledButton.tonal(
+              if (preferSessionPrimary) ...[
+                FilledButton(
+                  key: const ValueKey('approval-allow-session-button'),
                   onPressed: () => onRespond(true, allowForSession: true),
                   child: const Text('本会话允许'),
                 ),
+                FilledButton.tonal(
+                  key: const ValueKey('approval-allow-once-button'),
+                  onPressed: () => onRespond(true),
+                  child: const Text('仅本次'),
+                ),
+              ] else ...[
+                FilledButton(
+                  key: const ValueKey('approval-allow-once-button'),
+                  onPressed: () => onRespond(true),
+                  child: const Text('仅本次允许'),
+                ),
+                if (allowSessionOption)
+                  FilledButton.tonal(
+                    key: const ValueKey('approval-allow-session-button'),
+                    onPressed: () => onRespond(true, allowForSession: true),
+                    child: const Text('本会话允许'),
+                  ),
+              ],
               if (safeBashPrefix != null)
                 OutlinedButton.icon(
                   key: const ValueKey('approval-allow-prefix-button'),

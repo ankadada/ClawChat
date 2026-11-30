@@ -755,10 +755,13 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
   }
 
   String _approvalLabel(String mode) => switch (mode) {
-        PreferencesService.toolApprovalAlways => '每次执行工具前都征求同意',
+        PreferencesService.toolApprovalAlways =>
+          '除只读安全工具外，每次执行前都征求同意',
         PreferencesService.toolApprovalAuto =>
-          '仅高危工具询问（bash / 写入 / 外发 / 无障碍）',
-        _ => '每类工具在当前会话首次调用时询问',
+          '仅高危工具（bash / 无障碍）首次询问，本会话允许后不再重复（外发始终确认）',
+        PreferencesService.toolApprovalSandboxAuto =>
+          '沙盒内读写与 bash 全自动执行，仅短信/电话外发与跨 App 无障碍需确认（仍受黑名单与防注入保护）',
+        _ => '写入、bash、手机等工具在当前会话首次调用时询问（外发始终确认）',
       };
 
   @override
@@ -819,53 +822,38 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
                             ],
                           ),
                           const SizedBox(height: 12),
-                          SizedBox(
-                            width: double.infinity,
-                            child: SegmentedButton<String>(
-                              showSelectedIcon: false,
-                              style: SegmentedButton.styleFrom(
-                                visualDensity: VisualDensity.compact,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 8,
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              for (final (value, label) in const [
+                                (
+                                  PreferencesService.toolApprovalAlways,
+                                  '每次询问',
                                 ),
-                                textStyle: const TextStyle(fontSize: 12.5),
-                              ),
-                              segments: const [
-                                ButtonSegment(
-                                  value: PreferencesService.toolApprovalAlways,
-                                  label: Text(
-                                    '每次询问',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
+                                (
+                                  PreferencesService.toolApprovalSessionFirst,
+                                  '会话首次',
                                 ),
-                                ButtonSegment(
-                                  value: PreferencesService
-                                      .toolApprovalSessionFirst,
-                                  label: Text(
-                                    '会话首次',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
+                                (
+                                  PreferencesService.toolApprovalAuto,
+                                  '仅高危',
                                 ),
-                                ButtonSegment(
-                                  value: PreferencesService.toolApprovalAuto,
-                                  label: Text(
-                                    '仅高危',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
+                                (
+                                  PreferencesService.toolApprovalSandboxAuto,
+                                  '沙盒自动',
                                 ),
-                              ],
-                              selected: {prefs.toolApprovalPolicy},
-                              onSelectionChanged: (selection) {
-                                setState(
-                                  () =>
-                                      prefs.toolApprovalPolicy = selection.first,
-                                );
-                              },
-                            ),
+                              ])
+                                ChoiceChip(
+                                  key: ValueKey('settings-approval-$value'),
+                                  label: Text(label),
+                                  selected: prefs.toolApprovalPolicy == value,
+                                  onSelected: (selected) {
+                                    if (!selected) return;
+                                    provider.setToolApprovalPolicy(value);
+                                  },
+                                ),
+                            ],
                           ),
                         ],
                       ),
@@ -2176,7 +2164,7 @@ class _BashAllowPrefixesSheetState extends State<_BashAllowPrefixesSheet> {
               ),
               const SizedBox(height: 4),
               const Text(
-                '仅对单条无链式/重定向符号的命令生效；任何命中拒绝规则或含 && / | / > 的复合命令仍会拦截或弹窗确认。',
+                '支持单条命令以及安全的 cd ... &&、2>&1 与只读过滤管道（| head / tail / grep / wc 等）；任何文件重定向（> / <）、命令替换（\$() / `）或命中拒绝规则的命令仍会拦截或询问。',
                 style: TextStyle(fontSize: 12, color: AppColors.mutedText),
               ),
               const SizedBox(height: 12),

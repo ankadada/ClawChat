@@ -226,6 +226,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     final approvalShort = switch (prefs.toolApprovalPolicy) {
       PreferencesService.toolApprovalAlways => '每次询问',
       PreferencesService.toolApprovalAuto => '仅高危',
+      PreferencesService.toolApprovalSandboxAuto => '沙盒自动',
       _ => '会话首次',
     };
     final a11yShort =

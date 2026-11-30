@@ -180,5 +180,106 @@ void main() {
       expect(await policy.approve(deniedGit), isFalse);
       expect(callbackCount, 1);
     });
+
+    test('compound safe bash commands (cd &&, 2>&1, read-only pipe filters) match allowlist while dangerous operators stay blocked', () async {
+      expect(
+        ToolPolicy.extractAllowableBashPrefix(
+          'cd /root/workspace && python3 report.py 2>&1 | head -n 50',
+        ),
+        'python3',
+      );
+      expect(
+        ToolPolicy.extractAllowableBashPrefix(
+          'git log --oneline | grep fix | wc -l',
+        ),
+        'git',
+      );
+      // Multiple unrelated commands or unsafe operators return null.
+      expect(
+        ToolPolicy.extractAllowableBashPrefix('git status && echo done'),
+        isNull,
+      );
+      expect(
+        ToolPolicy.extractAllowableBashPrefix('git status & rm -rf /'),
+        isNull,
+      );
+      expect(
+        ToolPolicy.extractAllowableBashPrefix('git status; ls'),
+        isNull,
+      );
+      expect(
+        ToolPolicy.extractAllowableBashPrefix('git status || ls'),
+        isNull,
+      );
+      expect(
+        ToolPolicy.extractAllowableBashPrefix('git log 2>&1 > /tmp/out.txt'),
+        isNull,
+      );
+      expect(
+        ToolPolicy.extractAllowableBashPrefix('python3 run.py | sh'),
+        isNull,
+      );
+      expect(
+        ToolPolicy.extractAllowableBashPrefix('(git status)'),
+        isNull,
+      );
+      expect(
+        ToolPolicy.extractAllowableBashPrefix('python3 "unterminated'),
+        isNull,
+      );
+
+      var callbackCount = 0;
+      final policy = ToolPolicy(
+        bashCommandAllowPrefixes: const ['git', 'python3'],
+        onApprovalRequired: (_) {
+          callbackCount++;
+          return false;
+        },
+      );
+
+      for (final safeCmd in [
+        'cd /root/workspace && git status -sb 2>&1',
+        'git log --oneline | head -n 20',
+        'cd /root/workspace && python3 analyze.py 2>&1 | tail -n 30',
+        'git status && git diff | grep -E "foo|bar" | wc -l',
+      ]) {
+        expect(
+          await policy.approve(ToolApprovalRequest(
+            toolName: 'bash',
+            arguments: {'command': safeCmd},
+            risk: ToolRisk.dangerous,
+            operationId: 'safe-$safeCmd',
+          )),
+          isTrue,
+          reason: 'Expected safe allowlisted compound command to pass: $safeCmd',
+        );
+      }
+      expect(callbackCount, 0);
+
+      for (final unsafeCmd in [
+        'cd /root/workspace',
+        'git status & python3 evil.py',
+        'git status; python3 evil.py',
+        'git status || python3 evil.py',
+        'python3 run.py > /tmp/leak.txt',
+        'python3 run.py < /etc/passwd',
+        'python3 run.py | sh',
+        'cd /root/workspace && rm -rf /tmp/x',
+        'python3 -c "print(1)"\nrm -rf /',
+        r'python3 $(id)',
+      ]) {
+        expect(
+          await policy.approve(ToolApprovalRequest(
+            toolName: 'bash',
+            arguments: {'command': unsafeCmd},
+            risk: ToolRisk.dangerous,
+            operationId: 'unsafe-$unsafeCmd',
+          )),
+          isFalse,
+          reason: 'Expected unsafe command to require approval: $unsafeCmd',
+        );
+      }
+      expect(callbackCount, 10);
+    });
   });
 }

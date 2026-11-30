@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../app.dart';
 import '../models/chat_models.dart';
 import '../providers/chat_provider.dart';
+import '../services/preferences_service.dart';
 import '../widgets/claw_brand_mark.dart';
 import 'browser_screen.dart';
 import 'schedules_screen.dart';
@@ -495,30 +496,39 @@ class _SessionRow extends StatelessWidget {
                 ),
                 if (pending != null) ...[
                   const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 4,
-                    children: [
-                      _InlineActionPill(
-                        key: ValueKey('sidebar-approve-${session.id}'),
-                        label: '允许一次',
-                        filled: true,
-                        color: cs.primary,
-                        onTap: () => provider.respondToToolApproval(
-                          true,
-                          sessionId: session.id,
-                        ),
-                      ),
-                      _InlineActionPill(
-                        key: ValueKey('sidebar-deny-${session.id}'),
-                        label: '拒绝',
-                        color: AppColors.statusRed,
-                        onTap: () => provider.respondToToolApproval(
-                          false,
-                          sessionId: session.id,
-                        ),
-                      ),
-                    ],
+                  Builder(
+                    builder: (_) {
+                      final rememberForSession =
+                          provider.toolApprovalPolicy !=
+                                  PreferencesService.toolApprovalAlways &&
+                              pending.toolName != 'phone_send';
+                      return Wrap(
+                        spacing: 6,
+                        runSpacing: 4,
+                        children: [
+                          _InlineActionPill(
+                            key: ValueKey('sidebar-approve-${session.id}'),
+                            label: rememberForSession ? '本会话允许' : '允许一次',
+                            filled: true,
+                            color: cs.primary,
+                            onTap: () => provider.respondToToolApproval(
+                              true,
+                              allowForSession: rememberForSession,
+                              sessionId: session.id,
+                            ),
+                          ),
+                          _InlineActionPill(
+                            key: ValueKey('sidebar-deny-${session.id}'),
+                            label: '拒绝',
+                            color: AppColors.statusRed,
+                            onTap: () => provider.respondToToolApproval(
+                              false,
+                              sessionId: session.id,
+                            ),
+                          ),
+                        ],
+                      );
+                    },
                   ),
                 ] else if (status == AgentStatus.error) ...[
                   const SizedBox(height: 6),

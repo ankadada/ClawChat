@@ -130,6 +130,12 @@ void main() {
     service.toolApprovalPolicy = PreferencesService.toolApprovalAuto;
     expect(service.toolApprovalPolicy, PreferencesService.toolApprovalAuto);
 
+    service.toolApprovalPolicy = PreferencesService.toolApprovalSandboxAuto;
+    expect(
+      service.toolApprovalPolicy,
+      PreferencesService.toolApprovalSandboxAuto,
+    );
+
     service.toolApprovalPolicy = 'unexpected';
     expect(
       service.toolApprovalPolicy,
