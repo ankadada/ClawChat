@@ -4,6 +4,7 @@ import 'package:uuid/uuid.dart';
 
 import '../constants.dart';
 import '../models/chat_models.dart';
+import 'chat_context_utils.dart';
 import 'llm_content_sanitizer.dart';
 import 'llm_service.dart';
 import 'memory_service.dart';
@@ -76,12 +77,14 @@ class AgentComplete extends AgentEvent {
   final int? outputTokens;
   final LlmUsage? usage;
   final bool hadToolCalls;
+  final bool reachedMaxIterations;
   AgentComplete(
     this.finalText, {
     this.inputTokens,
     this.outputTokens,
     this.usage,
     this.hadToolCalls = false,
+    this.reachedMaxIterations = false,
   });
 }
 
@@ -171,10 +174,41 @@ class AgentService {
     return AgentCancellationSnapshot(inFlightOperationIds: ids);
   }
 
+  static void seedUserTypedText(
+    RunTaintSet taint, {
+    List<ChatMessage> historyMessages = const [],
+    List<Map<String, dynamic>> apiMessages = const [],
+  }) {
+    for (final msg in historyMessages) {
+      if (msg.role != 'user' || msg.isSystemNotice) continue;
+      if (msg.content.any((c) => c is ToolResultContent)) continue;
+      for (final block in msg.content.whereType<TextContent>()) {
+        if (block.text.isNotEmpty) {
+          taint.addUserTypedText(block.text);
+        }
+      }
+    }
+    for (final msg in apiMessages) {
+      if (msg['role'] != 'user') continue;
+      final content = msg['content'];
+      if (content is String && content.isNotEmpty) {
+        taint.addUserTypedText(content);
+      } else if (content is List) {
+        for (final item in content) {
+          if (item is Map && item['type'] == 'text') {
+            final text = item['text']?.toString() ?? '';
+            if (text.isNotEmpty) taint.addUserTypedText(text);
+          }
+        }
+      }
+    }
+  }
+
   static Future<void> seedRunTaint(
     RunTaintSet taint,
     List<ChatMessage> historyMessages,
   ) async {
+    seedUserTypedText(taint, historyMessages: historyMessages);
     for (final entry
         in UntrustedDataPolicy.untrustedEntriesFromMessages(historyMessages)) {
       taint.addPayload(
@@ -200,10 +234,18 @@ class AgentService {
     Map<String, String> envVars = const {},
     bool memoryEnabled = true,
     List<ChatMessage> historyMessages = const [],
+    String? workspaceRoot,
+    int? contextTokenBudget,
+    bool autoCompact = true,
   }) async* {
     _cancelled = false;
     final runId = runAttemptId ?? _uuid.v4();
     final runTaintSet = RunTaintSet();
+    seedUserTypedText(
+      runTaintSet,
+      historyMessages: historyMessages,
+      apiMessages: messages,
+    );
     await seedRunTaint(runTaintSet, historyMessages);
 
     final workingMessages = List<Map<String, dynamic>>.from(messages);
@@ -212,6 +254,7 @@ class AgentService {
       sessionId: sessionId,
       memoryEnabled: memoryEnabled,
       configuredEnvVarNames: envVars.keys.toList()..sort(),
+      workspaceRoot: workspaceRoot,
     );
 
     final toolDefinitions = enableTools
@@ -222,10 +265,34 @@ class AgentService {
     var totalOutputTokens = 0;
     LlmUsage? lastUsage;
     var hadToolCalls = false;
+    var exhaustedMaxIterations = false;
     var finalText = '';
 
     for (var iteration = 0; iteration < maxIterations; iteration++) {
       if (_cancelled) break;
+      if (iteration > 0 &&
+          autoCompact &&
+          contextTokenBudget != null &&
+          contextTokenBudget > 0) {
+        const estimator = TokenEstimator();
+        final softLimit = (contextTokenBudget * 0.82).floor();
+        if (estimator.estimateMessages(workingMessages) > softLimit) {
+          final compressed = ChatContextUtils.compressOldToolResults(
+            workingMessages,
+            estimator: estimator,
+          );
+          final truncated = ChatContextUtils.truncateToFit(
+            compressed,
+            maxTokens: (contextTokenBudget * 0.78).floor(),
+            estimator: estimator,
+            autoCompact: true,
+            preserveLastMessages: 4,
+          );
+          workingMessages
+            ..clear()
+            ..addAll(truncated.messages);
+        }
+      }
       yield AgentThinking();
 
       final textBuffer = StringBuffer();
@@ -399,6 +466,9 @@ class AgentService {
         await onMessagesUpdated?.call(workingMessages);
         yield AgentIterationDone(List.unmodifiable(workingMessages));
       }
+      if (iteration == maxIterations - 1) {
+        exhaustedMaxIterations = true;
+      }
     }
 
     if (!_cancelled) {
@@ -408,6 +478,7 @@ class AgentService {
         outputTokens: totalOutputTokens > 0 ? totalOutputTokens : null,
         usage: lastUsage,
         hadToolCalls: hadToolCalls,
+        reachedMaxIterations: exhaustedMaxIterations,
       );
     }
   }
@@ -580,10 +651,20 @@ class AgentService {
     required String? sessionId,
     required bool memoryEnabled,
     List<String> configuredEnvVarNames = const [],
+    String? workspaceRoot,
   }) async {
     final buf = StringBuffer(basePrompt.trim());
     if (buf.isNotEmpty) {
       buf.write('\n\n${AppConstants.visualFormattingPromptHint}');
+    }
+
+    final normalizedWorkspace = (workspaceRoot ?? '').trim();
+    if (normalizedWorkspace.isNotEmpty &&
+        normalizedWorkspace != '/root/workspace') {
+      buf.write(
+        '\n\nActive session workspace directory: `$normalizedWorkspace`. '
+        'Prefer reading, writing, and running commands inside `$normalizedWorkspace`.',
+      );
     }
 
     if (_skillService != null) {

@@ -121,16 +121,47 @@ class AgentStatusBar extends StatelessWidget {
                         overflow: TextOverflow.ellipsis,
                       ),
               ),
-              if (isError)
+              if (isError) ...[
+                if (provider.currentSession?.messages
+                        .any((m) => m.role == 'user') ==
+                    true)
+                  TextButton(
+                    key: const ValueKey('status-bar-retry-button'),
+                    onPressed: provider.regenerateLastResponse,
+                    style: TextButton.styleFrom(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      minimumSize: const Size(0, 36),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    child: Text(
+                      '重试',
+                      style: TextStyle(
+                        color: color,
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
                 IconButton(
                   tooltip: AppStrings.copy,
                   icon: Icon(Icons.copy, size: 16, color: color),
                   padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
                   constraints:
-                      const BoxConstraints(minWidth: 44, minHeight: 44),
+                      const BoxConstraints(minWidth: 36, minHeight: 36),
                   onPressed: copyError,
-                )
-              else
+                ),
+                IconButton(
+                  key: const ValueKey('status-bar-dismiss-error-button'),
+                  tooltip: '关闭提示',
+                  icon: Icon(Icons.close_rounded, size: 17, color: color),
+                  padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
+                  constraints:
+                      const BoxConstraints(minWidth: 36, minHeight: 36),
+                  onPressed: provider.clearError,
+                ),
+              ] else
                 TextButton(
                   onPressed: provider.cancelAgent,
                   style: TextButton.styleFrom(

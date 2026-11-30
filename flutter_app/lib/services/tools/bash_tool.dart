@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:uuid/uuid.dart';
 
 import '../../models/chat_models.dart';
+import '../../models/workspace.dart';
 import '../native_bridge.dart';
 import '../preferences_service.dart';
 import 'tool_result_formatter.dart';
@@ -37,14 +38,18 @@ class LarkCliCredentialScopeException implements Exception {
 class BashTool extends Tool {
   BashTool({
     PreferencesService? prefs,
+    String? workingDir,
     Future<Map<String, String>> Function()? larkCredentialLoader,
     Future<Map<String, String>> Function()? skillEnvLoader,
   })  : _prefs = prefs,
+        _workingDir = WorkspaceMetadata.validateRootPath(workingDir) ??
+            kDefaultWorkspaceRoot,
         _larkCredentialLoader =
             larkCredentialLoader ?? _loadConfiguredLarkCredentials,
         _skillEnvLoader = skillEnvLoader ?? _loadConfiguredSkillEnvVars;
 
   final PreferencesService? _prefs;
+  final String _workingDir;
   final Future<Map<String, String>> Function() _larkCredentialLoader;
   final Future<Map<String, String>> Function() _skillEnvLoader;
 
@@ -76,7 +81,7 @@ class BashTool extends Tool {
   @override
   String get description =>
       'Execute a shell command in the Alpine Linux environment. '
-      'Commands run inside a proot container with /root/workspace as the default directory. '
+      'Commands run inside a proot container with $_workingDir as the default directory. '
       'Shared Android storage is not mounted for agent commands. '
       'Use this for file operations, running scripts, installing packages, etc. '
       'Set background_continuation to true only when the command must survive an external browser or app-background handoff. '
@@ -296,10 +301,14 @@ class BashTool extends Tool {
     }
 
     // Prepend workspace cd for commands that don't explicitly set their own directory
-    const workingDir = '/root/workspace';
+    final quotedWorkingDir = _workingDir == kDefaultWorkspaceRoot
+        ? _workingDir
+        : "'${_workingDir.replaceAll("'", "'\\''")}'";
     final cdPrefix = command.trimLeft().startsWith('cd ')
         ? ''
-        : 'cd $workingDir 2>/dev/null; ';
+        : (_workingDir == kDefaultWorkspaceRoot
+            ? 'cd $quotedWorkingDir 2>/dev/null; '
+            : 'mkdir -p $quotedWorkingDir 2>/dev/null; cd $quotedWorkingDir 2>/dev/null; ');
     // Generic commands remain secret-free. Only explicit scopes
     // (`lark_cli_credentials` or `env_names`) pass configured values via
     // ephemeral process environment variables.

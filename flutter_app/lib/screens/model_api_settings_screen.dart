@@ -59,6 +59,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
   int _contextTokenBudget = AppConstants.defaultContextTokenBudget;
   double _temperature = AppConstants.defaultTemperature;
   bool _autoCompact = true;
+  int _agentMaxIterations = PreferencesService.defaultAgentMaxIterations;
   Timer? _saveDebounce;
   Timer? _savedIndicatorTimer;
   bool _hasPendingSave = false;
@@ -78,6 +79,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
   static const _validContextTokenBudgets =
       PreferencesService.validContextTokenBudgets;
   static const _maxTokenPresets = PreferencesService.validMaxOutputTokens;
+  static const _agentMaxIterationsPresets = [15, 25, 50, 80, 99];
   static const _thinkingBudgets = PreferencesService.validThinkingBudgets;
   static const _thinkingLabels = [
     AppStrings.thinkingOff,
@@ -123,6 +125,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                 ? contextTokenBudget
                 : AppConstants.defaultContextTokenBudget;
         _autoCompact = _prefs.autoCompact;
+        _agentMaxIterations = _prefs.agentMaxIterations;
         final savedMediaProfileId = _prefs.mediaProfileId;
         _mediaProfileId = savedMediaProfileId != null &&
                 profiles.any((p) => p.id == savedMediaProfileId)
@@ -316,6 +319,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
     }
     _prefs.contextTokenBudget = _contextTokenBudget;
     _prefs.autoCompact = _autoCompact;
+    _prefs.agentMaxIterations = _agentMaxIterations;
     final auxTrimmed = _auxModelController.text.trim();
     _prefs.auxModel = auxTrimmed.isEmpty ? null : auxTrimmed;
     _prefs.fallbackModels = _fallbackModelsController.text
@@ -1927,6 +1931,65 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
               setState(() => _autoCompact = v);
               _scheduleSave();
             },
+          ),
+          const Divider(height: 1),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '单次最大工具轮数',
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '$_agentMaxIterations 轮',
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        color: cs.primary,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final limit in _agentMaxIterationsPresets)
+                      ChoiceChip(
+                        key: ValueKey('agent-max-iterations-chip-$limit'),
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        label: Text(
+                          '$limit 轮',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                        selected: _agentMaxIterations == limit,
+                        onSelected: (_) {
+                          HapticFeedback.selectionClick();
+                          setState(() => _agentMaxIterations = limit);
+                          _scheduleSave();
+                        },
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  '复杂脚本或数据分析任务容易超过默认 25 轮；达到上限时会提示「继续」而不静默中断',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                    fontSize: 11.5,
+                  ),
+                ),
+              ],
+            ),
           ),
         ]),
       ],

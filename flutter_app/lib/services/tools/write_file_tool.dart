@@ -1,7 +1,14 @@
+import '../../models/workspace.dart';
 import '../native_bridge.dart';
 import 'tool_registry.dart';
 
 class WriteFileTool extends Tool {
+  WriteFileTool({String? workspaceRoot})
+      : _workspaceRoot = WorkspaceMetadata.validateRootPath(workspaceRoot) ??
+            kDefaultWorkspaceRoot;
+
+  final String _workspaceRoot;
+
   @override
   String get name => 'write_file';
 
@@ -10,7 +17,7 @@ class WriteFileTool extends Tool {
       'Write content to a file in the Alpine Linux filesystem. '
       'Creates the file if it doesn\'t exist, overwrites if it does. '
       'Parent directories are created automatically. '
-      'Path must be within /root/workspace.';
+      'Path must stay within /root/workspace (relative paths resolve under $_workspaceRoot).';
 
   @override
   Map<String, dynamic> get inputSchema => {
@@ -19,7 +26,7 @@ class WriteFileTool extends Tool {
           'path': {
             'type': 'string',
             'description':
-                'Absolute path for the file (inside proot, under /root/workspace)',
+                'File path inside proot (absolute under /root/workspace or relative to $_workspaceRoot)',
           },
           'content': {
             'type': 'string',
@@ -33,8 +40,12 @@ class WriteFileTool extends Tool {
 
   static final _shellMetacharacters = RegExp(r"[;|&`$(){}!<>*?\[\]~#\\']");
 
-  static String? _resolvePath(String path) {
-    final segments = path.split('/').where((s) => s.isNotEmpty).toList();
+  String? _resolvePath(String path) {
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return null;
+    final candidate =
+        trimmed.startsWith('/') ? trimmed : '$_workspaceRoot/$trimmed';
+    final segments = candidate.split('/').where((s) => s.isNotEmpty).toList();
     final resolved = <String>[];
     for (final seg in segments) {
       if (seg == '.') continue;

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
 import '../models/model_capabilities.dart';
@@ -1868,10 +1869,23 @@ class LlmService {
         'type': 'enabled',
         'budget_tokens': config.thinkingBudget,
       };
-      // Increase max_tokens to accommodate thinking + response
-      body['max_tokens'] = config.thinkingBudget + config.maxTokens;
+      // Increase max_tokens to accommodate thinking + response while capping
+      // at 64K (standard Claude output ceiling) unless thinkingBudget itself
+      // requires a higher headroom.
+      body['max_tokens'] = _effectiveThinkingMaxTokens(
+        config.thinkingBudget,
+        config.maxTokens,
+      );
     }
     return body;
+  }
+
+  static const int _anthropicThinkingMaxTokensCap = 64000;
+
+  static int _effectiveThinkingMaxTokens(int thinkingBudget, int maxTokens) {
+    final combined = thinkingBudget + maxTokens;
+    final capped = math.min(combined, _anthropicThinkingMaxTokensCap);
+    return math.max(thinkingBudget + 1024, capped);
   }
 
   Map<String, String> _anthropicHeaders() {
@@ -1928,40 +1942,48 @@ class LlmService {
     final url = _joinEndpointUrl(config.baseUrl, '/v1/chat/completions');
     _validateApiHost(url);
     return _retryWithBackoff((attemptAbortTrigger, deadline) async {
-      final body = _buildOpenAIBody(system, messages, tools, stream: false);
-      final response = await _postJson(
-        Uri.parse(url),
-        headers: _openaiHeaders(),
-        body: jsonEncode(body),
-        attemptAbortTrigger: attemptAbortTrigger,
-        deadline: deadline,
-      );
-      if (response.statusCode == 400 &&
-          (_tryTokenKeyFallback(response.body) ||
-              _tryReasoningContentFallback(response.body) ||
-              _tryReasoningEffortFallback(response.body) ||
-              _tryTemperatureFallback(response.body))) {
-        final retryBody =
-            _buildOpenAIBody(system, messages, tools, stream: false);
-        final retryResponse = await _postJson(
+      var tokenKeyFlipped = false;
+      for (var compatAttempt = 0; compatAttempt < 4; compatAttempt++) {
+        final body = _buildOpenAIBody(system, messages, tools, stream: false);
+        final response = await _postJson(
           Uri.parse(url),
           headers: _openaiHeaders(),
-          body: jsonEncode(retryBody),
+          body: jsonEncode(body),
           attemptAbortTrigger: attemptAbortTrigger,
           deadline: deadline,
         );
-        if (retryResponse.statusCode != 200) {
-          throw Exception(
-              'OpenAI API error (${retryResponse.statusCode}): ${_sanitizeErrorBody(retryResponse.body)}');
+        if (response.statusCode == 200) {
+          return _parseOpenAIResponse(jsonDecode(response.body));
         }
-        return _parseOpenAIResponse(jsonDecode(retryResponse.body));
-      }
-      if (response.statusCode != 200) {
+        if (response.statusCode == 400 && compatAttempt < 3) {
+          final recovered = _applyOpenAI400CompatFallback(
+            response.body,
+            allowTokenKeyFlip: !tokenKeyFlipped,
+            onTokenKeyFlipped: () => tokenKeyFlipped = true,
+          );
+          if (recovered) continue;
+        }
         throw Exception(
-            'OpenAI API error (${response.statusCode}): ${_sanitizeErrorBody(response.body)}');
+          'OpenAI API error (${response.statusCode}): ${_sanitizeErrorBody(response.body)}',
+        );
       }
-      return _parseOpenAIResponse(jsonDecode(response.body));
+      throw StateError('unreachable');
     });
+  }
+
+  bool _applyOpenAI400CompatFallback(
+    String errorBody, {
+    required bool allowTokenKeyFlip,
+    required void Function() onTokenKeyFlipped,
+  }) {
+    if (allowTokenKeyFlip && _tryTokenKeyFallback(errorBody)) {
+      onTokenKeyFlipped();
+      return true;
+    }
+    if (_tryReasoningContentFallback(errorBody)) return true;
+    if (_tryReasoningEffortFallback(errorBody)) return true;
+    if (_tryTemperatureFallback(errorBody)) return true;
+    return false;
   }
 
   Stream<StreamEvent> _openaiStream(
@@ -1984,80 +2006,56 @@ class LlmService {
 
     Future<http.StreamedResponse> openStream() {
       return _retryWithBackoff((attemptAbortTrigger, attemptDeadline) async {
-        final request = _abortableRequest(
-          'POST',
-          Uri.parse(url),
-          headers: _openaiHeaders(),
-          body: jsonEncode(body),
-          attemptAbortTrigger: attemptAbortTrigger,
-          deadline: attemptDeadline,
-        );
-        final response = await _client.send(request);
-        if (response.statusCode == 400) {
-          final errorBody = await response.stream.bytesToString();
-          if (includeUsage && _isStreamUsageUnsupportedError(errorBody)) {
-            await _capabilityRegistry
-                .markOpenAIStreamUsageUnsupported(config.baseUrl);
-            includeUsage = false;
-            body = _buildOpenAIBody(
-              system,
-              messages,
-              tools,
-              stream: true,
-              includeStreamUsage: false,
-            );
-            final retryReq = _abortableRequest(
-              'POST',
-              Uri.parse(url),
-              headers: _openaiHeaders(),
-              body: jsonEncode(body),
-              attemptAbortTrigger: attemptAbortTrigger,
-              deadline: attemptDeadline,
-            );
-            final retryResp = await _client.send(retryReq);
-            if (retryResp.statusCode != 200) {
-              final retryErr = await retryResp.stream.bytesToString();
-              throw Exception(
-                  'OpenAI API error (${retryResp.statusCode}): ${_sanitizeErrorBody(retryErr)}');
-            }
-            return retryResp;
+        var tokenKeyFlipped = false;
+        for (var compatAttempt = 0; compatAttempt < 5; compatAttempt++) {
+          final request = _abortableRequest(
+            'POST',
+            Uri.parse(url),
+            headers: _openaiHeaders(),
+            body: jsonEncode(body),
+            attemptAbortTrigger: attemptAbortTrigger,
+            deadline: attemptDeadline,
+          );
+          final response = await _client.send(request);
+          if (response.statusCode == 200) {
+            return response;
           }
-          if (_tryTokenKeyFallback(errorBody) ||
-              _tryReasoningContentFallback(errorBody) ||
-              _tryReasoningEffortFallback(errorBody) ||
-              _tryTemperatureFallback(errorBody)) {
-            body = _buildOpenAIBody(
-              system,
-              messages,
-              tools,
-              stream: true,
-              includeStreamUsage: includeUsage,
-            );
-            final retryReq = _abortableRequest(
-              'POST',
-              Uri.parse(url),
-              headers: _openaiHeaders(),
-              body: jsonEncode(body),
-              attemptAbortTrigger: attemptAbortTrigger,
-              deadline: attemptDeadline,
-            );
-            final retryResp = await _client.send(retryReq);
-            if (retryResp.statusCode != 200) {
-              final retryErr = await retryResp.stream.bytesToString();
-              throw Exception(
-                  'OpenAI API error (${retryResp.statusCode}): ${_sanitizeErrorBody(retryErr)}');
+          final errorBody = await response.stream.bytesToString();
+          if (response.statusCode == 400 && compatAttempt < 4) {
+            if (includeUsage && _isStreamUsageUnsupportedError(errorBody)) {
+              await _capabilityRegistry
+                  .markOpenAIStreamUsageUnsupported(config.baseUrl);
+              includeUsage = false;
+              body = _buildOpenAIBody(
+                system,
+                messages,
+                tools,
+                stream: true,
+                includeStreamUsage: false,
+              );
+              continue;
             }
-            return retryResp;
+            final recovered = _applyOpenAI400CompatFallback(
+              errorBody,
+              allowTokenKeyFlip: !tokenKeyFlipped,
+              onTokenKeyFlipped: () => tokenKeyFlipped = true,
+            );
+            if (recovered) {
+              body = _buildOpenAIBody(
+                system,
+                messages,
+                tools,
+                stream: true,
+                includeStreamUsage: includeUsage,
+              );
+              continue;
+            }
           }
           throw Exception(
-              'OpenAI API error (400): ${_sanitizeErrorBody(errorBody)}');
+            'OpenAI API error (${response.statusCode}): ${_sanitizeErrorBody(errorBody)}',
+          );
         }
-        if (response.statusCode != 200) {
-          final errorBody = await response.stream.bytesToString();
-          throw Exception(
-              'OpenAI API error (${response.statusCode}): ${_sanitizeErrorBody(errorBody)}');
-        }
-        return response;
+        throw StateError('unreachable');
       }, deadline: deadline);
     }
 
@@ -2113,6 +2111,16 @@ class LlmService {
       }
 
       try {
+        final streamError = event['error'];
+        if (streamError != null) {
+          streamFailed = true;
+          final rawMsg = streamError is Map
+              ? (streamError['message']?.toString() ?? jsonEncode(streamError))
+              : streamError.toString();
+          yield StreamError('OpenAI API error: ${_sanitizeErrorBody(rawMsg)}');
+          return;
+        }
+
         // Parse usage from streaming chunk (OpenAI sends it in final chunk)
         final usage = event['usage'] as Map<String, dynamic>?;
         if (usage != null) {
@@ -2142,7 +2150,9 @@ class LlmService {
             yield TextDelta(content);
           }
         }
-        final reasoningContent = delta['reasoning_content'] as String?;
+        final reasoningContent =
+            (delta['reasoning_content'] as String?) ??
+                (delta['reasoning'] as String?);
         if (reasoningContent != null) {
           if (reasoningContent.isNotEmpty) {
             currentReasoningContent.write(reasoningContent);
@@ -2316,7 +2326,10 @@ class LlmService {
     final body = <String, dynamic>{
       'model': modelIdFromDisplay(config.model),
       if (thinkingEnabled)
-        'max_completion_tokens': config.thinkingBudget + config.maxTokens
+        'max_completion_tokens': _effectiveThinkingMaxTokens(
+          config.thinkingBudget,
+          config.maxTokens,
+        )
       else
         tokenLimitKey: config.maxTokens,
       'messages': openaiMessages,
@@ -2500,7 +2513,9 @@ class LlmService {
       }
       content = buf.toString();
     }
-    final reasoningContent = message['reasoning_content'] as String?;
+    final reasoningContent =
+        (message['reasoning_content'] as String?) ??
+            (message['reasoning'] as String?);
     if ((content != null && content.isNotEmpty) ||
         (reasoningContent != null && reasoningContent.isNotEmpty)) {
       blocks.add(ContentBlock(

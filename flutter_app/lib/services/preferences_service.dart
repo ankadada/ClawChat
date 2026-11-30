@@ -1773,6 +1773,17 @@ class PreferencesService {
       'memoryEnabled': memoryEnabled,
       'deniedToolNames': deniedToolNames.toList()..sort(),
       'bashCommandDenyPatterns': bashCommandDenyPatterns,
+      'bashCommandAllowPrefixes': bashCommandAllowPrefixes,
+      'auxModel': auxModel,
+      'fallbackModels': fallbackModels,
+      'mountSharedStorage': mountSharedStorage,
+      'voiceConversationMode': voiceConversationMode,
+      'quickPromptTemplates': quickPromptTemplates,
+      'mediaProfileId': mediaProfileId,
+      'imageGenModels': imageGenModels,
+      'ttsModels': ttsModels,
+      'sttModels': sttModels,
+      'videoGenModels': videoGenModels,
       'allowAccessibilityUi': allowAccessibilityUi,
       'temperature': temperature,
     };
@@ -1852,6 +1863,58 @@ class PreferencesService {
     if (importedBashDenyPatterns != null) {
       bashCommandDenyPatterns = importedBashDenyPatterns;
     }
+    final importedBashAllowPrefixes =
+        _stringList(settings['bashCommandAllowPrefixes']);
+    if (importedBashAllowPrefixes != null) {
+      bashCommandAllowPrefixes = importedBashAllowPrefixes;
+    }
+    if (settings.containsKey('auxModel')) {
+      final value = settings['auxModel'];
+      if (value is String) {
+        auxModel = value;
+      } else if (value == null) {
+        auxModel = null;
+      }
+    }
+    final importedFallbackModels = _stringList(settings['fallbackModels']);
+    if (importedFallbackModels != null) {
+      fallbackModels = importedFallbackModels;
+    }
+    if (settings['mountSharedStorage'] is bool) {
+      mountSharedStorage = settings['mountSharedStorage'] as bool;
+    }
+    if (settings['voiceConversationMode'] is bool) {
+      voiceConversationMode = settings['voiceConversationMode'] as bool;
+    }
+    final importedQuickTemplates =
+        _stringList(settings['quickPromptTemplates']);
+    if (importedQuickTemplates != null) {
+      quickPromptTemplates = importedQuickTemplates;
+    }
+    if (settings.containsKey('mediaProfileId')) {
+      final value = settings['mediaProfileId'];
+      if (value is String) {
+        mediaProfileId = value;
+      } else if (value == null) {
+        mediaProfileId = null;
+      }
+    }
+    final importedImageGenModels = _stringList(settings['imageGenModels']);
+    if (importedImageGenModels != null) {
+      imageGenModels = importedImageGenModels;
+    }
+    final importedTtsModels = _stringList(settings['ttsModels']);
+    if (importedTtsModels != null) {
+      ttsModels = importedTtsModels;
+    }
+    final importedSttModels = _stringList(settings['sttModels']);
+    if (importedSttModels != null) {
+      sttModels = importedSttModels;
+    }
+    final importedVideoGenModels = _stringList(settings['videoGenModels']);
+    if (importedVideoGenModels != null) {
+      videoGenModels = importedVideoGenModels;
+    }
     if (settings['allowAccessibilityUi'] is bool) {
       allowAccessibilityUi = settings['allowAccessibilityUi'] as bool;
     }
@@ -1925,6 +1988,17 @@ class PreferencesService {
       _writeBool(_keyMemoryEnabled, memoryEnabled),
       _writeStringList(_keyDeniedToolNames, deniedToolNames.toList()..sort()),
       _writeStringList(_keyBashCommandDenyPatterns, bashCommandDenyPatterns),
+      _writeStringList(_keyBashCommandAllowPrefixes, bashCommandAllowPrefixes),
+      _writeString(_keyAuxModel, auxModel),
+      _writeStringList(_keyFallbackModels, fallbackModels),
+      _writeBool(_keyMountSharedStorage, mountSharedStorage),
+      _writeBool(_keyVoiceConversationMode, voiceConversationMode),
+      _writeStringList(_keyQuickPromptTemplates, quickPromptTemplates),
+      _writeString(_keyMediaProfileId, mediaProfileId),
+      _writeStringList(_keyImageGenModels, imageGenModels),
+      _writeStringList(_keyTtsModels, ttsModels),
+      _writeStringList(_keySttModels, sttModels),
+      _writeStringList(_keyVideoGenModels, videoGenModels),
       _writeBool(_keyAllowAccessibilityUi, allowAccessibilityUi),
     ]);
     await _persistModelGroups();

@@ -213,6 +213,7 @@ class ChatProvider extends ChangeNotifier {
   final Map<String, _SessionRunState> _sessionRuns = {};
   Map<String, String> _drafts = {};
   final Map<String, String> _queuedMessages = {};
+  final Map<String, List<PreparedAttachment>> _queuedAttachments = {};
   final Map<String, List<String>> _followUpSuggestions = {};
   List<PreparedAttachment> _pendingAttachments = [];
   bool _accessibilityServiceEnabled = false;
@@ -1159,6 +1160,7 @@ class ChatProvider extends ChangeNotifier {
     }
     _sessionRuns.remove(sessionId)?.dispose();
     _queuedMessages.remove(sessionId);
+    _queuedAttachments.remove(sessionId);
     _followUpSuggestions.remove(sessionId);
     _sessions.removeWhere((s) => s.id == sessionId);
     await _storage.deleteSession(sessionId);
@@ -1189,6 +1191,8 @@ class ChatProvider extends ChangeNotifier {
       run.sessionApprovedTools.clear();
     }
     session.messages.clear();
+    _queuedMessages.remove(session.id);
+    _queuedAttachments.remove(session.id);
     _followUpSuggestions.remove(session.id);
     session.contextSummary = null;
     session.codexThreadId = null;
@@ -1751,23 +1755,53 @@ class ChatProvider extends ChangeNotifier {
   // ── Send & Agent Execution ──────────────────────────────────────
 
   /// Currently queued follow-up text waiting for the active run in this session.
-  String? get currentQueuedMessage =>
-      _currentSessionId == null ? null : _queuedMessages[_currentSessionId!];
+  String? get currentQueuedMessage {
+    final sid = _currentSessionId;
+    if (sid == null) return null;
+    final text = _queuedMessages[sid];
+    final files = _queuedAttachments[sid];
+    if (text != null && text.trim().isNotEmpty) {
+      if (files != null && files.isNotEmpty) {
+        return '$text（+${files.length} 个附件）';
+      }
+      return text;
+    }
+    if (files != null && files.isNotEmpty) {
+      return '${files.length} 个附件';
+    }
+    return null;
+  }
 
   /// Queues a follow-up message to be sent automatically once the active run
-  /// finishes (or immediately if the user taps "立即插话").
-  void queueMessage(String text) {
+  /// finishes (or immediately if the user taps "立即插话"). Multiple queued
+  /// messages append cleanly instead of overwriting earlier instructions.
+  void queueMessage(
+    String text, {
+    List<PreparedAttachment>? attachments,
+    String? sessionId,
+  }) {
     final trimmed = text.trim();
-    final sid = _currentSessionId;
-    if (trimmed.isEmpty || sid == null) return;
-    _queuedMessages[sid] = trimmed;
+    final files = attachments ?? const <PreparedAttachment>[];
+    final sid = sessionId ?? _currentSessionId;
+    if ((trimmed.isEmpty && files.isEmpty) || sid == null) return;
+    if (trimmed.isNotEmpty) {
+      final existing = _queuedMessages[sid]?.trim() ?? '';
+      _queuedMessages[sid] =
+          existing.isEmpty ? trimmed : '$existing\n$trimmed';
+    }
+    if (files.isNotEmpty) {
+      final current = _queuedAttachments[sid] ?? <PreparedAttachment>[];
+      _queuedAttachments[sid] = [...current, ...files];
+    }
     _safeNotify();
   }
 
   void clearQueuedMessage([String? sessionId]) {
     final sid = sessionId ?? _currentSessionId;
     if (sid == null) return;
-    if (_queuedMessages.remove(sid) != null) {
+    final removedText = _queuedMessages.remove(sid) != null;
+    final removedFiles = _queuedAttachments.remove(sid) != null;
+    if (removedText || removedFiles) {
       _safeNotify();
     }
   }
@@ -1778,13 +1812,21 @@ class ChatProvider extends ChangeNotifier {
     final sid = _currentSessionId;
     if (sid == null) return;
     final queued = _queuedMessages.remove(sid);
-    if (queued == null || queued.trim().isEmpty) return;
+    final queuedFiles = _queuedAttachments.remove(sid);
+    if ((queued == null || queued.trim().isEmpty) &&
+        (queuedFiles == null || queuedFiles.isEmpty)) {
+      return;
+    }
     if (isRunning) {
       cancelAgent();
       await Future<void>.delayed(Duration.zero);
     }
     if (_disposed) return;
-    await sendMessage(queued);
+    await sendMessage(
+      queued ?? '',
+      attachments: queuedFiles,
+      sessionId: sid,
+    );
   }
 
   /// Parses direct slash commands `/image <prompt>` or `/video <prompt>` that
@@ -1852,8 +1894,15 @@ class ChatProvider extends ChangeNotifier {
     _followUpSuggestions.remove(targetSession.id);
 
     if (isSessionRunning(targetSession.id)) {
-      if (trimmed.isNotEmpty) {
-        _queuedMessages[targetSession.id] = trimmed;
+      if (trimmed.isNotEmpty || files.isNotEmpty) {
+        queueMessage(
+          trimmed,
+          attachments: files,
+          sessionId: targetSession.id,
+        );
+        if (targetSession.id == _currentSessionId && files.isNotEmpty) {
+          _pendingAttachments = [];
+        }
         await saveDraft(targetSession.id, '');
         _safeNotify();
       }
@@ -2070,7 +2119,8 @@ class ChatProvider extends ChangeNotifier {
       final willRunQueuedFollowUp = completedNormally &&
           !_disposed &&
           isCurrentRun &&
-          (_queuedMessages[session.id]?.trim().isNotEmpty ?? false);
+          ((_queuedMessages[session.id]?.trim().isNotEmpty ?? false) ||
+              (_queuedAttachments[session.id]?.isNotEmpty ?? false));
       if (!willRunQueuedFollowUp &&
           !_disposed &&
           isCurrentRun &&
@@ -2085,8 +2135,14 @@ class ChatProvider extends ChangeNotifier {
       }
       if (willRunQueuedFollowUp) {
         final nextQueued = _queuedMessages.remove(session.id);
-        if (nextQueued != null && nextQueued.trim().isNotEmpty) {
-          unawaited(sendMessage(nextQueued, sessionId: session.id));
+        final nextAttachments = _queuedAttachments.remove(session.id);
+        if ((nextQueued != null && nextQueued.trim().isNotEmpty) ||
+            (nextAttachments != null && nextAttachments.isNotEmpty)) {
+          unawaited(sendMessage(
+            nextQueued ?? '',
+            attachments: nextAttachments,
+            sessionId: session.id,
+          ));
         }
       }
     }
@@ -2128,11 +2184,27 @@ class ChatProvider extends ChangeNotifier {
   Future<void> retrySession(String sessionId) =>
       regenerateLastResponse(sessionId: sessionId);
 
+  /// Dismisses the error status bar for the active (or specified) session.
+  void clearError({String? sessionId}) {
+    final targetId = sessionId ?? _currentSessionId;
+    final run = _existingRunState(targetId);
+    if (run == null) return;
+    if (run.errorMessage == null && run.status != AgentStatus.error) return;
+    run.errorMessage = null;
+    if (run.status == AgentStatus.error) {
+      run.status = AgentStatus.idle;
+    }
+    _safeNotify();
+  }
+
   void cancelAgent({String? sessionId}) {
     final targetId = sessionId ?? _currentSessionId;
     if (targetId == null) return;
     final run = _existingRunState(targetId);
     if (run == null) return;
+
+    final partialText = run.streamingText;
+    final partialReasoning = run.streamingReasoning;
 
     run.runToken++;
     run.cancelLongToolTimer();
@@ -2177,9 +2249,29 @@ class ChatProvider extends ChangeNotifier {
       NativeBridge.stopAgentServiceForSession(targetId).catchError((_) => false),
     );
     final session = _sessions.where((s) => s.id == targetId).firstOrNull;
-    if (session != null && session.inFlightAgentRun != null) {
-      session.inFlightAgentRun = null;
-      unawaited(_storage.saveSession(session).catchError((_) {}));
+    if (session != null) {
+      var dirty = false;
+      if (partialText.trim().isNotEmpty) {
+        session.messages.add(ChatMessage(
+          role: 'assistant',
+          content: [
+            TextContent(
+              partialText,
+              reasoningContent:
+                  partialReasoning.trim().isEmpty ? null : partialReasoning,
+            ),
+          ],
+        ));
+        session.updatedAt = DateTime.now();
+        dirty = true;
+      }
+      if (session.inFlightAgentRun != null) {
+        session.inFlightAgentRun = null;
+        dirty = true;
+      }
+      if (dirty) {
+        unawaited(_storage.saveSession(session).catchError((_) {}));
+      }
     }
     _safeNotify();
   }
@@ -2576,10 +2668,12 @@ class ChatProvider extends ChangeNotifier {
         ? session.modelOverride!
         : profile.model;
 
+    final workspaceRoot = workspaceForSession(session).rootPath;
     final tools = ToolRegistry.withDefaults(
       prefs: _prefs,
       skillService: _skillService,
       browserService: _browserService,
+      workspaceRoot: workspaceRoot,
     );
 
     final policy = ToolPolicy(
@@ -2623,13 +2717,13 @@ class ChatProvider extends ChangeNotifier {
             !isCodexCli && candidateIdx + 1 < modelCandidates.length;
 
         Stream<AgentEvent> eventStream;
+        String? activeAssemblyId;
         if (isCodexCli) {
           final runner = _codexRunnerFactory != null
               ? _codexRunnerFactory()
               : CodexCliRunner(mountStorage: _prefs.mountSharedStorage);
           run.activeCodexRunner = runner;
           final prompt = _buildCodexPrompt(session);
-          final workspaceRoot = workspaceForSession(session).rootPath;
           try {
             codexBridge = await CodexToolBridge.start(
               tools: tools,
@@ -2689,22 +2783,94 @@ class ChatProvider extends ChangeNotifier {
           run.activeLlm = llm;
           run.activeAgent = agent;
 
-          final systemPrompt = (session.systemPrompt?.trim().isNotEmpty == true)
+          final baseSystemPrompt = (session.systemPrompt?.trim().isNotEmpty ==
+                  true)
               ? session.systemPrompt!
               : (_prefs.systemPrompt?.trim().isNotEmpty == true
                   ? _prefs.systemPrompt!
                   : AppConstants.defaultSystemPrompt);
 
-          final apiMessages = buildCrossEngineApiMessages(session.messages);
+          final fullApiMessages = buildCrossEngineApiMessages(session.messages);
+          final toolDefs = tools.getToolDefinitions(sessionId: session.id);
+          final toolDefMaps = toolDefs
+              .map((t) => apiFormat == ApiFormat.anthropic
+                  ? t.toAnthropicJson()
+                  : t.toOpenAIJson())
+              .toList(growable: false);
+
+          final assembly = await _contextManager.assembleForSend(
+            ContextSendRequest(
+              sessionId: session.id,
+              fullApiMessages: fullApiMessages,
+              existingSummary: session.contextSummary,
+              llmConfig: llmConfig,
+              systemPrompt: baseSystemPrompt,
+              capabilities: llm.resolvedModelProfile.capabilities,
+              toolDefinitions: toolDefMaps,
+              contextTokenBudget: _prefs.contextTokenBudget,
+              autoCompact: _prefs.autoCompact,
+              activeProfileId: profile.id,
+            ),
+          );
+          activeAssemblyId = assembly.assemblyId;
+
+          if (assembly.patch.hasSummaryUpdate) {
+            session.contextSummary = assembly.patch.nextSummary;
+          }
+          var addedContextNotice = false;
+          var emittedSummaryNotice = false;
+          for (final notice in assembly.patch.notices) {
+            final noticeText = switch (notice.type) {
+              ContextNoticeType.summaryCompacted =>
+                '已自动压缩早期上下文（覆盖 ${notice.coveredMessageCount} 条历史消息）',
+              ContextNoticeType.truncated =>
+                '已自动裁剪 ${notice.droppedMessageCount} 条早期消息以适配上下文预算',
+              ContextNoticeType.summaryFailed => null,
+            };
+            if (noticeText != null) {
+              if (notice.type == ContextNoticeType.summaryCompacted) {
+                emittedSummaryNotice = true;
+              }
+              session.messages.add(ChatMessage(
+                role: 'assistant',
+                content: [TextContent(noticeText)],
+                isSystemNotice: true,
+              ));
+              addedContextNotice = true;
+            }
+          }
+          if (!emittedSummaryNotice &&
+              assembly.patch.hasSummaryUpdate &&
+              assembly.patch.nextSummary != null) {
+            session.messages.add(ChatMessage(
+              role: 'assistant',
+              content: [
+                TextContent(
+                  '已自动压缩早期上下文（覆盖 ${assembly.patch.nextSummary!.coveredMessageCount} 条历史消息）',
+                ),
+              ],
+              isSystemNotice: true,
+            ));
+            addedContextNotice = true;
+          }
+          if (assembly.patch.hasSummaryUpdate || addedContextNotice) {
+            session.updatedAt = DateTime.now();
+            await _storage.saveSession(session);
+            _safeNotify();
+          }
+
           eventStream = agent.run(
-            messages: apiMessages,
-            systemPrompt: systemPrompt,
+            messages: assembly.messages,
+            systemPrompt: assembly.systemPrompt,
             maxIterations: _prefs.agentMaxIterations,
             sessionId: session.id,
             runAttemptId: runAttemptId,
             envVars: _prefs.envVars,
             memoryEnabled: _prefs.memoryEnabled,
             historyMessages: session.messages,
+            workspaceRoot: workspaceRoot,
+            contextTokenBudget: _prefs.contextTokenBudget,
+            autoCompact: _prefs.autoCompact,
           );
         }
 
@@ -2717,9 +2883,11 @@ class ChatProvider extends ChangeNotifier {
         var shouldFallbackNext = false;
 
         Future<void> flushAssistantAndTools() async {
-          if (currentTurnText.isNotEmpty || currentTurnToolUses.isNotEmpty) {
+          if (currentTurnText.isNotEmpty ||
+              currentTurnReasoning.isNotEmpty ||
+              currentTurnToolUses.isNotEmpty) {
             final blocks = <MessageContent>[
-              if (currentTurnText.isNotEmpty)
+              if (currentTurnText.isNotEmpty || currentTurnReasoning.isNotEmpty)
                 TextContent(
                   currentTurnText.toString(),
                   reasoningContent: currentTurnReasoning.isEmpty
@@ -2907,6 +3075,14 @@ class ChatProvider extends ChangeNotifier {
               run.streamFlusher.cancel();
               producedOutputInAttempt = true;
               run.cancelLongToolTimer();
+              if (activeAssemblyId != null) {
+                _contextManager.recordCompletion(
+                  assemblyId: activeAssemblyId,
+                  usage: event.usage,
+                  hadToolCalls: event.hadToolCalls,
+                );
+                activeAssemblyId = null;
+              }
               await flushAssistantAndTools();
               if (session.messages.isNotEmpty &&
                   session.messages.last.role == 'assistant') {
@@ -2922,6 +3098,19 @@ class ChatProvider extends ChangeNotifier {
                   cacheCreationInputTokens:
                       event.usage?.cacheCreationInputTokens,
                 );
+              }
+              if (event.reachedMaxIterations) {
+                session.messages.add(ChatMessage(
+                  role: 'assistant',
+                  content: [
+                    TextContent(
+                      '已达到单次最大工具执行轮数上限（${_prefs.agentMaxIterations} 轮），回复「继续」可接着执行，或在「设置 → 模型与 API」调高上限。',
+                    ),
+                  ],
+                  isSystemNotice: true,
+                ));
+                session.updatedAt = DateTime.now();
+                await _storage.saveSession(session);
               }
               run.status = AgentStatus.idle;
               run.streamingText = '';
@@ -3027,6 +3216,10 @@ class ChatProvider extends ChangeNotifier {
             }
           }
         } finally {
+          if (activeAssemblyId != null) {
+            _contextManager.discardCompletion(activeAssemblyId);
+            activeAssemblyId = null;
+          }
           run.activeLlm?.dispose();
           run.activeLlm = null;
           run.activeAgent = null;
@@ -3062,7 +3255,8 @@ class ChatProvider extends ChangeNotifier {
       final willRunQueuedFollowUp = completedNormally &&
           !_disposed &&
           isCurrentRun &&
-          (_queuedMessages[session.id]?.trim().isNotEmpty ?? false);
+          ((_queuedMessages[session.id]?.trim().isNotEmpty ?? false) ||
+              (_queuedAttachments[session.id]?.isNotEmpty ?? false));
 
       if (completedNormally && !_disposed && isCurrentRun) {
         unawaited(_maybeGenerateAuxTitle(
@@ -3106,8 +3300,14 @@ class ChatProvider extends ChangeNotifier {
       }
       if (willRunQueuedFollowUp) {
         final nextQueued = _queuedMessages.remove(session.id);
-        if (nextQueued != null && nextQueued.trim().isNotEmpty) {
-          unawaited(sendMessage(nextQueued, sessionId: session.id));
+        final nextAttachments = _queuedAttachments.remove(session.id);
+        if ((nextQueued != null && nextQueued.trim().isNotEmpty) ||
+            (nextAttachments != null && nextAttachments.isNotEmpty)) {
+          unawaited(sendMessage(
+            nextQueued ?? '',
+            attachments: nextAttachments,
+            sessionId: session.id,
+          ));
         }
       }
     }

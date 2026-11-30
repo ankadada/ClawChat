@@ -132,12 +132,22 @@ class ToolRegistry {
     PreferencesService? prefs,
     SkillService? skillService,
     BrowserService? browserService,
+    String? workspaceRoot,
   }) {
     final registry = ToolRegistry();
     final resolvedPrefs = prefs ?? PreferencesService();
-    registry.register(BashTool(prefs: prefs), risk: ToolRisk.dangerous);
-    registry.register(ReadFileTool(), risk: ToolRisk.safe);
-    registry.register(WriteFileTool(), risk: ToolRisk.moderate);
+    registry.register(
+      BashTool(prefs: prefs, workingDir: workspaceRoot),
+      risk: ToolRisk.dangerous,
+    );
+    registry.register(
+      ReadFileTool(workspaceRoot: workspaceRoot),
+      risk: ToolRisk.safe,
+    );
+    registry.register(
+      WriteFileTool(workspaceRoot: workspaceRoot),
+      risk: ToolRisk.moderate,
+    );
     registry.register(
       BrowserTool(browser: browserService),
       risk: ToolRisk.safe,

@@ -1,14 +1,22 @@
+import '../../models/workspace.dart';
 import '../native_bridge.dart';
 import 'tool_registry.dart';
 
 class ReadFileTool extends Tool {
+  ReadFileTool({String? workspaceRoot})
+      : _workspaceRoot = WorkspaceMetadata.validateRootPath(workspaceRoot) ??
+            kDefaultWorkspaceRoot;
+
+  final String _workspaceRoot;
+
   @override
   String get name => 'read_file';
 
   @override
   String get description =>
       'Read the contents of a file from the Alpine Linux filesystem. '
-      'Provide the absolute path inside the proot environment (e.g., /root/workspace/main.py). '
+      'Provide a path inside the proot workspace (absolute like $_workspaceRoot/main.py '
+      'or relative to $_workspaceRoot). '
       'Supports optional line range with offset and limit.';
 
   @override
@@ -83,7 +91,11 @@ class ReadFileTool extends Tool {
   static const _allowedRoot = '/root/workspace';
 
   String? _resolvePath(String path) {
-    final segments = path.split('/').where((s) => s.isNotEmpty).toList();
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return null;
+    final candidate =
+        trimmed.startsWith('/') ? trimmed : '$_workspaceRoot/$trimmed';
+    final segments = candidate.split('/').where((s) => s.isNotEmpty).toList();
     final resolved = <String>[];
     for (final seg in segments) {
       if (seg == '.') continue;
