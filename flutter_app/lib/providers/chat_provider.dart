@@ -134,7 +134,9 @@ class _SessionRunState {
   int runToken = 0;
   DateTime? lastNotificationProgressAt;
   String? lastNotificationStatusKey;
-  final StreamFlushScheduler streamFlusher = StreamFlushScheduler();
+  final StreamFlushScheduler streamFlusher = StreamFlushScheduler(
+    maxDelay: const Duration(milliseconds: 24),
+  );
 
   bool get isRunning =>
       status == AgentStatus.thinking ||
@@ -201,6 +203,7 @@ class ChatProvider extends ChangeNotifier {
   Timer? _speakingTimer;
   Timer? _scheduleTicker;
   final Set<String> _runningScheduledTaskIds = {};
+  final ValueNotifier<int> _streamingRevision = ValueNotifier<int>(0);
 
   ChatProvider({
     PreferencesService? prefs,
@@ -264,6 +267,9 @@ class ChatProvider extends ChangeNotifier {
       _existingRunState(_currentSessionId)?.streamingText ?? '';
   String get streamingReasoning =>
       _existingRunState(_currentSessionId)?.streamingReasoning ?? '';
+  /// Lightweight tick fired on each streaming text/reasoning flush so the
+  /// live streaming bubble can repaint without rebuilding the entire ChatScreen.
+  ValueListenable<int> get streamingRevision => _streamingRevision;
   String? get activeToolName =>
       _existingRunState(_currentSessionId)?.activeToolName;
   bool get activeToolBackgrounded =>
@@ -2510,11 +2516,24 @@ class ChatProvider extends ChangeNotifier {
           await _storage.saveSession(session);
         }
 
+        void syncStreamingBuffers({bool notifyFull = false}) {
+          if (_disposed || runToken != run.runToken) return;
+          run.streamingText = currentTurnText.toString();
+          run.streamingReasoning = currentTurnReasoning.toString();
+          if (notifyFull) {
+            _safeNotify();
+            _notifyStreamingTick();
+          } else if (session.id == _currentSessionId) {
+            _notifyStreamingTick();
+          }
+        }
+
         try {
           await for (final event in eventStream) {
             if (_disposed || runToken != run.runToken) break;
 
             if (event is AgentThinking) {
+              run.streamFlusher.cancel();
               run.status = AgentStatus.thinking;
               run.activeToolName = null;
               run.cancelLongToolTimer();
@@ -2527,31 +2546,69 @@ class ChatProvider extends ChangeNotifier {
               );
               _safeNotify();
             } else if (event is AgentStreamReset) {
+              run.streamFlusher.cancel();
               currentTurnText.clear();
               currentTurnReasoning.clear();
               run.streamingText = '';
               run.streamingReasoning = '';
               _safeNotify();
+              _notifyStreamingTick();
             } else if (event is AgentReasoningDelta) {
+              final wasHidden = run.status != AgentStatus.streaming ||
+                  (run.streamingText.isEmpty && run.streamingReasoning.isEmpty);
               currentTurnReasoning.write(event.text);
-              run.streamingReasoning = currentTurnReasoning.toString();
               run.status = AgentStatus.streaming;
-              run.streamFlusher.schedule(delta: event.text, flush: _safeNotify);
+              if (wasHidden) {
+                run.streamFlusher.flushNow(
+                  () => syncStreamingBuffers(notifyFull: true),
+                );
+              } else {
+                run.streamFlusher.schedule(
+                  delta: event.text,
+                  flushOnBoundary: false,
+                  flush: syncStreamingBuffers,
+                );
+              }
             } else if (event is AgentTextDelta) {
               producedOutputInAttempt = true;
+              final wasHidden = run.status != AgentStatus.streaming ||
+                  (run.streamingText.isEmpty && run.streamingReasoning.isEmpty);
               currentTurnText.write(event.text);
-              run.streamingText = currentTurnText.toString();
               run.status = AgentStatus.streaming;
-              _pushAgentNotificationProgress(
-                session,
-                run: run,
-                runToken: runToken,
-                status: 'streaming',
-                previewText: run.streamingText,
-                throttle: true,
-              );
-              run.streamFlusher.schedule(delta: event.text, flush: _safeNotify);
+              if (wasHidden) {
+                run.streamFlusher.flushNow(
+                  () => syncStreamingBuffers(notifyFull: true),
+                );
+                _pushAgentNotificationProgress(
+                  session,
+                  run: run,
+                  runToken: runToken,
+                  status: 'streaming',
+                  previewText: run.streamingText,
+                  throttle: true,
+                );
+              } else {
+                run.streamFlusher.schedule(
+                  delta: event.text,
+                  flush: () {
+                    syncStreamingBuffers();
+                    _pushAgentNotificationProgress(
+                      session,
+                      run: run,
+                      runToken: runToken,
+                      status: 'streaming',
+                      previewText: run.streamingText,
+                      throttle: true,
+                    );
+                  },
+                );
+              }
             } else if (event is AgentToolStart) {
+              run.streamFlusher.cancel();
+              if (currentTurnText.isNotEmpty || currentTurnReasoning.isNotEmpty) {
+                run.streamingText = currentTurnText.toString();
+                run.streamingReasoning = currentTurnReasoning.toString();
+              }
               producedOutputInAttempt = true;
               run.status = AgentStatus.tooling;
               run.activeToolName = event.toolName;
@@ -2613,11 +2670,13 @@ class ChatProvider extends ChangeNotifier {
               run.activeToolName = null;
               _safeNotify();
             } else if (event is AgentIterationDone) {
+              run.streamFlusher.cancel();
               await flushAssistantAndTools();
               run.streamingText = '';
               run.streamingReasoning = '';
               _safeNotify();
             } else if (event is AgentComplete) {
+              run.streamFlusher.cancel();
               producedOutputInAttempt = true;
               run.cancelLongToolTimer();
               await flushAssistantAndTools();
@@ -2643,6 +2702,7 @@ class ChatProvider extends ChangeNotifier {
               completedNormally = true;
               _safeNotify();
             } else if (event is AgentError) {
+              run.streamFlusher.cancel();
               run.cancelLongToolTimer();
               var classified = ProviderErrorClassifier.classify(
                 event.cause ?? event.message,
@@ -2933,6 +2993,12 @@ class ChatProvider extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
+  void _notifyStreamingTick() {
+    if (!_disposed) {
+      _streamingRevision.value++;
+    }
+  }
+
   @override
   void dispose() {
     _disposed = true;
@@ -2944,6 +3010,7 @@ class ChatProvider extends ChangeNotifier {
       run.dispose();
     }
     _sessionRuns.clear();
+    _streamingRevision.dispose();
     _draftStore.dispose();
     super.dispose();
   }

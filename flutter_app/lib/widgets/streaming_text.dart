@@ -1,12 +1,12 @@
-import 'package:flutter/material.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import '../l10n/app_strings.dart';
 import 'code_block.dart';
 import 'markdown_table_view.dart';
 import 'math_renderer.dart';
 import 'tool_call_card.dart';
-import '../l10n/app_strings.dart';
 
 /// Temporarily repairs an unfinished trailing Markdown line during streaming so
 /// unclosed `**bold**` or `` `code` `` renders smoothly without flashing raw
@@ -17,7 +17,8 @@ String repairStreamingMarkdownTail(String trailing) {
   final trimmed = trailing.trim();
   if (trimmed.isEmpty) return trailing;
   // Suppress bare incomplete block markers or half-typed code fences / image links.
-  if (RegExp(r'^(?:#{1,6}|[-*>]|`{1,3}[a-zA-Z0-9_-]*|\*\*|!\[[^\]]*(?:\]\([^)]*)?)$')
+  if (RegExp(
+          r'^(?:#{1,6}|[-*>]|`{1,3}[a-zA-Z0-9_-]*|\*\*|!\[[^\]]*(?:\]\([^)]*)?)$')
       .hasMatch(trimmed)) {
     return '';
   }
@@ -152,33 +153,61 @@ class StreamingText extends StatefulWidget {
 
   @visibleForTesting
   static int get cacheEntryCountForTesting =>
-      _MarkdownSpanCache.instance.entryCount;
+      _MarkdownBlockCache.instance.entryCount;
 
   @visibleForTesting
   static int get cacheCharacterCountForTesting =>
-      _MarkdownSpanCache.instance.characterCount;
+      _MarkdownBlockCache.instance.characterCount;
 
   @visibleForTesting
   static int get cacheMaxCharactersForTesting =>
-      _MarkdownSpanCache.maxCharacters;
+      _MarkdownBlockCache.maxCharacters;
 
   @visibleForTesting
   static void clearCacheForTesting() {
-    _MarkdownSpanCache.instance.clear();
+    _MarkdownBlockCache.instance.clear();
   }
 }
 
 class _StreamingTextState extends State<StreamingText>
     with SingleTickerProviderStateMixin {
   static const int _longTextCollapseThreshold =
-      _MarkdownSpanCache.maxCharacters ~/ 3;
+      _MarkdownBlockCache.maxCharacters ~/ 3;
   static const int _longTextTailCharacters = 24000;
 
-  List<InlineSpan>? _cachedSpans;
-  String? _cachedText;
-  double? _cachedMaxWidth;
-  int _lastParseEnd = 0;
+  // Block-level line patterns (single-pass O(N) block scanner).
+  static final _fenceOpenRegex = RegExp(r'^[ \t]*```([^\n`]*)$');
+  static final _fenceCloseRegex = RegExp(r'^[ \t]*```\s*$');
+  static final _singleLineMathBlockRegex = RegExp(r'^\s*\$\$(.+?)\$\$\s*$');
+  static final _mathFenceRegex = RegExp(r'^\s*\$\$\s*$');
+  static final _tableDelimiterCellRegex = RegExp(r'^:?-{3,}:?$');
+  static final _hrLineRegex = RegExp(r'^(?:---+|\*\*\*+|___+)$');
+  static final _headingLineRegex = RegExp(r'^(#{1,6})\s+(.+)$');
+  static final _standaloneImageRegex = RegExp(r'^!\[([^\]]*)\]\(([^)\s]+)\)$');
+  static final _blockquoteLineRegex = RegExp(r'^>\s?(.*)$');
+  static final _bulletLineRegex = RegExp(r'^([ \t]*)[-*•]\s+(.+)$');
+  static final _orderedLineRegex = RegExp(r'^([ \t]*)(\d+)\.\s+(.+)$');
+
+  // Inline patterns parsed inside paragraphs, list items, headings, and quotes.
+  static final _inlineCodeRegex = RegExp(r'`([^`]+)`');
+  static final _inlineMathRegex =
+      RegExp(r'(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)');
+  static final _embeddedMathBlockRegex = RegExp(r'\$\$([^$\n]+?)\$\$');
+  static final _boldRegex = RegExp(r'\*\*(.+?)\*\*');
+  static final _inlineImageRegex = RegExp(r'!\[([^\]]*)\]\(([^)\s]+)\)');
+  static final _linkRegex = RegExp(r'\[([^\]]+)\]\(([^)]+)\)');
+
   final List<TapGestureRecognizer> _recognizers = [];
+  List<_PreparedBlock>? _cachedPrepared;
+  String? _cachedText;
+  bool? _cachedIsStreaming;
+  int? _cachedThemeSig;
+
+  /// Stable block-level `TextSpan` cache reused across streaming frames so
+  /// completed paragraphs/bullets skip regex parsing and Skia re-layout.
+  final Map<String, TextSpan> _streamingSpanCache = {};
+  int? _streamingSpanCacheThemeSig;
+
   late final AnimationController _cursorController = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 780),
@@ -188,7 +217,7 @@ class _StreamingTextState extends State<StreamingText>
   @override
   void initState() {
     super.initState();
-    _cursorAnimation = Tween<double>(begin: 0.55, end: 1).animate(
+    _cursorAnimation = Tween<double>(begin: 0.45, end: 1).animate(
       CurvedAnimation(parent: _cursorController, curve: Curves.easeInOutSine),
     );
     _syncCursorAnimation();
@@ -197,6 +226,7 @@ class _StreamingTextState extends State<StreamingText>
   @override
   void dispose() {
     _disposeRecognizers();
+    _streamingSpanCache.clear();
     _cursorController.dispose();
     super.dispose();
   }
@@ -218,6 +248,35 @@ class _StreamingTextState extends State<StreamingText>
   }
 
   @override
+  void didUpdateWidget(StreamingText oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.isStreaming != widget.isStreaming) {
+      _syncCursorAnimation();
+      if (!widget.isStreaming) {
+        _streamingSpanCache.clear();
+      }
+    }
+    if (oldWidget.text != widget.text &&
+        !widget.text.startsWith(oldWidget.text)) {
+      _streamingSpanCache.clear();
+    }
+  }
+
+  int _themeSignature(ThemeData theme) {
+    final colors = theme.colorScheme;
+    return Object.hash(
+      colors.primary,
+      colors.onSurface,
+      colors.onSurfaceVariant,
+      colors.surfaceContainerHighest,
+      colors.outline,
+      theme.brightness,
+      theme.textTheme.bodyMedium?.fontSize,
+      theme.textTheme.bodyMedium?.height,
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final shouldProtectLongText = !widget.isStreaming &&
@@ -226,50 +285,49 @@ class _StreamingTextState extends State<StreamingText>
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        final maxInlineWidth = constraints.hasBoundedWidth
-            ? constraints.maxWidth
-            : MediaQuery.sizeOf(context).width * 0.78;
-        if (shouldProtectLongText) {
-          return _buildProtectedLongText(
-            context,
-            theme,
-            maxInlineWidth,
+        Widget content = shouldProtectLongText
+            ? _buildProtectedLongText(theme)
+            : _buildMarkdownContent(widget.text, theme);
+
+        // If placed directly in a bounded-height non-scrollable box (such as a
+        // constrained preview or test harness), clip tall multi-block content
+        // gracefully just like a single Text.rich would instead of overflowing.
+        if (constraints.hasBoundedHeight) {
+          content = SingleChildScrollView(
+            primary: false,
+            physics: const NeverScrollableScrollPhysics(),
+            child: content,
           );
         }
-        final spans =
-            _getOrParseSpans(widget.text, context, theme, maxInlineWidth);
 
-        return Text.rich(
-          TextSpan(children: spans),
-          style: theme.textTheme.bodyMedium,
+        if (constraints.hasBoundedWidth) {
+          return content;
+        }
+        return SizedBox(
+          width: MediaQuery.sizeOf(context).width * 0.78,
+          child: content,
         );
       },
     );
   }
 
-  Widget _buildProtectedLongText(
-    BuildContext context,
-    ThemeData theme,
-    double maxInlineWidth,
-  ) {
+  Widget _buildProtectedLongText(ThemeData theme) {
     final tailLength =
         _longTextTailCharacters.clamp(0, widget.text.length).toInt();
     final omittedCharacters = widget.text.length - tailLength;
     final tailStart = widget.text.length - tailLength;
     final tailText = widget.text.substring(tailStart);
-    final spans = _getOrParseSpans(tailText, context, theme, maxInlineWidth);
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
       children: [
         _longTextToggle(
           theme,
           omittedCharacters: omittedCharacters,
         ),
         const SizedBox(height: 8),
-        Text.rich(
-          TextSpan(children: spans),
-          style: theme.textTheme.bodyMedium,
-        ),
+        _buildMarkdownContent(tailText, theme),
       ],
     );
   }
@@ -319,130 +377,363 @@ class _StreamingTextState extends State<StreamingText>
     return '${value.toStringAsFixed(value >= 10 ? 0 : 1)}万';
   }
 
-  List<InlineSpan> _getOrParseSpans(
-    String text,
-    BuildContext context,
-    ThemeData theme,
-    double maxInlineWidth,
-  ) {
-    // During streaming, only parse up to the last newline to avoid
-    // partial markdown patterns causing visual flashes.
-    // Text after the last newline is shown as plain text.
-    String parseText = text;
-    String trailing = '';
-    if (widget.isStreaming) {
-      final lastNewline = text.lastIndexOf('\n');
-      if (lastNewline > 0) {
-        parseText = text.substring(0, lastNewline + 1);
-        trailing = text.substring(lastNewline + 1);
-      }
-    }
-
-    if (_cachedSpans != null &&
-        _cachedText == parseText &&
-        _cachedMaxWidth == maxInlineWidth) {
-      final result = List<InlineSpan>.from(_cachedSpans!);
-      if (trailing.isNotEmpty) {
-        _appendTrailingSpans(trailing, context, theme, result, maxInlineWidth);
-      }
-      if (widget.isStreaming) {
-        result.add(_cursorSpan(theme));
-      }
-      return result;
+  List<_PreparedBlock> _getOrPrepareBlocks(String text, ThemeData theme) {
+    final themeSig = _themeSignature(theme);
+    if (_cachedPrepared != null &&
+        _cachedText == text &&
+        _cachedIsStreaming == widget.isStreaming &&
+        _cachedThemeSig == themeSig) {
+      return _cachedPrepared!;
     }
 
     if (!widget.isStreaming) {
-      final sharedSpans = _MarkdownSpanCache.instance.get(
-        text: parseText,
-        maxInlineWidth: maxInlineWidth,
+      final shared = _MarkdownBlockCache.instance.get(
+        text: text,
         theme: theme,
       );
-      if (sharedSpans != null) {
+      if (shared != null) {
         _disposeRecognizers();
-        _cachedSpans = sharedSpans;
-        _cachedText = parseText;
-        _cachedMaxWidth = maxInlineWidth;
-        return List<InlineSpan>.from(sharedSpans);
+        _cachedPrepared = shared;
+        _cachedText = text;
+        _cachedIsStreaming = false;
+        _cachedThemeSig = themeSig;
+        return shared;
       }
     }
 
-    final isNewAppend = !_tableRegex.hasMatch(parseText) &&
-        !parseText.contains('```') &&
-        !parseText.contains(r'$') &&
-        _cachedText != null &&
-        _cachedMaxWidth == maxInlineWidth &&
-        parseText.length > _cachedText!.length &&
-        parseText.startsWith(_cachedText!);
-
-    if (isNewAppend && _cachedSpans != null) {
-      final newSpans = List<InlineSpan>.from(_cachedSpans!);
-      _appendParsedSpans(
-          parseText, context, theme, newSpans, _lastParseEnd, maxInlineWidth);
-      _cachedSpans = newSpans;
-      _cachedText = parseText;
-      _cachedMaxWidth = maxInlineWidth;
-      final result = List<InlineSpan>.from(newSpans);
-      if (trailing.isNotEmpty) {
-        _appendTrailingSpans(trailing, context, theme, result, maxInlineWidth);
-      }
-      if (widget.isStreaming) {
-        result.add(_cursorSpan(theme));
-      }
-      return result;
+    if (_streamingSpanCacheThemeSig != themeSig) {
+      _streamingSpanCache.clear();
+      _streamingSpanCacheThemeSig = themeSig;
     }
 
     _disposeRecognizers();
-    final spans = _parseFullText(parseText, context, theme, maxInlineWidth);
-    _cachedSpans = spans;
-    _cachedText = parseText;
-    _cachedMaxWidth = maxInlineWidth;
+    final rawBlocks = _parseMarkdownBlocks(
+      text,
+      isStreaming: widget.isStreaming,
+    );
+
+    final prepared = <_PreparedBlock>[];
+    for (var idx = 0; idx < rawBlocks.length; idx++) {
+      final block = rawBlocks[idx];
+      final isLastBlock = idx == rawBlocks.length - 1;
+      final isStablePrefix = widget.isStreaming && !isLastBlock;
+
+      if (block is _ParagraphBlock) {
+        final effectiveText = widget.isStreaming && isLastBlock
+            ? _repairLastLine(block.text)
+            : block.text;
+        if (effectiveText.isEmpty) continue;
+        final span = _buildTextSpanCached(
+          cacheKey: 'p:$effectiveText',
+          text: effectiveText,
+          theme: theme,
+          useStreamingCache: isStablePrefix,
+        );
+        prepared.add(_PreparedBlock(block: block, span: span));
+      } else if (block is _HeadingBlock) {
+        final effectiveText = widget.isStreaming && isLastBlock
+            ? repairStreamingMarkdownTail(block.text)
+            : block.text;
+        if (effectiveText.isEmpty) continue;
+        final span = _buildTextSpanCached(
+          cacheKey: 'h${block.level}:$effectiveText',
+          text: effectiveText,
+          theme: theme,
+          useStreamingCache: isStablePrefix,
+        );
+        prepared.add(_PreparedBlock(block: block, span: span));
+      } else if (block is _ListItemBlock) {
+        final effectiveText = widget.isStreaming && isLastBlock
+            ? repairStreamingMarkdownTail(block.text)
+            : block.text;
+        if (effectiveText.isEmpty) continue;
+        final span = _buildTextSpanCached(
+          cacheKey: 'li:${block.marker}:$effectiveText',
+          text: effectiveText,
+          theme: theme,
+          useStreamingCache: isStablePrefix,
+        );
+        prepared.add(_PreparedBlock(block: block, span: span));
+      } else if (block is _BlockquoteBlock) {
+        final effectiveText = widget.isStreaming && isLastBlock
+            ? _repairLastLine(block.text)
+            : block.text;
+        if (effectiveText.isEmpty) continue;
+        final span = _buildTextSpanCached(
+          cacheKey: 'q:$effectiveText',
+          text: effectiveText,
+          theme: theme,
+          useStreamingCache: isStablePrefix,
+        );
+        prepared.add(_PreparedBlock(block: block, span: span));
+      } else {
+        prepared.add(_PreparedBlock(block: block));
+      }
+    }
+
+    _cachedPrepared = prepared;
+    _cachedText = text;
+    _cachedIsStreaming = widget.isStreaming;
+    _cachedThemeSig = themeSig;
+
     if (!widget.isStreaming && _recognizers.isEmpty) {
-      _MarkdownSpanCache.instance.put(
-        text: parseText,
-        maxInlineWidth: maxInlineWidth,
+      _MarkdownBlockCache.instance.put(
+        text: text,
         theme: theme,
-        spans: spans,
+        blocks: prepared,
       );
     }
-    final result = List<InlineSpan>.from(spans);
-    if (trailing.isNotEmpty) {
-      _appendTrailingSpans(trailing, context, theme, result, maxInlineWidth);
-    }
-    if (widget.isStreaming) {
-      result.add(_cursorSpan(theme));
-    }
-    return result;
+
+    return prepared;
   }
 
-  void _appendTrailingSpans(
-    String trailing,
-    BuildContext context,
-    ThemeData theme,
-    List<InlineSpan> target,
-    double maxInlineWidth,
-  ) {
-    final repaired = repairStreamingMarkdownTail(trailing);
-    if (repaired.isEmpty) return;
-    if (!repaired.contains('**') && !repaired.contains('`')) {
-      target.add(TextSpan(text: repaired));
-      return;
+  TextSpan _buildTextSpanCached({
+    required String cacheKey,
+    required String text,
+    required ThemeData theme,
+    required bool useStreamingCache,
+  }) {
+    if (useStreamingCache) {
+      final cached = _streamingSpanCache[cacheKey];
+      if (cached != null) return cached;
     }
-    final savedLastParseEnd = _lastParseEnd;
-    _appendParsedSpans(repaired, context, theme, target, 0, maxInlineWidth);
-    _lastParseEnd = savedLastParseEnd;
+
+    final beforeRecognizers = _recognizers.length;
+    final children = _parseInlineSpans(text, theme);
+    final createdRecognizer = _recognizers.length > beforeRecognizers;
+    final span = children.length == 1 && children.first is TextSpan
+        ? children.first as TextSpan
+        : TextSpan(children: children);
+
+    if (useStreamingCache && !createdRecognizer) {
+      if (_streamingSpanCache.length > 240) {
+        _streamingSpanCache.clear();
+      }
+      _streamingSpanCache[cacheKey] = span;
+    }
+    return span;
+  }
+
+  String _repairLastLine(String text) {
+    final lastNewline = text.lastIndexOf('\n');
+    if (lastNewline < 0) {
+      return repairStreamingMarkdownTail(text);
+    }
+    final head = text.substring(0, lastNewline);
+    final tail = repairStreamingMarkdownTail(text.substring(lastNewline + 1));
+    if (tail.isEmpty) return head;
+    return '$head\n$tail';
+  }
+
+  Widget _buildMarkdownContent(String text, ThemeData theme) {
+    final prepared = _getOrPrepareBlocks(text, theme);
+    if (prepared.isEmpty) {
+      if (widget.isStreaming) {
+        return _buildStandaloneCursor(theme);
+      }
+      return const SizedBox.shrink();
+    }
+
+    final bodyStyle = theme.textTheme.bodyMedium;
+    final children = <Widget>[];
+    var cursorAttachedInline = false;
+
+    for (var i = 0; i < prepared.length; i++) {
+      final entry = prepared[i];
+      final isLast = i == prepared.length - 1;
+      final attachCursor = widget.isStreaming && isLast;
+
+      if (i > 0) {
+        final gap = _verticalGapBetween(prepared[i - 1].block, entry.block);
+        if (gap > 0) {
+          children.add(SizedBox(height: gap));
+        }
+      }
+
+      final block = entry.block;
+      if (block is _ParagraphBlock) {
+        cursorAttachedInline = attachCursor;
+        children.add(
+          Text.rich(
+            _withOptionalCursor(entry.span!, theme, attachCursor),
+            style: bodyStyle,
+          ),
+        );
+      } else if (block is _HeadingBlock) {
+        cursorAttachedInline = attachCursor;
+        final headingStyle = (block.level == 1
+                ? theme.textTheme.titleMedium
+                : block.level == 2
+                    ? theme.textTheme.titleSmall
+                    : theme.textTheme.bodyLarge)
+            ?.copyWith(
+          fontWeight: FontWeight.w700,
+          color: theme.colorScheme.onSurface,
+        );
+        children.add(
+          Text.rich(
+            _withOptionalCursor(entry.span!, theme, attachCursor),
+            style: headingStyle,
+          ),
+        );
+      } else if (block is _ListItemBlock) {
+        cursorAttachedInline = attachCursor;
+        final leftIndent = 4.0 + (block.indentLevel * 14.0);
+        children.add(
+          Padding(
+            padding: EdgeInsets.only(left: leftIndent),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  block.marker,
+                  style: bodyStyle?.copyWith(
+                    fontWeight: block.isOrdered ? FontWeight.w500 : null,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text.rich(
+                    _withOptionalCursor(entry.span!, theme, attachCursor),
+                    style: bodyStyle,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      } else if (block is _BlockquoteBlock) {
+        cursorAttachedInline = attachCursor;
+        children.add(
+          Container(
+            padding: const EdgeInsets.only(left: 10, top: 2, bottom: 2),
+            decoration: BoxDecoration(
+              border: Border(
+                left: BorderSide(
+                  color: theme.colorScheme.primary.withValues(alpha: 0.45),
+                  width: 3,
+                ),
+              ),
+            ),
+            child: Text.rich(
+              _withOptionalCursor(entry.span!, theme, attachCursor),
+              style: bodyStyle?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+                fontStyle: FontStyle.italic,
+              ),
+            ),
+          ),
+        );
+      } else if (block is _CodeBlockData) {
+        children.add(
+          RepaintBoundary(
+            child: CodeBlock(
+              code: block.code,
+              language: block.language,
+            ),
+          ),
+        );
+      } else if (block is _MathBlockData) {
+        children.add(
+          RepaintBoundary(
+            child: MathFormulaBlock(rawLatex: block.latex),
+          ),
+        );
+      } else if (block is _TableBlockData) {
+        children.add(
+          RepaintBoundary(
+            child: MarkdownTableView(
+              headers: block.headers,
+              rows: block.rows,
+              alignments: block.alignments,
+            ),
+          ),
+        );
+      } else if (block is _ImageBlockData) {
+        children.add(
+          RepaintBoundary(
+            child: WorkspaceImagePreview(image: block.image),
+          ),
+        );
+      } else if (block is _HrBlock) {
+        children.add(
+          Divider(
+            height: 12,
+            thickness: 1,
+            color: theme.colorScheme.outlineVariant.withValues(alpha: 0.7),
+          ),
+        );
+      }
+    }
+
+    if (widget.isStreaming && !cursorAttachedInline) {
+      children.add(const SizedBox(height: 4));
+      children.add(_buildStandaloneCursor(theme));
+    }
+
+    if (children.length == 1) {
+      return children.first;
+    }
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: children,
+    );
+  }
+
+  double _verticalGapBetween(_MarkdownBlock prev, _MarkdownBlock next) {
+    if (next is _HeadingBlock) return 12;
+    if (prev is _HeadingBlock) return 4;
+    if (prev is _ListItemBlock && next is _ListItemBlock) return 5;
+    return 8;
+  }
+
+  InlineSpan _withOptionalCursor(
+    TextSpan base,
+    ThemeData theme,
+    bool includeCursor,
+  ) {
+    if (!includeCursor) return base;
+    return TextSpan(
+      children: [
+        base,
+        _cursorSpan(theme),
+      ],
+    );
+  }
+
+  Widget _buildStandaloneCursor(ThemeData theme) {
+    final fontSize = theme.textTheme.bodyMedium?.fontSize ?? 14;
+    return RepaintBoundary(
+      child: FadeTransition(
+        opacity: _cursorAnimation,
+        child: Container(
+          width: 2.5,
+          height: fontSize * 1.15,
+          decoration: BoxDecoration(
+            color: theme.colorScheme.primary,
+            borderRadius: BorderRadius.circular(1.5),
+          ),
+        ),
+      ),
+    );
   }
 
   InlineSpan _cursorSpan(ThemeData theme) {
+    final fontSize = theme.textTheme.bodyMedium?.fontSize ?? 14;
     return WidgetSpan(
-      alignment: PlaceholderAlignment.baseline,
-      baseline: TextBaseline.alphabetic,
+      alignment: PlaceholderAlignment.middle,
       child: RepaintBoundary(
         child: FadeTransition(
           opacity: _cursorAnimation,
-          child: Text(
-            '▌',
-            style: theme.textTheme.bodyMedium?.copyWith(
+          child: Container(
+            width: 2.5,
+            height: fontSize * 1.12,
+            margin: const EdgeInsets.only(left: 2),
+            decoration: BoxDecoration(
               color: theme.colorScheme.primary,
+              borderRadius: BorderRadius.circular(1.5),
             ),
           ),
         ),
@@ -450,135 +741,314 @@ class _StreamingTextState extends State<StreamingText>
     );
   }
 
-  static final _codeBlockRegex = RegExp(r'```([^\n`]*)\n([\s\S]*?)```');
-  static final _mathBlockRegex = RegExp(r'\$\$([\s\S]+?)\$\$');
-  static final _tableRegex = RegExp(
-    r'^([^\n]*\|[^\n]*\n[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)*\|?[ \t]*(?:\n[^\n]*\|[^\n]*)*(?:\n|$))',
-    multiLine: true,
-  );
-  static final _tableDelimiterCellRegex = RegExp(r'^:?-{3,}:?$');
-  static final _inlineCodeRegex = RegExp(r'`([^`]+)`');
-  static final _inlineMathRegex =
-      RegExp(r'(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)');
-  static final _boldRegex = RegExp(r'\*\*(.+?)\*\*');
-  static final _headingRegex = RegExp(r'^(#{1,3})\s+(.+)$', multiLine: true);
-  static final _bulletRegex = RegExp(r'^[-*]\s+(.+)$', multiLine: true);
-  static final _hrRegex = RegExp(r'^---+$', multiLine: true);
-  static final _blockquoteRegex = RegExp(r'^>\s*(.+)$', multiLine: true);
-  static final _imageRegex = RegExp(r'!\[([^\]]*)\]\(([^)\s]+)\)');
-  static final _linkRegex = RegExp(r'\[([^\]]+)\]\(([^)]+)\)');
+  List<_MarkdownBlock> _parseMarkdownBlocks(
+    String rawText, {
+    required bool isStreaming,
+  }) {
+    if (rawText.isEmpty) return const [];
+    final normalized = rawText.replaceAll('\r\n', '\n');
+    final lines = normalized.split('\n');
+    final blocks = <_MarkdownBlock>[];
 
-  List<InlineSpan> _parseFullText(
-    String text,
-    BuildContext context,
-    ThemeData theme,
-    double maxInlineWidth,
-  ) {
-    final spans = <InlineSpan>[];
-    _lastParseEnd = 0;
-    _appendParsedSpans(text, context, theme, spans, 0, maxInlineWidth);
-    return spans;
+    var i = 0;
+    while (i < lines.length) {
+      final line = lines[i];
+      final trimmed = line.trim();
+
+      if (trimmed.isEmpty) {
+        i++;
+        continue;
+      }
+
+      // 1. Fenced code block (```lang ... ```)
+      final fenceMatch = _fenceOpenRegex.firstMatch(line);
+      if (fenceMatch != null) {
+        final lang = fenceMatch.group(1)?.trim() ?? '';
+        final hasNextLine = i + 1 < lines.length;
+        if (!hasNextLine && isStreaming) {
+          // Suppress bare incomplete opening fence until body lines arrive.
+          i++;
+          continue;
+        }
+        final codeLines = <String>[];
+        var j = i + 1;
+        var closed = false;
+        while (j < lines.length) {
+          if (_fenceCloseRegex.hasMatch(lines[j])) {
+            closed = true;
+            j++;
+            break;
+          }
+          codeLines.add(lines[j]);
+          j++;
+        }
+        if (closed || isStreaming || codeLines.isNotEmpty) {
+          // Drop trailing empty line if closing fence followed a newline.
+          while (codeLines.length > 1 && codeLines.last.isEmpty && !isStreaming) {
+            codeLines.removeLast();
+          }
+          blocks.add(_CodeBlockData(
+            language: lang,
+            code: codeLines.join('\n'),
+          ));
+          i = j;
+          continue;
+        }
+      }
+
+      // 2. Display math block ($$...$$ single-line or multi-line)
+      final singleMath = _singleLineMathBlockRegex.firstMatch(line);
+      if (singleMath != null) {
+        final latex = singleMath.group(1)?.trim() ?? '';
+        if (latex.isNotEmpty) {
+          blocks.add(_MathBlockData(latex: latex));
+          i++;
+          continue;
+        }
+      }
+      if (_mathFenceRegex.hasMatch(line)) {
+        final mathLines = <String>[];
+        var j = i + 1;
+        var closed = false;
+        while (j < lines.length) {
+          if (_mathFenceRegex.hasMatch(lines[j])) {
+            closed = true;
+            j++;
+            break;
+          }
+          mathLines.add(lines[j]);
+          j++;
+        }
+        if (closed) {
+          final latex = mathLines.join('\n').trim();
+          if (latex.isNotEmpty) {
+            blocks.add(_MathBlockData(latex: latex));
+          }
+          i = j;
+          continue;
+        }
+        if (isStreaming) {
+          // Unclosed $$ block while streaming: show raw lines as plain text.
+          if (mathLines.isNotEmpty) {
+            blocks.add(_ParagraphBlock(text: mathLines.join('\n')));
+          }
+          i = j;
+          continue;
+        }
+      }
+
+      // 3. GFM Markdown table
+      if (line.contains('|') && i + 1 < lines.length) {
+        final headerAndAlign =
+            _parseMarkdownTableHeaderAndAlignments(line, lines[i + 1]);
+        if (headerAndAlign != null) {
+          final rows = <List<String>>[];
+          var j = i + 2;
+          while (j < lines.length) {
+            final rowLine = lines[j];
+            if (rowLine.trim().isEmpty || !rowLine.contains('|')) break;
+            final cells = _splitMarkdownTableRow(rowLine);
+            rows.add(
+              _normalizeMarkdownTableCells(cells, headerAndAlign.headers.length),
+            );
+            j++;
+          }
+          blocks.add(_TableBlockData(
+            headers: headerAndAlign.headers,
+            rows: rows,
+            alignments: headerAndAlign.alignments,
+          ));
+          i = j;
+          continue;
+        }
+      }
+
+      // 4. Horizontal rule
+      if (_hrLineRegex.hasMatch(trimmed)) {
+        blocks.add(const _HrBlock());
+        i++;
+        continue;
+      }
+
+      // 5. Heading (# .. ######)
+      final headingMatch = _headingLineRegex.firstMatch(line);
+      if (headingMatch != null) {
+        blocks.add(_HeadingBlock(
+          level: headingMatch.group(1)!.length,
+          text: headingMatch.group(2)!.trimRight(),
+        ));
+        i++;
+        continue;
+      }
+
+      // 6. Standalone image (![alt](src))
+      final imageMatch = _standaloneImageRegex.firstMatch(trimmed);
+      if (imageMatch != null) {
+        final alt = imageMatch.group(1)?.trim() ?? '';
+        final rawSrc = imageMatch.group(2) ?? '';
+        final resolved = resolveMarkdownImageSource(rawSrc);
+        if (resolved != null) {
+          blocks.add(_ImageBlockData(image: resolved));
+        } else {
+          blocks.add(_ParagraphBlock(
+            text: alt.isNotEmpty ? '[$alt]' : trimmed,
+          ));
+        }
+        i++;
+        continue;
+      }
+
+      // 7. Blockquote (> ...)
+      final quoteMatch = _blockquoteLineRegex.firstMatch(line);
+      if (quoteMatch != null) {
+        final quoteLines = <String>[];
+        var j = i;
+        while (j < lines.length) {
+          final qm = _blockquoteLineRegex.firstMatch(lines[j]);
+          if (qm == null) break;
+          quoteLines.add(qm.group(1) ?? '');
+          j++;
+        }
+        final quoteText = quoteLines.join('\n').trim();
+        if (quoteText.isNotEmpty) {
+          blocks.add(_BlockquoteBlock(text: quoteText));
+        }
+        i = j;
+        continue;
+      }
+
+      // 8. Unordered bullet item (- / * / •)
+      final bulletMatch = _bulletLineRegex.firstMatch(line);
+      if (bulletMatch != null) {
+        final indent = ((bulletMatch.group(1)?.length ?? 0) ~/ 2).clamp(0, 3);
+        blocks.add(_ListItemBlock(
+          marker: '•',
+          text: bulletMatch.group(2)!,
+          indentLevel: indent,
+          isOrdered: false,
+        ));
+        i++;
+        continue;
+      }
+
+      // 9. Ordered list item (1. ...)
+      final orderedMatch = _orderedLineRegex.firstMatch(line);
+      if (orderedMatch != null) {
+        final indent = ((orderedMatch.group(1)?.length ?? 0) ~/ 2).clamp(0, 3);
+        blocks.add(_ListItemBlock(
+          marker: '${orderedMatch.group(2)}.',
+          text: orderedMatch.group(3)!,
+          indentLevel: indent,
+          isOrdered: true,
+        ));
+        i++;
+        continue;
+      }
+
+      // 10. Normal paragraph (group consecutive non-block lines)
+      final paraLines = <String>[line];
+      i++;
+      while (i < lines.length) {
+        final next = lines[i];
+        if (next.trim().isEmpty || _startsBlock(lines, i)) {
+          break;
+        }
+        paraLines.add(next);
+        i++;
+      }
+      blocks.add(_ParagraphBlock(text: paraLines.join('\n')));
+    }
+
+    return blocks;
   }
 
-  void _appendParsedSpans(
-    String text,
-    BuildContext context,
-    ThemeData theme,
-    List<InlineSpan> spans,
-    int from,
-    double maxInlineWidth,
-  ) {
-    final allMatches = <_MatchInfo>[];
-
-    for (final match in _codeBlockRegex.allMatches(text, from)) {
-      allMatches.add(_MatchInfo(match.start, match.end, 'codeblock', match));
+  bool _startsBlock(List<String> lines, int index) {
+    final line = lines[index];
+    final trimmed = line.trim();
+    if (_fenceOpenRegex.hasMatch(line)) return true;
+    if (_singleLineMathBlockRegex.hasMatch(line)) return true;
+    if (_mathFenceRegex.hasMatch(line)) return true;
+    if (_hrLineRegex.hasMatch(trimmed)) return true;
+    if (_headingLineRegex.hasMatch(line)) return true;
+    if (_standaloneImageRegex.hasMatch(trimmed)) return true;
+    if (_blockquoteLineRegex.hasMatch(line)) return true;
+    if (_bulletLineRegex.hasMatch(line)) return true;
+    if (_orderedLineRegex.hasMatch(line)) return true;
+    if (line.contains('|') &&
+        index + 1 < lines.length &&
+        _parseMarkdownTableHeaderAndAlignments(line, lines[index + 1]) !=
+            null) {
+      return true;
     }
-    if (widget.isStreaming) {
-      final openStart = text.lastIndexOf('```');
-      if (openStart >= from &&
-          !allMatches.any((m) => openStart >= m.start && openStart < m.end)) {
-        final beforeOpen = text.substring(0, openStart);
-        final fenceCount = '```'.allMatches(beforeOpen).length;
-        final openMatch = RegExp(r'^```([^\n`]*)\n([\s\S]*)$')
-            .firstMatch(text.substring(openStart));
-        if (fenceCount.isEven && openMatch != null) {
-          allMatches
-              .add(_MatchInfo(openStart, text.length, 'codeblock', openMatch));
+    return false;
+  }
+
+  List<InlineSpan> _parseInlineSpans(String text, ThemeData theme) {
+    if (text.isEmpty) return const [];
+    // Fast path when no inline Markdown delimiter exists.
+    if (!text.contains('`') &&
+        !text.contains('*') &&
+        !text.contains(r'$') &&
+        !text.contains('[')) {
+      return [TextSpan(text: text)];
+    }
+
+    final allMatches = <_MatchInfo>[];
+    bool overlaps(int start, int end) =>
+        allMatches.any((m) => start < m.end && end > m.start);
+
+    if (text.contains('`')) {
+      for (final m in _inlineCodeRegex.allMatches(text)) {
+        if (!overlaps(m.start, m.end)) {
+          allMatches.add(_MatchInfo(m.start, m.end, 'inline', m));
         }
       }
     }
-    for (final match in _mathBlockRegex.allMatches(text, from)) {
-      if (!allMatches
-          .any((m) => match.start < m.end && match.end > m.start)) {
-        allMatches.add(_MatchInfo(match.start, match.end, 'mathblock', match));
+    if (text.contains(r'$$')) {
+      for (final m in _embeddedMathBlockRegex.allMatches(text)) {
+        if (!overlaps(m.start, m.end)) {
+          allMatches.add(_MatchInfo(m.start, m.end, 'mathinline', m));
+        }
       }
     }
-    for (final match in _tableRegex.allMatches(text, from)) {
-      if (!allMatches
-          .any((m) => match.start >= m.start && match.end <= m.end)) {
-        allMatches.add(_MatchInfo(match.start, match.end, 'table', match));
+    if (text.contains(r'$')) {
+      for (final m in _inlineMathRegex.allMatches(text)) {
+        final candidate = m.group(1) ?? '';
+        if (looksLikeInlineMath(candidate) && !overlaps(m.start, m.end)) {
+          allMatches.add(_MatchInfo(m.start, m.end, 'mathinline', m));
+        }
       }
     }
-    for (final match in _inlineCodeRegex.allMatches(text, from)) {
-      if (!allMatches
-          .any((m) => match.start >= m.start && match.end <= m.end)) {
-        allMatches.add(_MatchInfo(match.start, match.end, 'inline', match));
+    if (text.contains('**')) {
+      for (final m in _boldRegex.allMatches(text)) {
+        if (!overlaps(m.start, m.end)) {
+          allMatches.add(_MatchInfo(m.start, m.end, 'bold', m));
+        }
       }
     }
-    for (final match in _inlineMathRegex.allMatches(text, from)) {
-      final candidate = match.group(1) ?? '';
-      if (looksLikeInlineMath(candidate) &&
-          !allMatches
-              .any((m) => match.start < m.end && match.end > m.start)) {
-        allMatches.add(_MatchInfo(match.start, match.end, 'mathinline', match));
+    if (text.contains('![')) {
+      for (final m in _inlineImageRegex.allMatches(text)) {
+        if (!overlaps(m.start, m.end)) {
+          allMatches.add(_MatchInfo(m.start, m.end, 'image', m));
+        }
       }
     }
-    for (final match in _boldRegex.allMatches(text, from)) {
-      if (!allMatches
-          .any((m) => match.start >= m.start && match.end <= m.end)) {
-        allMatches.add(_MatchInfo(match.start, match.end, 'bold', match));
+    if (text.contains('](')) {
+      for (final m in _linkRegex.allMatches(text)) {
+        if (!overlaps(m.start, m.end)) {
+          allMatches.add(_MatchInfo(m.start, m.end, 'link', m));
+        }
       }
     }
-    for (final match in _headingRegex.allMatches(text, from)) {
-      if (!allMatches
-          .any((m) => match.start >= m.start && match.end <= m.end)) {
-        allMatches.add(_MatchInfo(match.start, match.end, 'heading', match));
-      }
-    }
-    for (final match in _bulletRegex.allMatches(text, from)) {
-      if (!allMatches
-          .any((m) => match.start >= m.start && match.end <= m.end)) {
-        allMatches.add(_MatchInfo(match.start, match.end, 'bullet', match));
-      }
-    }
-    for (final match in _hrRegex.allMatches(text, from)) {
-      if (!allMatches
-          .any((m) => match.start >= m.start && match.end <= m.end)) {
-        allMatches.add(_MatchInfo(match.start, match.end, 'hr', match));
-      }
-    }
-    for (final match in _blockquoteRegex.allMatches(text, from)) {
-      if (!allMatches
-          .any((m) => match.start >= m.start && match.end <= m.end)) {
-        allMatches.add(_MatchInfo(match.start, match.end, 'blockquote', match));
-      }
-    }
-    for (final match in _imageRegex.allMatches(text, from)) {
-      if (!allMatches
-          .any((m) => match.start >= m.start && match.end <= m.end)) {
-        allMatches.add(_MatchInfo(match.start, match.end, 'image', match));
-      }
-    }
-    for (final match in _linkRegex.allMatches(text, from)) {
-      if (!allMatches
-          .any((m) => match.start >= m.start && match.end <= m.end)) {
-        allMatches.add(_MatchInfo(match.start, match.end, 'link', match));
-      }
+
+    if (allMatches.isEmpty) {
+      return [TextSpan(text: text)];
     }
 
     allMatches.sort((a, b) => a.start.compareTo(b.start));
 
-    int lastEnd = from;
+    final spans = <InlineSpan>[];
+    var lastEnd = 0;
     for (final info in allMatches) {
       if (info.start < lastEnd) continue;
       if (info.start > lastEnd) {
@@ -586,74 +1056,6 @@ class _StreamingTextState extends State<StreamingText>
       }
 
       switch (info.type) {
-        case 'codeblock':
-          spans.add(const TextSpan(text: '\n'));
-          spans.add(WidgetSpan(
-            alignment: PlaceholderAlignment.middle,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: maxInlineWidth,
-                ),
-                child: CodeBlock(
-                  code: info.match.group(2) ?? '',
-                  language: info.match.group(1) ?? '',
-                ),
-              ),
-            ),
-          ));
-          spans.add(const TextSpan(text: '\n'));
-        case 'mathblock':
-          spans.add(const TextSpan(text: '\n'));
-          spans.add(WidgetSpan(
-            alignment: PlaceholderAlignment.middle,
-            child: Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxWidth: maxInlineWidth),
-                child: MathFormulaBlock(rawLatex: info.match.group(1) ?? ''),
-              ),
-            ),
-          ));
-          spans.add(const TextSpan(text: '\n'));
-        case 'mathinline':
-          final formatted = formatLatexToUnicode(info.match.group(1) ?? '');
-          spans.add(TextSpan(
-            text: formatted,
-            style: TextStyle(
-              fontStyle: FontStyle.italic,
-              color: theme.colorScheme.primary,
-              backgroundColor:
-                  theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.6),
-            ),
-          ));
-        case 'table':
-          final tableText = info.match.group(1)!;
-          final parsedTable = _parseMarkdownTable(tableText);
-
-          if (parsedTable == null) {
-            spans.add(TextSpan(text: tableText));
-          } else {
-            spans.add(const TextSpan(text: '\n'));
-            spans.add(WidgetSpan(
-              alignment: PlaceholderAlignment.middle,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                child: ConstrainedBox(
-                  constraints: BoxConstraints(
-                    maxWidth: maxInlineWidth,
-                  ),
-                  child: MarkdownTableView(
-                    headers: parsedTable.headers,
-                    rows: parsedTable.rows,
-                    alignments: parsedTable.alignments,
-                  ),
-                ),
-              ),
-            ));
-            spans.add(const TextSpan(text: '\n'));
-          }
         case 'inline':
           spans.add(TextSpan(
             text: info.match.group(1),
@@ -664,85 +1066,27 @@ class _StreamingTextState extends State<StreamingText>
               color: theme.colorScheme.primary,
             ),
           ));
+        case 'mathinline':
+          final formatted = formatLatexToUnicode(info.match.group(1) ?? '');
+          spans.add(TextSpan(
+            text: formatted,
+            style: TextStyle(
+              fontStyle: FontStyle.italic,
+              color: theme.colorScheme.primary,
+              backgroundColor: theme.colorScheme.surfaceContainerHighest
+                  .withValues(alpha: 0.6),
+            ),
+          ));
         case 'bold':
           spans.add(TextSpan(
             text: info.match.group(1),
             style: const TextStyle(fontWeight: FontWeight.bold),
           ));
-        case 'heading':
-          final level = info.match.group(1)!.length;
-          final headingStyle = (level == 1
-                  ? theme.textTheme.titleMedium
-                  : level == 2
-                      ? theme.textTheme.titleSmall
-                      : theme.textTheme.bodyLarge)
-              ?.copyWith(
-            fontWeight: FontWeight.w700,
-            color: theme.colorScheme.onSurface,
-          );
-          spans.add(TextSpan(
-            text: '${info.match.group(2)}\n',
-            style: headingStyle,
-          ));
-        case 'bullet':
-          spans.add(WidgetSpan(
-            alignment: PlaceholderAlignment.baseline,
-            baseline: TextBaseline.alphabetic,
-            child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: maxInlineWidth),
-              child: Padding(
-                padding: const EdgeInsets.only(left: 4, top: 2, bottom: 2),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('•', style: theme.textTheme.bodyMedium),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        info.match.group(1)!,
-                        style: theme.textTheme.bodyMedium,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ));
-          spans.add(const TextSpan(text: '\n'));
-        case 'hr':
-          spans.add(TextSpan(
-            text: '\n━━━━━━━━━━━━━━━━━━━━\n',
-            style: TextStyle(
-              color: theme.colorScheme.outline.withAlpha(100),
-              fontSize: 10,
-              letterSpacing: 2,
-            ),
-          ));
-        case 'blockquote':
-          spans.add(TextSpan(
-            text: '  ┃ ${info.match.group(1)}\n',
-            style: TextStyle(
-              color: theme.colorScheme.onSurfaceVariant,
-              fontStyle: FontStyle.italic,
-            ),
-          ));
         case 'image':
           final alt = info.match.group(1)?.trim() ?? '';
-          final rawSrc = info.match.group(2) ?? '';
-          final resolved = resolveMarkdownImageSource(rawSrc);
-          if (resolved != null) {
-            spans.add(const TextSpan(text: '\n'));
-            spans.add(WidgetSpan(
-              alignment: PlaceholderAlignment.middle,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 6),
-                child: WorkspaceImagePreview(image: resolved),
-              ),
-            ));
-            spans.add(const TextSpan(text: '\n'));
-          } else {
-            spans.add(TextSpan(text: alt.isNotEmpty ? '[$alt]' : info.match.group(0)!));
-          }
+          spans.add(TextSpan(
+            text: alt.isNotEmpty ? '[$alt]' : info.match.group(0)!,
+          ));
         case 'link':
           final linkText = info.match.group(1)!;
           final url = info.match.group(2)!;
@@ -779,22 +1123,15 @@ class _StreamingTextState extends State<StreamingText>
       spans.add(TextSpan(text: text.substring(lastEnd)));
     }
 
-    _lastParseEnd = text.length;
+    return spans;
   }
 
-  _ParsedMarkdownTable? _parseMarkdownTable(String tableText) {
-    final lines = tableText
-        .split('\n')
-        .map((line) => line.trim())
-        .where((line) => line.isNotEmpty)
-        .toList();
-
-    if (lines.length < 2) {
-      return null;
-    }
-
-    final headers = _splitMarkdownTableRow(lines[0]);
-    final delimiterCells = _splitMarkdownTableRow(lines[1]);
+  _TableHeaderAndAlignments? _parseMarkdownTableHeaderAndAlignments(
+    String headerLine,
+    String delimiterLine,
+  ) {
+    final headers = _splitMarkdownTableRow(headerLine);
+    final delimiterCells = _splitMarkdownTableRow(delimiterLine);
 
     if (headers.isEmpty ||
         delimiterCells.isEmpty ||
@@ -820,15 +1157,8 @@ class _StreamingTextState extends State<StreamingText>
       }
     }
 
-    final rows = <List<String>>[];
-    for (final line in lines.skip(2)) {
-      final cells = _splitMarkdownTableRow(line);
-      rows.add(_normalizeMarkdownTableCells(cells, headers.length));
-    }
-
-    return _ParsedMarkdownTable(
+    return _TableHeaderAndAlignments(
       headers: headers,
-      rows: rows,
       alignments: alignments,
     );
   }
@@ -862,24 +1192,77 @@ class _StreamingTextState extends State<StreamingText>
       for (int i = cells.length; i < columnCount; i++) '',
     ];
   }
+}
 
-  @override
-  void didUpdateWidget(StreamingText oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.isStreaming != widget.isStreaming) {
-      _syncCursorAnimation();
-    }
-    if (oldWidget.text != widget.text) {}
-    // Only invalidate cache when text is completely different (not append)
-    // Incremental parsing handles appends without cache invalidation
-    if (oldWidget.text != widget.text &&
-        !widget.text.startsWith(oldWidget.text)) {
-      _disposeRecognizers();
-      _cachedSpans = null;
-      _cachedText = null;
-      _cachedMaxWidth = null;
-    }
-  }
+sealed class _MarkdownBlock {
+  const _MarkdownBlock();
+}
+
+final class _ParagraphBlock extends _MarkdownBlock {
+  final String text;
+  const _ParagraphBlock({required this.text});
+}
+
+final class _HeadingBlock extends _MarkdownBlock {
+  final int level;
+  final String text;
+  const _HeadingBlock({required this.level, required this.text});
+}
+
+final class _ListItemBlock extends _MarkdownBlock {
+  final String marker;
+  final String text;
+  final int indentLevel;
+  final bool isOrdered;
+  const _ListItemBlock({
+    required this.marker,
+    required this.text,
+    required this.indentLevel,
+    required this.isOrdered,
+  });
+}
+
+final class _BlockquoteBlock extends _MarkdownBlock {
+  final String text;
+  const _BlockquoteBlock({required this.text});
+}
+
+final class _CodeBlockData extends _MarkdownBlock {
+  final String language;
+  final String code;
+  const _CodeBlockData({required this.language, required this.code});
+}
+
+final class _MathBlockData extends _MarkdownBlock {
+  final String latex;
+  const _MathBlockData({required this.latex});
+}
+
+final class _TableBlockData extends _MarkdownBlock {
+  final List<String> headers;
+  final List<List<String>> rows;
+  final List<MarkdownTableColumnAlignment> alignments;
+  const _TableBlockData({
+    required this.headers,
+    required this.rows,
+    required this.alignments,
+  });
+}
+
+final class _ImageBlockData extends _MarkdownBlock {
+  final ToolResultImage image;
+  const _ImageBlockData({required this.image});
+}
+
+final class _HrBlock extends _MarkdownBlock {
+  const _HrBlock();
+}
+
+class _PreparedBlock {
+  final _MarkdownBlock block;
+  final TextSpan? span;
+
+  const _PreparedBlock({required this.block, this.span});
 }
 
 class _MatchInfo {
@@ -891,63 +1274,57 @@ class _MatchInfo {
   _MatchInfo(this.start, this.end, this.type, this.match);
 }
 
-class _ParsedMarkdownTable {
+class _TableHeaderAndAlignments {
   final List<String> headers;
-  final List<List<String>> rows;
   final List<MarkdownTableColumnAlignment> alignments;
 
-  const _ParsedMarkdownTable({
+  const _TableHeaderAndAlignments({
     required this.headers,
-    required this.rows,
     required this.alignments,
   });
 }
 
-class _MarkdownSpanCache {
-  static final instance = _MarkdownSpanCache();
+class _MarkdownBlockCache {
+  static final instance = _MarkdownBlockCache();
   static const int maxEntries = 160;
   static const int maxCharacters = 220000;
 
-  final _entries = <_MarkdownSpanCacheKey, _MarkdownSpanCacheEntry>{};
+  final _entries = <_MarkdownBlockCacheKey, _MarkdownBlockCacheEntry>{};
   int _characterCount = 0;
 
   int get entryCount => _entries.length;
   int get characterCount => _characterCount;
 
-  List<InlineSpan>? get({
+  List<_PreparedBlock>? get({
     required String text,
-    required double maxInlineWidth,
     required ThemeData theme,
   }) {
-    final key = _MarkdownSpanCacheKey.from(
+    final key = _MarkdownBlockCacheKey.from(
       text: text,
-      maxInlineWidth: maxInlineWidth,
       theme: theme,
     );
     final entry = _entries.remove(key);
     if (entry == null) return null;
     _entries[key] = entry;
-    return List<InlineSpan>.from(entry.spans);
+    return entry.blocks;
   }
 
   void put({
     required String text,
-    required double maxInlineWidth,
     required ThemeData theme,
-    required List<InlineSpan> spans,
+    required List<_PreparedBlock> blocks,
   }) {
     if (text.isEmpty || text.length > maxCharacters ~/ 3) return;
-    final key = _MarkdownSpanCacheKey.from(
+    final key = _MarkdownBlockCacheKey.from(
       text: text,
-      maxInlineWidth: maxInlineWidth,
       theme: theme,
     );
     final previous = _entries.remove(key);
     if (previous != null) {
       _characterCount -= previous.characterCount;
     }
-    _entries[key] = _MarkdownSpanCacheEntry(
-      spans: List<InlineSpan>.from(spans),
+    _entries[key] = _MarkdownBlockCacheEntry(
+      blocks: List<_PreparedBlock>.unmodifiable(blocks),
       characterCount: text.length,
     );
     _characterCount += text.length;
@@ -969,28 +1346,24 @@ class _MarkdownSpanCache {
   }
 }
 
-class _MarkdownSpanCacheKey {
+class _MarkdownBlockCacheKey {
   final String text;
-  final int width;
   final int colorHash;
   final Brightness brightness;
 
-  const _MarkdownSpanCacheKey({
+  const _MarkdownBlockCacheKey({
     required this.text,
-    required this.width,
     required this.colorHash,
     required this.brightness,
   });
 
-  factory _MarkdownSpanCacheKey.from({
+  factory _MarkdownBlockCacheKey.from({
     required String text,
-    required double maxInlineWidth,
     required ThemeData theme,
   }) {
     final colors = theme.colorScheme;
-    return _MarkdownSpanCacheKey(
+    return _MarkdownBlockCacheKey(
       text: text,
-      width: maxInlineWidth.round(),
       colorHash: Object.hash(
         colors.primary,
         colors.onSurface,
@@ -1004,23 +1377,22 @@ class _MarkdownSpanCacheKey {
 
   @override
   bool operator ==(Object other) {
-    return other is _MarkdownSpanCacheKey &&
+    return other is _MarkdownBlockCacheKey &&
         text == other.text &&
-        width == other.width &&
         colorHash == other.colorHash &&
         brightness == other.brightness;
   }
 
   @override
-  int get hashCode => Object.hash(text, width, colorHash, brightness);
+  int get hashCode => Object.hash(text, colorHash, brightness);
 }
 
-class _MarkdownSpanCacheEntry {
-  final List<InlineSpan> spans;
+class _MarkdownBlockCacheEntry {
+  final List<_PreparedBlock> blocks;
   final int characterCount;
 
-  const _MarkdownSpanCacheEntry({
-    required this.spans,
+  const _MarkdownBlockCacheEntry({
+    required this.blocks,
     required this.characterCount,
   });
 }

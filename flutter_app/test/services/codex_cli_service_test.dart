@@ -268,6 +268,24 @@ void main() {
       expect(parser.hadToolCalls, isTrue);
     });
 
+    test('parses incremental item.delta events and deduplicates item.completed', () {
+      final parser = CodexJsonlParser();
+      final d1 = parser.parseLine(
+        '{"type":"item.delta","item_id":"m9","delta":"你好"}',
+      );
+      final d2 = parser.parseLine(
+        '{"type":"agent_message_delta","item_id":"m9","delta":"，世界"}',
+      );
+      final done = parser.parseLine(
+        '{"type":"item.completed","item":{"id":"m9","type":"agent_message","text":"你好，世界"}}',
+      );
+
+      expect((d1.single as AgentTextDelta).text, '你好');
+      expect((d2.single as AgentTextDelta).text, '，世界');
+      expect(done, isEmpty);
+      expect(parser.finalText, '你好，世界');
+    });
+
     test('buildCrossEngineApiMessages folds codex_* tool calls cleanly for DeepSeek/Anthropic switching', () {
       final messages = <ChatMessage>[
         ChatMessage(role: 'user', content: [TextContent('检查一下目录')]),

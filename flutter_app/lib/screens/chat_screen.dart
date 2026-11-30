@@ -55,6 +55,8 @@ class _ChatScreenState extends State<ChatScreen> {
   String? _voiceOperationId;
   final Map<int, GlobalKey> _messageKeys = {};
   String? _messageKeysSessionId;
+  bool _userScrolledUp = false;
+  bool _streamingScrollScheduled = false;
 
   @override
   void initState() {
@@ -396,6 +398,7 @@ class _ChatScreenState extends State<ChatScreen> {
     final sid = provider.currentSessionId;
     if (sid == null || sid == _loadedDraftSessionId) return;
     _loadedDraftSessionId = sid;
+    _userScrolledUp = false;
     final draft = provider.draftForSession(sid);
     if (_inputController.text != draft) {
       _inputController.text = draft;
@@ -404,9 +407,44 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
-  void _scrollToBottom() {
+  bool _onScrollNotification(ScrollNotification notification) {
+    if (notification.metrics.axis != Axis.vertical) return false;
+    final distanceFromBottom =
+        notification.metrics.maxScrollExtent - notification.metrics.pixels;
+    if (notification is ScrollUpdateNotification &&
+        notification.dragDetails != null) {
+      if (distanceFromBottom > 48) {
+        _userScrolledUp = true;
+      } else if (distanceFromBottom <= 24) {
+        _userScrolledUp = false;
+      }
+    } else if (notification is ScrollEndNotification) {
+      if (distanceFromBottom <= 24) {
+        _userScrolledUp = false;
+      }
+    }
+    return false;
+  }
+
+  void _followStreamingBottom() {
+    if (_userScrolledUp || _streamingScrollScheduled || !mounted) return;
+    _streamingScrollScheduled = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!_scrollController.hasClients) return;
+      _streamingScrollScheduled = false;
+      if (!mounted || _userScrolledUp || !_scrollController.hasClients) return;
+      final pos = _scrollController.position;
+      if (pos.maxScrollExtent > pos.pixels) {
+        _scrollController.jumpTo(pos.maxScrollExtent);
+      }
+    });
+  }
+
+  void _scrollToBottom({bool resetUserScroll = true}) {
+    if (resetUserScroll) {
+      _userScrolledUp = false;
+    }
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _userScrolledUp || !_scrollController.hasClients) return;
       _scrollController.animateTo(
         _scrollController.position.maxScrollExtent,
         duration: const Duration(milliseconds: 220),
@@ -421,9 +459,11 @@ class _ChatScreenState extends State<ChatScreen> {
     if (presetText == null) {
       _inputController.clear();
     }
-    _scrollToBottom();
+    _scrollToBottom(resetUserScroll: true);
     await provider.sendMessage(text);
-    _scrollToBottom();
+    if (!_userScrolledUp) {
+      _followStreamingBottom();
+    }
   }
 
   Future<void> _pickAttachment(ChatProvider provider) async {
@@ -1220,108 +1260,58 @@ class _ChatScreenState extends State<ChatScreen> {
             provider.activeToolName != null);
     final sessionId = provider.currentSessionId;
 
-    return ListView.builder(
-      controller: _scrollController,
-      padding: const EdgeInsets.fromLTRB(14, 10, 14, 18),
-      itemCount: visible.length + (showStreamingBubble ? 1 : 0),
-      itemBuilder: (context, index) {
-        if (index == visible.length) {
-          return _buildStreamingBubble(context, provider);
-        }
-        final entry = visible[index];
-        final msg = entry.message;
-        final isLastAssistant =
-            msg.role == 'assistant' && index == visible.length - 1;
-        return KeyedSubtree(
-          key: _messageKeyFor(sessionId, entry.originalIndex),
-          child: _MessageBubble(
-            message: msg,
-            originalIndex: entry.originalIndex,
-            toolOutputs: toolOutputs,
-            toolDurations: toolDurations,
-            showRegenerate: isLastAssistant && !provider.isRunning,
-            onRegenerate: provider.regenerateLastResponse,
-            onFork:
-                (sessionId != null && !msg.isSystemNotice && !provider.isRunning)
+    return NotificationListener<ScrollNotification>(
+      onNotification: _onScrollNotification,
+      child: ListView.builder(
+        controller: _scrollController,
+        padding: const EdgeInsets.fromLTRB(14, 10, 14, 18),
+        itemCount: visible.length + (showStreamingBubble ? 1 : 0),
+        itemBuilder: (context, index) {
+          if (index == visible.length) {
+            return _LiveStreamingBubble(
+              provider: provider,
+              onOpenInAppUrl: _openInAppUrl,
+              onContentUpdated: _followStreamingBottom,
+            );
+          }
+          final entry = visible[index];
+          final msg = entry.message;
+          final isLastAssistant =
+              msg.role == 'assistant' && index == visible.length - 1;
+          return RepaintBoundary(
+            child: KeyedSubtree(
+              key: _messageKeyFor(sessionId, entry.originalIndex),
+              child: _MessageBubble(
+                message: msg,
+                originalIndex: entry.originalIndex,
+                toolOutputs: toolOutputs,
+                toolDurations: toolDurations,
+                showRegenerate: isLastAssistant && !provider.isRunning,
+                onRegenerate: provider.regenerateLastResponse,
+                onFork: (sessionId != null &&
+                        !msg.isSystemNotice &&
+                        !provider.isRunning)
                     ? () => _forkFromMessage(
                           provider,
                           sessionId,
                           entry.originalIndex,
                         )
                     : null,
-            onSpeak: (msg.role == 'assistant' && !msg.isSystemNotice)
-                ? (text) => provider.speakAssistantText(text)
-                : null,
-            onOpenPreviewTarget: _openPreviewTarget,
-            onOpenInAppUrl: _openInAppUrl,
-            onOpenBrowser: () {
-              Navigator.push(
-                context,
-                MaterialPageRoute(builder: (_) => const BrowserScreen()),
-              );
-            },
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _buildStreamingBubble(BuildContext context, ChatProvider provider) {
-    final cs = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (provider.streamingReasoning.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: ReasoningTextPanel(
-                text: provider.streamingReasoning,
-                isStreaming: true,
+                onSpeak: (msg.role == 'assistant' && !msg.isSystemNotice)
+                    ? (text) => provider.speakAssistantText(text)
+                    : null,
+                onOpenPreviewTarget: _openPreviewTarget,
+                onOpenInAppUrl: _openInAppUrl,
+                onOpenBrowser: () {
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(builder: (_) => const BrowserScreen()),
+                  );
+                },
               ),
             ),
-          if (provider.streamingText.isNotEmpty)
-            StreamingText(
-              text: provider.streamingText,
-              isStreaming: true,
-            ),
-          if (provider.activeToolName != null)
-            Padding(
-              padding: const EdgeInsets.only(top: 8),
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                decoration: BoxDecoration(
-                  color: cs.primary.withValues(alpha: 0.08),
-                  borderRadius: BorderRadius.circular(AppRadii.s),
-                  border: Border.all(color: cs.primary.withValues(alpha: 0.25)),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    SizedBox(
-                      width: 14,
-                      height: 14,
-                      child: CircularProgressIndicator(
-                        strokeWidth: 2,
-                        color: cs.primary,
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      '正在调用 ${provider.activeToolName}...',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        color: cs.primary,
-                        fontWeight: FontWeight.w500,
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-        ],
+          );
+        },
       ),
     );
   }
@@ -1831,6 +1821,97 @@ class _ChatScreenState extends State<ChatScreen> {
       ),
       clipBehavior: Clip.antiAlias,
       child: content,
+    );
+  }
+}
+
+class _LiveStreamingBubble extends StatelessWidget {
+  const _LiveStreamingBubble({
+    required this.provider,
+    required this.onOpenInAppUrl,
+    required this.onContentUpdated,
+  });
+
+  final ChatProvider provider;
+  final ValueChanged<String> onOpenInAppUrl;
+  final VoidCallback onContentUpdated;
+
+  @override
+  Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return RepaintBoundary(
+      child: ValueListenableBuilder<int>(
+        valueListenable: provider.streamingRevision,
+        builder: (context, _, __) {
+          onContentUpdated();
+          final reasoning = provider.streamingReasoning;
+          final text = provider.streamingText;
+          final activeTool = provider.activeToolName;
+          return Padding(
+            key: const ValueKey('live-streaming-bubble'),
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (reasoning.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: ReasoningTextPanel(
+                      text: reasoning,
+                      isStreaming: true,
+                    ),
+                  ),
+                if (text.isNotEmpty)
+                  StreamingText(
+                    text: text,
+                    isStreaming: true,
+                    onOpenInAppUrl: onOpenInAppUrl,
+                  ),
+                if (activeTool != null)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 8),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 8,
+                      ),
+                      decoration: BoxDecoration(
+                        color: cs.primary.withValues(alpha: 0.08),
+                        borderRadius: BorderRadius.circular(AppRadii.s),
+                        border: Border.all(
+                          color: cs.primary.withValues(alpha: 0.25),
+                        ),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          SizedBox(
+                            width: 14,
+                            height: 14,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: cs.primary,
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            '正在调用 $activeTool...',
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              color: cs.primary,
+                              fontWeight: FontWeight.w500,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          );
+        },
+      ),
     );
   }
 }

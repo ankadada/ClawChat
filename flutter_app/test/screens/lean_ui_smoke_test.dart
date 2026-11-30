@@ -1514,6 +1514,112 @@ __CLAW_GIT_DIFF__
     expect(find.byKey(const ValueKey('mermaid-diagram-canvas')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets(
+      'ChatScreen streams smoothly via streamingRevision with sticky auto-scroll and respects manual scroll-up',
+      (tester) async {
+    tester.view.devicePixelRatio = 1.0;
+    tester.view.physicalSize = const Size(353.3, 640.0);
+    addTearDown(() {
+      tester.view.resetPhysicalSize();
+      tester.view.resetDevicePixelRatio();
+    });
+
+    final streamController = StreamController<AgentEvent>();
+    addTearDown(() {
+      if (!streamController.isClosed) streamController.close();
+    });
+
+    final provider = (await tester.runAsync(() async {
+      final p = ChatProvider(
+        draftStore: DraftStore(storage: _MemDraftStorage()),
+        browserService: BrowserService(),
+        skillService: SkillService(
+          userSkillsDirProvider: () async =>
+              Directory('${tempDir.path}/skills')..createSync(recursive: true),
+          extraScanDirsProvider: () async => const [],
+          assetLoader: (_) async => throw StateError('skip'),
+        ),
+        codexRunnerFactory: () => _HoldCodexRunner(streamController),
+      );
+      await p.init();
+      await p.prefs.updateActiveProfile(
+        p.activeProfile.copyWith(
+          apiFormat: ProviderProfile.codexCliFormat,
+          apiKey: '',
+          baseUrl: '',
+        ),
+      );
+      return p;
+    }))!;
+    addTearDown(provider.dispose);
+
+    await tester.pumpWidget(wrapWithProviders(provider, const ChatScreen()));
+    await tester.pumpAndSettle();
+
+    late Future<void> sendFuture;
+    await tester.runAsync(() async {
+      sendFuture = provider.sendMessage('列出全部项目');
+      // Allow real disk saveSession I/O to complete so eventStream subscribes.
+      for (var tries = 0; tries < 20 && !streamController.hasListener; tries++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    });
+    expect(streamController.hasListener, isTrue);
+
+    // Stream enough bullet lines to exceed viewport height.
+    for (var i = 1; i <= 18; i++) {
+      streamController.add(
+        AgentTextDelta('- 项目第 $i 项：国内、海外、测试环境与渠道配置列表\n'),
+      );
+      await tester.pump(const Duration(milliseconds: 30));
+    }
+    await tester.pump(const Duration(milliseconds: 40));
+
+    expect(find.byKey(const ValueKey('live-streaming-bubble')), findsOneWidget);
+    final scrollable = tester.state<ScrollableState>(
+      find.descendant(
+        of: find.byType(ListView),
+        matching: find.byType(Scrollable),
+      ),
+    );
+    expect(scrollable.position.maxScrollExtent, greaterThan(100));
+    // Sticky auto-scroll should keep viewport pinned right at the bottom.
+    expect(
+      scrollable.position.maxScrollExtent - scrollable.position.pixels,
+      lessThanOrEqualTo(4.0),
+    );
+
+    // User manually drags upward to inspect earlier lines -> auto-scroll pauses.
+    await tester.drag(find.byType(ListView), const Offset(0, 220));
+    await tester.pump();
+    final afterDragPixels = scrollable.position.pixels;
+    expect(
+      scrollable.position.maxScrollExtent - afterDragPixels,
+      greaterThan(60),
+    );
+
+    // More streaming tokens arrive -> viewport must NOT yank user back down.
+    for (var i = 19; i <= 24; i++) {
+      streamController.add(
+        AgentTextDelta('- 新增第 $i 项：追加说明与回归检查内容\n'),
+      );
+      await tester.pump(const Duration(milliseconds: 30));
+    }
+    await tester.pump(const Duration(milliseconds: 40));
+    expect(
+      scrollable.position.maxScrollExtent - scrollable.position.pixels,
+      greaterThan(60),
+    );
+
+    await tester.runAsync(() async {
+      streamController.add(AgentComplete('done'));
+      await streamController.close();
+      await sendFuture;
+    });
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _HoldCodexRunner extends CodexCliRunner {

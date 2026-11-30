@@ -761,6 +761,11 @@ class CodexJsonlParser {
       case 'item.completed':
         return _parseItemEvent(type, event['item']);
 
+      case 'item.delta':
+      case 'agent_message_delta':
+      case 'response.output_text.delta':
+        return _parseDeltaEvent(event);
+
       case 'turn.completed':
         final usageRaw = event['usage'];
         if (usageRaw is Map) {
@@ -791,6 +796,38 @@ class CodexJsonlParser {
       default:
         return const [];
     }
+  }
+
+  List<AgentEvent> _parseDeltaEvent(Map<String, dynamic> event) {
+    final rawDelta = event['delta'];
+    final delta = rawDelta is String
+        ? rawDelta
+        : (rawDelta is Map ? rawDelta['text']?.toString() ?? '' : '');
+    if (delta.isEmpty) return const [];
+
+    final rawItem = event['item'];
+    final itemMap = rawItem is Map ? Map<String, dynamic>.from(rawItem) : null;
+    final itemType =
+        event['item_type']?.toString() ?? itemMap?['type']?.toString() ?? '';
+    final itemId = event['item_id']?.toString() ??
+        itemMap?['id']?.toString() ??
+        event['id']?.toString() ??
+        'codex_item';
+
+    if (itemType == 'reasoning') {
+      final key = 'reasoning:$itemId';
+      _emittedTextLengths[key] = (_emittedTextLengths[key] ?? 0) + delta.length;
+      return [AgentReasoningDelta(delta)];
+    }
+
+    final key = 'message:$itemId';
+    _emittedTextLengths[key] = (_emittedTextLengths[key] ?? 0) + delta.length;
+    _accumulatedAgentText.write(delta);
+    if (_hasUnflushedCompletedTools) {
+      _hasUnflushedCompletedTools = false;
+      return [AgentIterationDone(const []), AgentTextDelta(delta)];
+    }
+    return [AgentTextDelta(delta)];
   }
 
   List<AgentEvent> _parseItemEvent(String eventType, Object? rawItem) {
