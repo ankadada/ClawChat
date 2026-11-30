@@ -5,6 +5,7 @@ import '../models/chat_models.dart';
 import 'chat_context_utils.dart';
 import 'llm_content_sanitizer.dart';
 import 'llm_service.dart';
+import 'model_capability_registry.dart';
 
 class ContextSummaryRequest {
   final List<Map<String, dynamic>> messages;
@@ -69,14 +70,19 @@ class ContextSummaryService {
   Future<ContextSummary> generateSummary(
     ContextSummaryRequest request,
   ) async {
+    final isReasoning = CapabilityRegistry.isReasoningModelId(
+      request.llmConfig.model,
+    );
     final config = LlmConfig(
       format: request.llmConfig.format,
       apiKey: request.llmConfig.apiKey,
       model: request.llmConfig.model,
       baseUrl: request.llmConfig.baseUrl,
-      maxTokens: request.summaryBudget,
+      maxTokens: isReasoning
+          ? math.max(request.summaryBudget, 2048)
+          : request.summaryBudget,
       thinkingBudget: 0,
-      temperature: 0.2,
+      temperature: isReasoning ? null : 0.2,
     );
     final llm = _llmFactory(config);
     try {

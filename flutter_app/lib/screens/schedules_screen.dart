@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
@@ -34,15 +36,39 @@ class _SchedulesScreenState extends State<SchedulesScreen> {
 
   Future<void> _runNow(ScheduledTask task) async {
     final chat = context.read<ChatProvider>();
+    if (chat.isScheduledTaskRunning(task.id)) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(content: Text('定时任务「${task.title}」正在运行中')),
+      );
+      return;
+    }
+    if (chat.runningSessionCount >= chat.prefs.maxConcurrentAgents) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        SnackBar(
+          content: Text(
+            '当前已有 ${chat.runningSessionCount} 个会话正在运行（上限 ${chat.prefs.maxConcurrentAgents}），请先等待完成或停止一个会话',
+          ),
+        ),
+      );
+      return;
+    }
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
       SnackBar(
-        content: Text('已触发定时任务「${task.title}」'),
+        content: Text('已启动定时任务「${task.title}」'),
         duration: const Duration(seconds: 2),
       ),
     );
-    final sessionId = await chat.runScheduledTaskNow(task.id);
-    if (!mounted || sessionId == null) return;
-    chat.selectSession(sessionId);
+    unawaited(
+      chat.runScheduledTaskNow(
+        task.id,
+        selectOnStart: true,
+        onSessionCreated: (sessionId) {
+          if (!mounted) return;
+          chat.selectSession(sessionId);
+          Navigator.of(context).popUntil((route) => route.isFirst);
+        },
+      ),
+    );
   }
 
   void _openHistorySession(String? sessionId) {

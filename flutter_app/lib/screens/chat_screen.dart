@@ -51,6 +51,8 @@ class _ChatScreenState extends State<ChatScreen> {
   final _scrollController = ScrollController();
   final _inputFocus = FocusNode();
   String? _loadedDraftSessionId;
+  int _loadedDraftRevision = -1;
+  bool _syncingInputController = false;
   bool _recordingVoice = false;
   bool _transcribingVoice = false;
   bool _listeningSystemSpeech = false;
@@ -70,6 +72,7 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   void _onInputChanged() {
+    if (_syncingInputController) return;
     if (mounted) setState(() {});
   }
 
@@ -400,15 +403,28 @@ class _ChatScreenState extends State<ChatScreen> {
 
   void _syncDraftForSession(ChatProvider provider) {
     final sid = provider.currentSessionId;
-    if (sid == null || sid == _loadedDraftSessionId) return;
+    if (sid == null) return;
+    final rev = provider.composerDraftRevision;
+    final sessionChanged = sid != _loadedDraftSessionId;
+    final revisionChanged = rev != _loadedDraftRevision;
+    if (!sessionChanged && !revisionChanged) return;
     _loadedDraftSessionId = sid;
-    _userScrolledUp = false;
-    _showScrollToBottomButton = false;
+    _loadedDraftRevision = rev;
+    if (sessionChanged) {
+      _userScrolledUp = false;
+      _showScrollToBottomButton = false;
+    }
     final draft = provider.draftForSession(sid);
     if (_inputController.text != draft) {
-      _inputController.text = draft;
-      _inputController.selection =
-          TextSelection.collapsed(offset: draft.length);
+      _syncingInputController = true;
+      try {
+        _inputController.value = TextEditingValue(
+          text: draft,
+          selection: TextSelection.collapsed(offset: draft.length),
+        );
+      } finally {
+        _syncingInputController = false;
+      }
     }
   }
 
@@ -493,13 +509,43 @@ class _ChatScreenState extends State<ChatScreen> {
 
   Future<void> _pickAttachment(ChatProvider provider) async {
     try {
-      final files = await FileAttachmentService.pickFiles();
+      final files = await FileAttachmentService.pickFiles(allowMultiple: true);
       if (files.isEmpty) return;
       final prepared = <PreparedAttachment>[];
+      final failures = <String>[];
+      var workspaceFallbackCount = 0;
       for (final file in files) {
-        prepared.add(await FileAttachmentService.prepareForMessage(file));
+        try {
+          final result = await FileAttachmentService
+              .prepareForMessageWithWorkspaceFallback(file);
+          prepared.add(result.attachment);
+          if (result.importedToWorkspaceFallback) {
+            workspaceFallbackCount++;
+          }
+        } catch (e) {
+          failures.add('${file.name}：$e');
+        }
       }
-      provider.addAttachments(prepared);
+      if (prepared.isNotEmpty) {
+        provider.addAttachments(prepared);
+      }
+      if (!mounted) return;
+      if (failures.isNotEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('部分附件读取失败：${failures.join('；')}')),
+        );
+      } else if (workspaceFallbackCount > 0) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              workspaceFallbackCount == 1
+                  ? '文本文件较大或非 UTF-8，已自动导入工作区供 Agent 读取分析'
+                  : '$workspaceFallbackCount 个较大或非 UTF-8 文本文件已自动导入工作区供 Agent 读取分析',
+            ),
+            duration: const Duration(seconds: 3),
+          ),
+        );
+      }
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
@@ -679,7 +725,7 @@ class _ChatScreenState extends State<ChatScreen> {
                           Builder(builder: (_) {
                             final p = profiles[idx];
                             final models = p.selectableModels;
-                            final missingKey = p.apiKey.trim().isEmpty;
+                            final missingKey = !p.hasUsableCredentials;
                             return Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
@@ -1468,8 +1514,8 @@ class _ChatScreenState extends State<ChatScreen> {
                           vertical: 8,
                         ),
                       ),
-                      onPressed: () {
-                        Navigator.push(
+                      onPressed: () async {
+                        final reference = await Navigator.push<String>(
                           context,
                           MaterialPageRoute(
                             builder: (_) => WorkspaceBrowserScreen(
@@ -1477,6 +1523,12 @@ class _ChatScreenState extends State<ChatScreen> {
                             ),
                           ),
                         );
+                        if (reference != null && reference.trim().isNotEmpty) {
+                          await provider.appendToCurrentDraft(reference);
+                          if (mounted) {
+                            _inputFocus.requestFocus();
+                          }
+                        }
                       },
                       icon: const Icon(Icons.folder_outlined, size: 15),
                       label: const Text('工作区'),
@@ -1537,8 +1589,10 @@ class _ChatScreenState extends State<ChatScreen> {
       ChatMessage message,
       int originalIndex,
       List<ToolUseContent> leadingTools,
+      List<String> leadingReasonings,
     })>[];
     final pendingCompletedTools = <ToolUseContent>[];
+    final pendingLeadingReasonings = <String>[];
     int? pendingToolsFirstIndex;
     ChatMessage? pendingToolsAnchor;
 
@@ -1552,8 +1606,10 @@ class _ChatScreenState extends State<ChatScreen> {
         ),
         originalIndex: pendingToolsFirstIndex ?? 0,
         leadingTools: const [],
+        leadingReasonings: List<String>.from(pendingLeadingReasonings),
       ));
       pendingCompletedTools.clear();
+      pendingLeadingReasonings.clear();
       pendingToolsFirstIndex = null;
       pendingToolsAnchor = null;
     }
@@ -1570,17 +1626,18 @@ class _ChatScreenState extends State<ChatScreen> {
         final hasVisibleText = m.content
             .whereType<TextContent>()
             .any((t) => t.text.trim().isNotEmpty);
-        final hasReasoning = m.content
-            .whereType<TextContent>()
-            .any((t) => (t.reasoningContent ?? '').trim().isNotEmpty);
         final tools = m.content.whereType<ToolUseContent>().toList();
         final allToolsDone = tools.isNotEmpty &&
             tools.every((t) => toolOutputs.containsKey(t.id));
 
-        if (!hasVisibleText && !hasReasoning && allToolsDone) {
+        if (!hasVisibleText && allToolsDone) {
           pendingToolsFirstIndex ??= i;
           pendingToolsAnchor ??= m;
           pendingCompletedTools.addAll(tools);
+          for (final block in m.content.whereType<TextContent>()) {
+            final r = (block.reasoningContent ?? '').trim();
+            if (r.isNotEmpty) pendingLeadingReasonings.add(r);
+          }
           continue;
         }
 
@@ -1588,8 +1645,10 @@ class _ChatScreenState extends State<ChatScreen> {
           message: m,
           originalIndex: i,
           leadingTools: List<ToolUseContent>.from(pendingCompletedTools),
+          leadingReasonings: List<String>.from(pendingLeadingReasonings),
         ));
         pendingCompletedTools.clear();
+        pendingLeadingReasonings.clear();
         pendingToolsFirstIndex = null;
         pendingToolsAnchor = null;
         continue;
@@ -1600,6 +1659,7 @@ class _ChatScreenState extends State<ChatScreen> {
         message: m,
         originalIndex: i,
         leadingTools: const [],
+        leadingReasonings: const [],
       ));
     }
     flushPendingToolsStandalone();
@@ -1643,6 +1703,7 @@ class _ChatScreenState extends State<ChatScreen> {
                       message: msg,
                       originalIndex: entry.originalIndex,
                       leadingTools: entry.leadingTools,
+                      leadingReasonings: entry.leadingReasonings,
                       toolOutputs: toolOutputs,
                       toolDurations: toolDurations,
                       showRegenerate: isLastAssistant && !provider.isRunning,
@@ -2293,6 +2354,7 @@ class _MessageBubble extends StatelessWidget {
     required this.message,
     required this.originalIndex,
     this.leadingTools = const [],
+    this.leadingReasonings = const [],
     required this.toolOutputs,
     this.toolDurations = const {},
     required this.showRegenerate,
@@ -2308,6 +2370,7 @@ class _MessageBubble extends StatelessWidget {
   final ChatMessage message;
   final int originalIndex;
   final List<ToolUseContent> leadingTools;
+  final List<String> leadingReasonings;
   final Map<String, String> toolOutputs;
   final Map<String, int> toolDurations;
   final bool showRegenerate;
@@ -2563,10 +2626,12 @@ class _MessageBubble extends StatelessWidget {
       ...leadingTools,
       ...message.content.whereType<ToolUseContent>(),
     ];
-    final reasoning = textBlocks
-        .map((t) => t.reasoningContent ?? '')
-        .where((s) => s.isNotEmpty)
-        .join('\n\n');
+    final reasoning = <String>[
+      ...leadingReasonings.where((s) => s.trim().isNotEmpty),
+      ...textBlocks
+          .map((t) => (t.reasoningContent ?? '').trim())
+          .where((s) => s.isNotEmpty),
+    ].join('\n\n');
     final collapseTools =
         (toolBlocks.length >= 2 || (leadingTools.isNotEmpty && toolBlocks.isNotEmpty)) &&
             toolBlocks.every((t) => toolOutputs.containsKey(t.id));

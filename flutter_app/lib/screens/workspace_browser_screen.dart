@@ -399,7 +399,7 @@ class _WorkspaceBrowserScreenState extends State<WorkspaceBrowserScreen> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    '条目较多，只显示前 $listing.entries.length 个',
+                    '条目较多，只显示前 ${listing.entries.length} 个',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
                 ),

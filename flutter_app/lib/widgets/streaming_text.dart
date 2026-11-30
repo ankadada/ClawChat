@@ -97,7 +97,7 @@ List<ReplyPreviewTarget> extractReplyPreviewTargets(String markdown) {
   final results = <ReplyPreviewTarget>[];
 
   final htmlRegex = RegExp(
-    r'/root/workspace/[a-zA-Z0-9._/\-]+\.(?:html|htm)\b',
+    r'/root/workspace/[^\s`"\x27*~<>()\[\]{}，。；：、！？（）、【】《》「」『』“”‘’]+\.(?:html|htm)(?=[\s`"\x27*~<>()\[\]{}，。；：、！？（）、【】《》「」『』“”‘’.,;:!?]|$)',
     caseSensitive: false,
   );
   for (final m in htmlRegex.allMatches(markdown)) {

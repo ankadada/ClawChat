@@ -357,7 +357,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
     HapticFeedback.selectionClick();
     final freshProfile = _profileById(profile.id);
     if (makeActive) {
-      if (freshProfile.apiKey.trim().isEmpty) {
+      if (!freshProfile.hasUsableCredentials) {
         if (!mounted) return;
         setState(() {
           _editingProfileId = freshProfile.id;
@@ -585,7 +585,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
   Widget _profileTile(ThemeData theme, ProviderProfile profile) {
     final isActive = profile.id == _activeProfileId;
     final isEditing = profile.id == _editingProfileId;
-    final needsApiKey = profile.apiKey.trim().isEmpty;
+    final needsApiKey = !profile.hasUsableCredentials;
     final capabilitySummary = CapabilitySummary.resolve(profile);
 
     return Dismissible(

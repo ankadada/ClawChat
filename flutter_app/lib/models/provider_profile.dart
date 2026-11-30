@@ -212,6 +212,15 @@ class ProviderProfile {
   bool get hasEnabledFallbackTargets =>
       fallbackTargets.any((target) => target.enabled);
 
+  /// Official Codex CLI in ChatGPT OAuth mode (no custom Base URL) does not
+  /// require an API key; all other profiles (including BYOK Codex CLI with a
+  /// custom Base URL) require a non-empty API key.
+  bool get requiresApiKey =>
+      apiFormat != codexCliFormat || baseUrl.trim().isNotEmpty;
+
+  bool get hasUsableCredentials =>
+      !requiresApiKey || apiKey.trim().isNotEmpty;
+
   ProviderProfile copyWith({
     String? id,
     String? name,

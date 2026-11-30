@@ -21,6 +21,7 @@ import '../services/context_manager.dart';
 import '../services/draft_store.dart';
 import '../services/file_attachment_service.dart';
 import '../services/llm_service.dart';
+import '../services/model_capability_registry.dart';
 import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
 import '../services/privacy_filter.dart';
@@ -212,10 +213,11 @@ class ChatProvider extends ChangeNotifier {
 
   final Map<String, _SessionRunState> _sessionRuns = {};
   Map<String, String> _drafts = {};
+  int _composerDraftRevision = 0;
   final Map<String, String> _queuedMessages = {};
   final Map<String, List<PreparedAttachment>> _queuedAttachments = {};
   final Map<String, List<String>> _followUpSuggestions = {};
-  List<PreparedAttachment> _pendingAttachments = [];
+  final Map<String, List<PreparedAttachment>> _pendingAttachmentsBySession = {};
   bool _accessibilityServiceEnabled = false;
   bool _isAppInBackground = false;
   bool _isSpeaking = false;
@@ -396,8 +398,18 @@ class ChatProvider extends ChangeNotifier {
   AgentRunRecoveryMarker? get currentInterruptedAgentRun =>
       currentSession?.inFlightAgentRun;
 
+  int get composerDraftRevision => _composerDraftRevision;
+
   List<PreparedAttachment> get pendingAttachments =>
-      List.unmodifiable(_pendingAttachments);
+      pendingAttachmentsForSession(_currentSessionId);
+
+  List<PreparedAttachment> pendingAttachmentsForSession(String? sessionId) {
+    if (sessionId == null) return const [];
+    return List.unmodifiable(_pendingAttachmentsBySession[sessionId] ?? const []);
+  }
+
+  bool isScheduledTaskRunning(String taskId) =>
+      _runningScheduledTaskIds.contains(taskId);
 
   bool get isAccessibilityServiceEnabled => _accessibilityServiceEnabled;
   bool get isAppInBackground => _isAppInBackground;
@@ -596,19 +608,30 @@ class ChatProvider extends ChangeNotifier {
     }
   }
 
-  Future<String?> runScheduledTaskNow(String taskId) async {
+  Future<String?> runScheduledTaskNow(
+    String taskId, {
+    bool selectOnStart = false,
+    void Function(String sessionId)? onSessionCreated,
+  }) async {
     await _scheduleService.load();
     final task = _scheduleService.tasks
         .where((t) => t.id == taskId)
         .firstOrNull;
     if (task == null) return null;
-    return _executeScheduledTask(task, advanceSchedule: false);
+    return _executeScheduledTask(
+      task,
+      advanceSchedule: false,
+      selectOnStart: selectOnStart,
+      onSessionCreated: onSessionCreated,
+    );
   }
 
   Future<String?> _executeScheduledTask(
     ScheduledTask task, {
     DateTime? now,
     required bool advanceSchedule,
+    bool selectOnStart = false,
+    void Function(String sessionId)? onSessionCreated,
   }) async {
     if (_runningScheduledTaskIds.contains(task.id)) return null;
     if (runningSessionCount >= _prefs.maxConcurrentAgents) return null;
@@ -619,7 +642,7 @@ class ChatProvider extends ChangeNotifier {
       final session = await createNewSession(
         workspaceId: task.workspaceId ?? _prefs.activeWorkspace.id,
         reuseEmpty: false,
-        select: false,
+        select: selectOnStart,
       );
       sessionId = session.id;
       session.title = '定时 · ${task.title}';
@@ -634,6 +657,7 @@ class ChatProvider extends ChangeNotifier {
       );
       _syncScheduleTicker();
       _safeNotify();
+      onSessionCreated?.call(session.id);
 
       await sendMessage(task.prompt, sessionId: session.id);
 
@@ -679,7 +703,7 @@ class ChatProvider extends ChangeNotifier {
 
   List<ProviderProfile> get profiles => _prefs.profiles;
   ProviderProfile get activeProfile => _prefs.activeProfile;
-  bool get hasConfiguredApiKey => _prefs.activeProfile.apiKey.trim().isNotEmpty;
+  bool get hasConfiguredApiKey => _prefs.activeProfile.hasUsableCredentials;
   int get activeThinkingBudget => _prefs.activeProfile.thinkingBudget;
 
   Future<void> setActiveThinkingBudget(int budget) async {
@@ -890,22 +914,24 @@ class ChatProvider extends ChangeNotifier {
   }
 
   Future<void> _handleIncomingShare(SharedContent content) async {
+    final sid = currentSession?.id;
     final text = content.text.trim();
-    if (text.isNotEmpty) {
-      final sid = currentSession?.id;
-      if (sid != null) {
-        final existing = draftForSession(sid);
-        final combined = existing.isEmpty ? text : '$existing\n$text';
-        await saveDraft(sid, combined);
-      }
+    if (text.isNotEmpty && sid != null) {
+      await appendToCurrentDraft(text, sessionId: sid);
     }
-    for (final image in content.images) {
-      try {
-        final prepared = await FileAttachmentService.prepareForMessage(
-          PlatformFile(name: image.name, size: image.size, path: image.path),
-        );
-        _pendingAttachments = [..._pendingAttachments, prepared];
-      } catch (_) {}
+    if (sid != null) {
+      final added = <PreparedAttachment>[];
+      for (final image in content.images) {
+        try {
+          final prepared = await FileAttachmentService.prepareForMessage(
+            PlatformFile(name: image.name, size: image.size, path: image.path),
+          );
+          added.add(prepared);
+        } catch (_) {}
+      }
+      if (added.isNotEmpty) {
+        addAttachments(added, sessionId: sid);
+      }
     }
     _safeNotify();
   }
@@ -1022,7 +1048,9 @@ class ChatProvider extends ChangeNotifier {
         session.systemPrompt != null) {
       return false;
     }
-    if (!allowDraft && (_drafts[session.id] ?? '').trim().isNotEmpty) {
+    if (!allowDraft &&
+        ((_drafts[session.id] ?? '').trim().isNotEmpty ||
+            (_pendingAttachmentsBySession[session.id]?.isNotEmpty ?? false))) {
       return false;
     }
     return true;
@@ -1161,6 +1189,7 @@ class ChatProvider extends ChangeNotifier {
     _sessionRuns.remove(sessionId)?.dispose();
     _queuedMessages.remove(sessionId);
     _queuedAttachments.remove(sessionId);
+    _pendingAttachmentsBySession.remove(sessionId);
     _followUpSuggestions.remove(sessionId);
     _sessions.removeWhere((s) => s.id == sessionId);
     await _storage.deleteSession(sessionId);
@@ -1193,6 +1222,7 @@ class ChatProvider extends ChangeNotifier {
     session.messages.clear();
     _queuedMessages.remove(session.id);
     _queuedAttachments.remove(session.id);
+    _pendingAttachmentsBySession.remove(session.id);
     _followUpSuggestions.remove(session.id);
     session.contextSummary = null;
     session.codexThreadId = null;
@@ -1375,30 +1405,62 @@ class ChatProvider extends ChangeNotifier {
     }
   }
 
+  /// Appends external text (such as a workspace file reference or Android share
+  /// intent payload) to the session's draft and bumps [composerDraftRevision]
+  /// so an active [ChatScreen] immediately reflects the change in its input.
+  Future<void> appendToCurrentDraft(
+    String text, {
+    String? sessionId,
+  }) async {
+    final trimmed = text.trim();
+    final sid = sessionId ?? currentSession?.id;
+    if (trimmed.isEmpty || sid == null) return;
+    final existing = draftForSession(sid);
+    final combined = existing.trim().isEmpty ? trimmed : '$existing\n$trimmed';
+    await saveDraft(sid, combined);
+    _composerDraftRevision++;
+    _safeNotify();
+  }
+
   Future<void> clearAllDrafts() async {
     _drafts.clear();
     await _draftStore.clear();
+    _composerDraftRevision++;
     _safeNotify();
   }
 
-  void addAttachments(List<PreparedAttachment> attachments) {
+  void addAttachments(
+    List<PreparedAttachment> attachments, {
+    String? sessionId,
+  }) {
     if (attachments.isEmpty) return;
-    _pendingAttachments = [..._pendingAttachments, ...attachments];
+    final sid = sessionId ?? _currentSessionId;
+    if (sid == null) return;
+    final existing = _pendingAttachmentsBySession[sid] ?? const [];
+    _pendingAttachmentsBySession[sid] = [...existing, ...attachments];
     _safeNotify();
   }
 
-  void removeAttachmentAt(int index) {
-    if (index < 0 || index >= _pendingAttachments.length) return;
-    final next = List<PreparedAttachment>.from(_pendingAttachments)
-      ..removeAt(index);
-    _pendingAttachments = next;
+  void removeAttachmentAt(int index, {String? sessionId}) {
+    final sid = sessionId ?? _currentSessionId;
+    if (sid == null) return;
+    final existing = _pendingAttachmentsBySession[sid];
+    if (existing == null || index < 0 || index >= existing.length) return;
+    final next = List<PreparedAttachment>.from(existing)..removeAt(index);
+    if (next.isEmpty) {
+      _pendingAttachmentsBySession.remove(sid);
+    } else {
+      _pendingAttachmentsBySession[sid] = next;
+    }
     _safeNotify();
   }
 
-  void clearAttachments() {
-    if (_pendingAttachments.isEmpty) return;
-    _pendingAttachments = [];
-    _safeNotify();
+  void clearAttachments({String? sessionId}) {
+    final sid = sessionId ?? _currentSessionId;
+    if (sid == null) return;
+    if (_pendingAttachmentsBySession.remove(sid) != null) {
+      _safeNotify();
+    }
   }
 
   // ── Tool Approval ───────────────────────────────────────────────
@@ -1881,16 +1943,29 @@ class ChatProvider extends ChangeNotifier {
     String? sessionId,
   }) async {
     final trimmed = text.trim();
-    final files = attachments ?? _pendingAttachments;
-    if (trimmed.isEmpty && files.isEmpty) return;
-    if (_isSpeaking) {
-      unawaited(stopSpeaking());
+    final peekSessionId = sessionId ?? _currentSessionId;
+    final hasSessionPending = peekSessionId != null &&
+        (_pendingAttachmentsBySession[peekSessionId]?.isNotEmpty ?? false);
+    if (trimmed.isEmpty &&
+        (attachments == null || attachments.isEmpty) &&
+        !hasSessionPending) {
+      return;
     }
 
     final targetSession = sessionId != null
         ? _sessions.where((s) => s.id == sessionId).firstOrNull
         : (currentSession ?? await createNewSession());
     if (targetSession == null) return;
+
+    final files = attachments ??
+        List<PreparedAttachment>.from(
+          _pendingAttachmentsBySession[targetSession.id] ?? const [],
+        );
+    if (trimmed.isEmpty && files.isEmpty) return;
+    if (_isSpeaking) {
+      unawaited(stopSpeaking());
+    }
+
     _followUpSuggestions.remove(targetSession.id);
 
     if (isSessionRunning(targetSession.id)) {
@@ -1900,8 +1975,8 @@ class ChatProvider extends ChangeNotifier {
           attachments: files,
           sessionId: targetSession.id,
         );
-        if (targetSession.id == _currentSessionId && files.isNotEmpty) {
-          _pendingAttachments = [];
+        if (attachments == null && files.isNotEmpty) {
+          _pendingAttachmentsBySession.remove(targetSession.id);
         }
         await saveDraft(targetSession.id, '');
         _safeNotify();
@@ -1979,8 +2054,8 @@ class ChatProvider extends ChangeNotifier {
     }
     targetSession.updatedAt = DateTime.now();
 
-    if (targetSession.id == _currentSessionId) {
-      _pendingAttachments = [];
+    if (attachments == null) {
+      _pendingAttachmentsBySession.remove(targetSession.id);
     }
     await saveDraft(targetSession.id, '');
     await _storage.saveSession(targetSession);
@@ -2319,7 +2394,8 @@ class ChatProvider extends ChangeNotifier {
     if (_disposed || session.userRenamed) return;
     final auxModel = _prefs.auxModel?.trim();
     if (auxModel == null || auxModel.isEmpty) return;
-    if (profile.apiFormat == ProviderProfile.codexCliFormat) return;
+    final isCodex = profile.apiFormat == ProviderProfile.codexCliFormat;
+    if (isCodex && baseUrl.trim().isEmpty) return;
     if (profile.apiKey.trim().isEmpty) return;
 
     final userMessages = session.messages
@@ -2348,12 +2424,15 @@ class ChatProvider extends ChangeNotifier {
         ? firstAssistant.substring(0, 260)
         : firstAssistant;
 
+    final effectiveFormat = isCodex ? ApiFormat.openai : apiFormat;
+    final auxMaxTokens =
+        CapabilityRegistry.isReasoningModelId(auxModel) ? 1024 : 256;
     final auxLlm = _llmFactory(LlmConfig(
       apiKey: profile.apiKey,
       baseUrl: baseUrl,
       model: auxModel,
-      format: apiFormat,
-      maxTokens: 256,
+      format: effectiveFormat,
+      maxTokens: auxMaxTokens,
       thinkingBudget: 0,
     ));
     try {

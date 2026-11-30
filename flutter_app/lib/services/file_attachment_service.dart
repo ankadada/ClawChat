@@ -262,6 +262,61 @@ class FileAttachmentService {
     }
   }
 
+  /// Prepares a picked file for chat, automatically falling back to workspace
+  /// import (up to [AttachmentBudget.maxWorkspaceImportBytes]) when a text file
+  /// exceeds the 100 KB inline budget or uses a non-UTF-8 encoding (e.g. GBK
+  /// CSV/logs) so the agent can still inspect it with shell/Python tools.
+  static Future<
+      ({
+        PreparedAttachment attachment,
+        bool importedToWorkspaceFallback,
+      })> prepareForMessageWithWorkspaceFallback(PlatformFile file) async {
+    final safeName = sanitizeFileName(file.name);
+    final extension = _extensionFor(safeName);
+    if (!_textExtensions.contains(extension)) {
+      return (
+        attachment: await prepareForMessage(file),
+        importedToWorkspaceFallback: false,
+      );
+    }
+    final sourcePath = await _localPathFor(file);
+    try {
+      try {
+        final prepared = await _prepareForMessageAtPath(file, sourcePath);
+        return (
+          attachment: prepared,
+          importedToWorkspaceFallback: false,
+        );
+      } on AttachmentBudgetException {
+        final receipt = await _importToWorkspaceAtPath(file, sourcePath);
+        final marker = receipt.marker;
+        return (
+          attachment: PreparedAttachment(
+            content: TextContent(marker),
+            inputText: marker,
+            includeAsContentBlock: false,
+            workspaceImportReceipt: receipt,
+          ),
+          importedToWorkspaceFallback: true,
+        );
+      } on FormatException {
+        final receipt = await _importToWorkspaceAtPath(file, sourcePath);
+        final marker = receipt.marker;
+        return (
+          attachment: PreparedAttachment(
+            content: TextContent(marker),
+            inputText: marker,
+            includeAsContentBlock: false,
+            workspaceImportReceipt: receipt,
+          ),
+          importedToWorkspaceFallback: true,
+        );
+      }
+    } finally {
+      await cleanupLocalPath(sourcePath);
+    }
+  }
+
   static Future<PreparedAttachment> _prepareForMessageAtPath(
     PlatformFile file,
     String sourcePath,

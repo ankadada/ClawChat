@@ -124,7 +124,7 @@ class _SettingsScreenState extends State<SettingsScreen>
   Widget _buildCoreGroup(BuildContext context, ChatProvider provider) {
     final profile = provider.activeProfile;
     final cs = Theme.of(context).colorScheme;
-    final hasKey = profile.apiKey.trim().isNotEmpty;
+    final hasKey = profile.hasUsableCredentials;
     final formatLabel = switch (profile.apiFormat) {
       'codex_cli' => 'Codex CLI',
       'openai' => 'OpenAI',

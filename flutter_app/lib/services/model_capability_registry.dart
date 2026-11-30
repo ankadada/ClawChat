@@ -172,7 +172,9 @@ class CapabilityRegistry {
     return m.startsWith('o1') ||
         m.startsWith('o3') ||
         m.startsWith('o4') ||
+        RegExp(r'(^|/)o[134]($|[-_.:/])').hasMatch(m) ||
         m.contains('gpt-5') ||
+        m.contains('gpt-6') ||
         m.contains('deepseek-reasoner') ||
         m.contains('deepseek-r1') ||
         m.contains('reasoner') ||

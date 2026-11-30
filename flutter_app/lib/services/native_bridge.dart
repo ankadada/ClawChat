@@ -1492,10 +1492,18 @@ class NativeBridge {
       'log',
       'sql',
     };
+    String? decodedUtf8;
     if (textExtensions.contains(extension)) {
+      try {
+        decodedUtf8 = utf8.decode(bytes);
+      } on FormatException {
+        decodedUtf8 = null;
+      }
+    }
+    if (decodedUtf8 != null) {
       await writeRootfsFile(
         destPath,
-        utf8.decode(bytes),
+        decodedUtf8,
         allowedRoots: const ['/root/workspace/uploads'],
         createNew: true,
       );

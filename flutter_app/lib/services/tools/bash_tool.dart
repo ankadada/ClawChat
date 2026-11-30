@@ -82,7 +82,7 @@ class BashTool extends Tool {
   String get description =>
       'Execute a shell command in the Alpine Linux environment. '
       'Commands run inside a proot container with $_workingDir as the default directory. '
-      'Shared Android storage is not mounted for agent commands. '
+      '${_prefs?.mountSharedStorage == true ? 'Shared Android storage is mounted at /sdcard for agent commands (user opted in). ' : 'Shared Android storage is not mounted for agent commands. '}'
       'Use this for file operations, running scripts, installing packages, etc. '
       'Set background_continuation to true only when the command must survive an external browser or app-background handoff. '
       'Set lark_cli_credentials to true only for an approved lark-cli/Feishu integration call; it is false by default and never inferred from command text. '

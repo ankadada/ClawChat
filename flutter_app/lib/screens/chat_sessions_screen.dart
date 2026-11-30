@@ -37,6 +37,23 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
     Navigator.of(context).push(MaterialPageRoute(builder: (_) => screen));
   }
 
+  Future<void> _openWorkspaceBrowser(ChatProvider provider) async {
+    final navigator = Navigator.of(context);
+    if (!widget.embedded) {
+      navigator.pop();
+    }
+    final reference = await navigator.push<String>(
+      MaterialPageRoute(
+        builder: (_) => WorkspaceBrowserScreen(
+          workspace: provider.activeWorkspace,
+        ),
+      ),
+    );
+    if (reference != null && reference.trim().isNotEmpty) {
+      await provider.appendToCurrentDraft(reference);
+    }
+  }
+
   Future<void> _renameDialog(ChatProvider provider, ChatSession session) async {
     final result = await showDialog<String>(
       context: context,
@@ -130,11 +147,7 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
                     _QuickToolTile(
                       icon: Icons.folder_outlined,
                       label: '工作区',
-                      onTap: () => _openRoute(
-                        WorkspaceBrowserScreen(
-                          workspace: provider.activeWorkspace,
-                        ),
-                      ),
+                      onTap: () => _openWorkspaceBrowser(provider),
                     ),
                     const SizedBox(width: 6),
                     _QuickToolTile(
