@@ -3,7 +3,9 @@ import 'package:flutter/material.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../l10n/app_strings.dart';
+import '../screens/mermaid_preview_screen.dart';
 import 'code_block.dart';
+import 'inline_chart_view.dart';
 import 'markdown_table_view.dart';
 import 'math_renderer.dart';
 import 'tool_call_card.dart';
@@ -627,10 +629,7 @@ class _StreamingTextState extends State<StreamingText>
       } else if (block is _CodeBlockData) {
         children.add(
           RepaintBoundary(
-            child: CodeBlock(
-              code: block.code,
-              language: block.language,
-            ),
+            child: _buildCodeOrVisualBlock(theme, block),
           ),
         );
       } else if (block is _MathBlockData) {
@@ -679,6 +678,82 @@ class _StreamingTextState extends State<StreamingText>
       crossAxisAlignment: CrossAxisAlignment.start,
       mainAxisSize: MainAxisSize.min,
       children: children,
+    );
+  }
+
+  Widget _buildCodeOrVisualBlock(ThemeData theme, _CodeBlockData block) {
+    final lowerLang = block.language.trim().toLowerCase();
+    final isChartFence = lowerLang == 'chart' ||
+        lowerLang == 'clawchart' ||
+        lowerLang == 'chart-json';
+    final isMermaidFence = lowerLang == 'mermaid';
+
+    if ((isChartFence || isMermaidFence) && !block.closed && widget.isStreaming) {
+      final cs = theme.colorScheme;
+      return Container(
+        key: const ValueKey('streaming-chart-placeholder'),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: cs.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: cs.outlineVariant.withValues(alpha: 0.7),
+            width: 0.8,
+          ),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(
+                strokeWidth: 1.8,
+                color: cs.primary,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Text(
+              isMermaidFence ? '正在生成图表 (Mermaid)...' : '正在生成数据图表...',
+              style: theme.textTheme.labelMedium?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (isChartFence) {
+      final parsed = parseChartData(block.code);
+      if (parsed != null) {
+        return InlineChartView(
+          data: parsed,
+          rawSource: block.code,
+          sourceLabel: lowerLang,
+        );
+      }
+    } else if (isMermaidFence) {
+      final mermaidChart = parseChartFromMermaid(block.code);
+      if (mermaidChart != null) {
+        return InlineChartView(
+          data: mermaidChart,
+          rawSource: block.code,
+          sourceLabel: 'mermaid',
+        );
+      }
+      final parsedDiagram = parseMermaidDiagram(block.code);
+      if (parsedDiagram.kind != MermaidDiagramKind.unsupported) {
+        return MermaidInlineCard(
+          mermaidSource: block.code,
+          diagram: parsedDiagram,
+        );
+      }
+    }
+
+    return CodeBlock(
+      code: block.code,
+      language: block.language,
     );
   }
 
@@ -790,6 +865,7 @@ class _StreamingTextState extends State<StreamingText>
           blocks.add(_CodeBlockData(
             language: lang,
             code: codeLines.join('\n'),
+            closed: closed,
           ));
           i = j;
           continue;
@@ -1230,7 +1306,12 @@ final class _BlockquoteBlock extends _MarkdownBlock {
 final class _CodeBlockData extends _MarkdownBlock {
   final String language;
   final String code;
-  const _CodeBlockData({required this.language, required this.code});
+  final bool closed;
+  const _CodeBlockData({
+    required this.language,
+    required this.code,
+    this.closed = true,
+  });
 }
 
 final class _MathBlockData extends _MarkdownBlock {

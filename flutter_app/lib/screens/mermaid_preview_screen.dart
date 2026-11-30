@@ -4,6 +4,8 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../widgets/inline_chart_view.dart';
+
 /// Parsed Mermaid diagram kind supported by the lightweight offline renderer.
 enum MermaidDiagramKind { flowchart, sequence, unsupported }
 
@@ -315,7 +317,11 @@ class _MermaidPreviewScreenState extends State<MermaidPreviewScreen> {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final parsed = parseMermaidDiagram(widget.mermaidSource);
-    final canRenderDiagram = parsed.kind != MermaidDiagramKind.unsupported;
+    final parsedChart = parsed.kind == MermaidDiagramKind.unsupported
+        ? parseChartFromMermaid(widget.mermaidSource)
+        : null;
+    final canRenderDiagram =
+        parsed.kind != MermaidDiagramKind.unsupported || parsedChart != null;
 
     return Scaffold(
       appBar: AppBar(
@@ -356,7 +362,7 @@ class _MermaidPreviewScreenState extends State<MermaidPreviewScreen> {
                       Padding(
                         padding: const EdgeInsets.only(bottom: 12),
                         child: Text(
-                          '当前图表语法暂以源码模式展示（离线预览支持 flowchart / graph / sequenceDiagram）。',
+                          '当前图表语法暂以源码模式展示（离线预览支持 flowchart / graph / sequenceDiagram / pie / xychart-beta）。',
                           style: theme.textTheme.bodySmall?.copyWith(
                             color: cs.onSurfaceVariant,
                           ),
@@ -381,19 +387,222 @@ class _MermaidPreviewScreenState extends State<MermaidPreviewScreen> {
                   ],
                 ),
               )
-            : InteractiveViewer(
-                key: const ValueKey('mermaid-diagram-canvas'),
-                minScale: 0.4,
-                maxScale: 3.0,
-                boundaryMargin: const EdgeInsets.all(80),
-                constrained: false,
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: parsed.kind == MermaidDiagramKind.flowchart
-                      ? _FlowchartCanvas(diagram: parsed)
-                      : _SequenceCanvas(diagram: parsed),
+            : parsedChart != null
+                ? SingleChildScrollView(
+                    key: const ValueKey('mermaid-diagram-canvas'),
+                    padding: const EdgeInsets.all(16),
+                    child: InlineChartView(
+                      data: parsedChart,
+                      rawSource: widget.mermaidSource,
+                      sourceLabel: 'mermaid',
+                      fullscreen: true,
+                    ),
+                  )
+                : InteractiveViewer(
+                    key: const ValueKey('mermaid-diagram-canvas'),
+                    minScale: 0.4,
+                    maxScale: 3.0,
+                    boundaryMargin: const EdgeInsets.all(80),
+                    constrained: false,
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: parsed.kind == MermaidDiagramKind.flowchart
+                          ? _FlowchartCanvas(diagram: parsed)
+                          : _SequenceCanvas(diagram: parsed),
+                    ),
+                  ),
+      ),
+    );
+  }
+}
+
+/// Compact inline card that renders Mermaid `flowchart`/`graph`/`sequenceDiagram`
+/// directly inside chat replies with one-tap fullscreen zoom & source toggle.
+class MermaidInlineCard extends StatefulWidget {
+  const MermaidInlineCard({
+    super.key,
+    required this.mermaidSource,
+    this.diagram,
+  });
+
+  final String mermaidSource;
+  final ParsedMermaidDiagram? diagram;
+
+  @override
+  State<MermaidInlineCard> createState() => _MermaidInlineCardState();
+}
+
+class _MermaidInlineCardState extends State<MermaidInlineCard> {
+  bool _showSource = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final parsed = widget.diagram ?? parseMermaidDiagram(widget.mermaidSource);
+    final title = switch (parsed.kind) {
+      MermaidDiagramKind.flowchart => '流程图 (Mermaid)',
+      MermaidDiagramKind.sequence => '时序图 (Mermaid)',
+      MermaidDiagramKind.unsupported => 'Mermaid',
+    };
+
+    return Container(
+      key: const ValueKey('mermaid-inline-card'),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: cs.outlineVariant.withValues(alpha: 0.75),
+          width: 0.8,
+        ),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+            decoration: BoxDecoration(
+              color: cs.surfaceContainerHighest.withValues(alpha: 0.45),
+              border: Border(
+                bottom: BorderSide(
+                  color: cs.outlineVariant.withValues(alpha: 0.55),
+                  width: 0.8,
                 ),
               ),
+            ),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.account_tree_outlined,
+                  size: 15,
+                  color: cs.primary,
+                ),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      color: cs.onSurface,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  key: const ValueKey('mermaid-inline-toggle-source'),
+                  tooltip: _showSource ? '查看图表' : '查看源码',
+                  icon: Icon(
+                    _showSource
+                        ? Icons.account_tree_outlined
+                        : Icons.code_rounded,
+                    size: 16,
+                    color: cs.onSurfaceVariant,
+                  ),
+                  onPressed: () => setState(() => _showSource = !_showSource),
+                  padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
+                  constraints:
+                      const BoxConstraints(minWidth: 30, minHeight: 30),
+                ),
+                IconButton(
+                  key: const ValueKey('mermaid-inline-fullscreen'),
+                  tooltip: '全屏缩放查看',
+                  icon: Icon(
+                    Icons.open_in_full_rounded,
+                    size: 15,
+                    color: cs.onSurfaceVariant,
+                  ),
+                  onPressed: () {
+                    Navigator.of(context).push(
+                      MaterialPageRoute(
+                        builder: (_) => MermaidPreviewScreen(
+                          mermaidSource: widget.mermaidSource,
+                          title: title,
+                        ),
+                      ),
+                    );
+                  },
+                  padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
+                  constraints:
+                      const BoxConstraints(minWidth: 30, minHeight: 30),
+                ),
+                IconButton(
+                  tooltip: '复制 Mermaid 源码',
+                  icon: Icon(
+                    Icons.copy_rounded,
+                    size: 15,
+                    color: cs.onSurfaceVariant,
+                  ),
+                  onPressed: () {
+                    Clipboard.setData(
+                      ClipboardData(text: widget.mermaidSource),
+                    );
+                    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                      const SnackBar(
+                        content: Text('已复制 Mermaid 源码'),
+                        duration: Duration(seconds: 1),
+                      ),
+                    );
+                  },
+                  padding: EdgeInsets.zero,
+                  visualDensity: VisualDensity.compact,
+                  constraints:
+                      const BoxConstraints(minWidth: 30, minHeight: 30),
+                ),
+              ],
+            ),
+          ),
+          if (_showSource)
+            Padding(
+              padding: const EdgeInsets.all(10),
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: cs.surfaceContainerHighest.withValues(alpha: 0.65),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: SelectableText(
+                  widget.mermaidSource.trim(),
+                  style: const TextStyle(
+                    fontFamily: 'DejaVuSansMono',
+                    fontSize: 12,
+                    height: 1.45,
+                  ),
+                ),
+              ),
+            )
+          else
+            InkWell(
+              onTap: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => MermaidPreviewScreen(
+                      mermaidSource: widget.mermaidSource,
+                      title: title,
+                    ),
+                  ),
+                );
+              },
+              child: SizedBox(
+                height: 210,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: FittedBox(
+                    fit: BoxFit.contain,
+                    alignment: Alignment.center,
+                    child: parsed.kind == MermaidDiagramKind.flowchart
+                        ? _FlowchartCanvas(diagram: parsed)
+                        : _SequenceCanvas(diagram: parsed),
+                  ),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }

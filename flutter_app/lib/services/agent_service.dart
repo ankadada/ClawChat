@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:uuid/uuid.dart';
 
+import '../constants.dart';
 import '../models/chat_models.dart';
 import 'llm_content_sanitizer.dart';
 import 'llm_service.dart';
@@ -581,6 +582,9 @@ class AgentService {
     List<String> configuredEnvVarNames = const [],
   }) async {
     final buf = StringBuffer(basePrompt.trim());
+    if (buf.isNotEmpty) {
+      buf.write('\n\n${AppConstants.visualFormattingPromptHint}');
+    }
 
     if (_skillService != null) {
       try {

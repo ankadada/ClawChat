@@ -190,12 +190,15 @@ class _ArtifactPreviewScreenState extends State<ArtifactPreviewScreen> {
 
 bool isPreviewableHtml(String content, {String? language}) {
   final lower = content.trimLeft().toLowerCase();
+  final lang = language?.trim().toLowerCase();
   final isFullHtmlDocument =
       lower.startsWith('<!doctype') || lower.startsWith('<html');
-  final isHtmlLanguage = language?.trim().toLowerCase() == 'html';
+  final isStandaloneSvg =
+      (lang == 'svg' && lower.contains('<svg')) ||
+      (lower.startsWith('<svg') && lower.contains('</svg>'));
 
-  if (isFullHtmlDocument) return true;
-  if (!isHtmlLanguage) return false;
+  if (isFullHtmlDocument || isStandaloneSvg) return true;
+  if (lang != 'html') return false;
   return lower.contains('<!doctype') ||
       lower.contains('<html') ||
       lower.contains('<body');
@@ -218,5 +221,10 @@ String sandboxArtifactHtml(String html, {required bool allowJavaScript}) {
       (match) => '${match.group(0)}$csp',
     );
   }
-  return '<!doctype html><html><head>$csp</head><body>$html</body></html>';
+  final isSvgOnly = html.trimLeft().toLowerCase().startsWith('<svg');
+  final extraHead = isSvgOnly
+      ? '<meta name="viewport" content="width=device-width,initial-scale=1">'
+          '<style>html,body{margin:0;padding:12px;display:flex;justify-content:center;align-items:flex-start;background:#fff;}svg{max-width:100%;height:auto;}</style>'
+      : '';
+  return '<!doctype html><html><head>$csp$extraHead</head><body>$html</body></html>';
 }
