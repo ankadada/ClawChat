@@ -99,6 +99,7 @@ class AppUpdateService {
   AppUpdateService({
     http.Client? client,
     String? latestReleaseApiUrl,
+    String? latestReleaseWebUrl,
     Future<String> Function()? currentVersionProvider,
     Future<String> Function()? deviceAbiProvider,
     Future<Directory> Function()? updateCacheDirProvider,
@@ -107,6 +108,7 @@ class AppUpdateService {
     Future<bool> Function(DownloadedUpdateApk apk)? handoffInstaller,
   })  : _client = client,
         _latestReleaseApiUrl = latestReleaseApiUrl ?? defaultLatestReleaseApiUrl,
+        _latestReleaseWebUrl = latestReleaseWebUrl ?? defaultLatestReleaseWebUrl,
         _currentVersionProvider = currentVersionProvider,
         _deviceAbiProvider = deviceAbiProvider,
         _updateCacheDirProvider = updateCacheDirProvider,
@@ -117,12 +119,15 @@ class AppUpdateService {
   static const String releasesPageUrl = '${AppConstants.githubUrl}/releases';
   static const String defaultLatestReleaseApiUrl =
       'https://api.github.com/repos/ankadada/ClawChat/releases/latest';
+  static const String defaultLatestReleaseWebUrl =
+      '${AppConstants.githubUrl}/releases/latest';
   static const int _maxApkBytes = 250 * 1024 * 1024;
   static const int _maxChecksumBytes = 64 * 1024;
   static const int _maxRedirects = 5;
 
   final http.Client? _client;
   final String _latestReleaseApiUrl;
+  final String _latestReleaseWebUrl;
   final Future<String> Function()? _currentVersionProvider;
   final Future<String> Function()? _deviceAbiProvider;
   final Future<Directory> Function()? _updateCacheDirProvider;
@@ -133,6 +138,7 @@ class AppUpdateService {
   http.Client get _httpClient => _client ?? AppHttpClientRegistry.instance.client;
 
   static final RegExp _sha256HexRe = RegExp(r'^[a-f0-9]{64}$');
+  static final RegExp _safeTagRe = RegExp(r'^[A-Za-z0-9._+-]+$');
 
   /// Normalizes a version string like `v3.4.14+55` -> `3.4.14`.
   static String normalizeVersion(String raw) {
@@ -224,11 +230,10 @@ class AppUpdateService {
     return null;
   }
 
-  /// Extracts a lowercase 64-hex SHA-256 digest for [targetFileName] from a
-  /// standard `SHA256SUMS.txt` file.
-  static String? parseSha256Sums(String content, String targetFileName) {
-    final wanted = targetFileName.trim();
-    if (wanted.isEmpty) return null;
+  /// Parses all valid `<64-hex>  <filename>` entries from a standard
+  /// `SHA256SUMS.txt` file, keyed by sanitized basename.
+  static Map<String, String> parseAllSha256Sums(String content) {
+    final entries = <String, String>{};
     for (final rawLine in const LineSplitter().convert(content)) {
       final line = rawLine.trim();
       if (line.isEmpty || line.startsWith('#')) continue;
@@ -237,11 +242,38 @@ class AppUpdateService {
       final digest = match.group(1)!.toLowerCase();
       final rawName = match.group(2)!.trim();
       final baseName = rawName.split('/').last.split('\\').last.trim();
-      if (baseName == wanted) {
-        return digest;
-      }
+      if (baseName.isEmpty || baseName.contains('..')) continue;
+      entries[baseName] = digest;
     }
-    return null;
+    return entries;
+  }
+
+  /// Extracts a lowercase 64-hex SHA-256 digest for [targetFileName] from a
+  /// standard `SHA256SUMS.txt` file.
+  static String? parseSha256Sums(String content, String targetFileName) {
+    final wanted = targetFileName.trim();
+    if (wanted.isEmpty) return null;
+    return parseAllSha256Sums(content)[wanted];
+  }
+
+  /// Extracts a validated GitHub release tag name from a redirect URI like
+  /// `https://github.com/ankadada/ClawChat/releases/tag/v3.4.15`.
+  static String? parseTagFromReleaseUrl(Uri uri) {
+    if (!isTrustedGitHubUrl(uri)) return null;
+    final segments = uri.pathSegments.where((s) => s.isNotEmpty).toList();
+    final tagIdx = segments.indexOf('tag');
+    if (tagIdx < 1 ||
+        segments[tagIdx - 1] != 'releases' ||
+        tagIdx + 1 >= segments.length) {
+      return null;
+    }
+    final rawTag = Uri.decodeComponent(segments[tagIdx + 1]).trim();
+    if (rawTag.isEmpty ||
+        rawTag.contains('..') ||
+        !_safeTagRe.hasMatch(rawTag)) {
+      return null;
+    }
+    return rawTag;
   }
 
   static String? _parseDigestField(Object? raw) {
@@ -338,8 +370,16 @@ class AppUpdateService {
     if (response.statusCode == 404) {
       throw const AppUpdateException('GitHub 仓库暂未发布正式 Release');
     }
-    if (response.statusCode == 403 || response.statusCode == 429) {
-      throw const AppUpdateException('GitHub 接口暂时限流，请稍后再试或通过浏览器下载');
+    if (response.statusCode == 403 ||
+        response.statusCode == 429 ||
+        response.statusCode >= 500) {
+      // Unauthenticated `api.github.com` shares a strict 60 req/hr quota per
+      // exit IP (often exhausted on corporate Wi-Fi, carrier CGNAT, or VPNs).
+      // Fall back to GitHub's zero-quota web redirect + `SHA256SUMS.txt`.
+      return _checkViaLatestReleaseWeb(
+        currentVersion: currentVersion,
+        deviceAbi: deviceAbi,
+      );
     }
     if (response.statusCode != 200) {
       throw AppUpdateException('GitHub 返回异常状态码 (${response.statusCode})');
@@ -418,6 +458,223 @@ class AppUpdateService {
     );
   }
 
+  Future<AppUpdateCheckResult> _checkViaLatestReleaseWeb({
+    required String currentVersion,
+    required String deviceAbi,
+  }) async {
+    final webUri = Uri.parse(_latestReleaseWebUrl);
+    if (!isTrustedGitHubUrl(webUri)) {
+      throw const AppUpdateException('GitHub 更新地址不受信任');
+    }
+
+    final tagName = await _resolveLatestTagFromWeb(webUri);
+    final latestVersion = normalizeVersion(tagName);
+    final encodedTag = Uri.encodeComponent(tagName);
+    final releaseUrl = '${AppConstants.githubUrl}/releases/tag/$encodedTag';
+    final checksumUrl =
+        '${AppConstants.githubUrl}/releases/download/$encodedTag/SHA256SUMS.txt';
+    final hasUpdate =
+        compareSemanticVersions(latestVersion, currentVersion) > 0;
+
+    if (!hasUpdate) {
+      return AppUpdateCheckResult(
+        currentVersion: currentVersion,
+        latestVersion: latestVersion,
+        tagName: tagName,
+        releaseName: 'ClawChat v$latestVersion',
+        releaseNotes: '',
+        releaseUrl: releaseUrl,
+        hasUpdate: false,
+        deviceAbi: deviceAbi,
+        checksumAssetUrl: checksumUrl,
+      );
+    }
+
+    final apkAssets = <ReleaseApkAsset>[];
+    final sumsText = await _fetchTextAsset(Uri.parse(checksumUrl));
+    if (sumsText != null) {
+      final parsed = parseAllSha256Sums(sumsText);
+      for (final entry in parsed.entries) {
+        final name = entry.key;
+        if (!name.toLowerCase().endsWith('.apk')) continue;
+        final downloadUrl =
+            '${AppConstants.githubUrl}/releases/download/$encodedTag/${Uri.encodeComponent(name)}';
+        apkAssets.add(
+          ReleaseApkAsset(
+            name: name,
+            downloadUrl: downloadUrl,
+            size: 0,
+            sha256: entry.value,
+          ),
+        );
+      }
+    }
+
+    var bestAsset = selectBestApkAsset(apkAssets, deviceAbi);
+    if (bestAsset != null) {
+      final probedSize =
+          await _probeContentLength(Uri.parse(bestAsset.downloadUrl));
+      if (probedSize != null && probedSize > 0) {
+        bestAsset = ReleaseApkAsset(
+          name: bestAsset.name,
+          downloadUrl: bestAsset.downloadUrl,
+          size: probedSize,
+          sha256: bestAsset.sha256,
+        );
+      }
+    } else {
+      // Fallback for older releases without `SHA256SUMS.txt`: probe canonical
+      // universal APK first, then device-ABI APK via HEAD.
+      final candidates = <String>[
+        'ClawChat-$tagName-universal.apk',
+        if (deviceAbi.trim().isNotEmpty)
+          'ClawChat-$tagName-${deviceAbi.trim()}.apk',
+      ];
+      for (final name in candidates) {
+        final url =
+            '${AppConstants.githubUrl}/releases/download/$encodedTag/${Uri.encodeComponent(name)}';
+        final probed = await _probeHeadStatusAndLength(Uri.parse(url));
+        if (probed != null && probed.statusCode == 200) {
+          bestAsset = ReleaseApkAsset(
+            name: name,
+            downloadUrl: url,
+            size: probed.contentLength ?? 0,
+          );
+          break;
+        }
+      }
+    }
+
+    return AppUpdateCheckResult(
+      currentVersion: currentVersion,
+      latestVersion: latestVersion,
+      tagName: tagName,
+      releaseName: 'ClawChat v$latestVersion',
+      releaseNotes: '',
+      releaseUrl: releaseUrl,
+      hasUpdate: true,
+      deviceAbi: deviceAbi,
+      asset: bestAsset,
+      checksumAssetUrl: checksumUrl,
+    );
+  }
+
+  Future<String> _resolveLatestTagFromWeb(Uri webUri) async {
+    Future<http.StreamedResponse> sendProbe(String method) async {
+      final req = http.Request(method, webUri)
+        ..followRedirects = false
+        ..headers['Accept'] = 'application/json';
+      return _httpClient.send(req).timeout(const Duration(seconds: 15));
+    }
+
+    http.StreamedResponse response;
+    try {
+      response = await sendProbe('HEAD');
+      if (response.statusCode == 405) {
+        unawaited(response.stream.drain<void>().catchError((_) {}));
+        response = await sendProbe('GET');
+      }
+    } on TimeoutException {
+      throw const AppUpdateException('连接 GitHub 超时，请检查网络或使用浏览器下载');
+    } on SocketException {
+      throw const AppUpdateException('无法连接 GitHub，请检查网络或代理设置');
+    } catch (e) {
+      throw AppUpdateException('检查更新失败：$e');
+    }
+
+    final code = response.statusCode;
+    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+      final location = response.headers['location']?.trim() ?? '';
+      unawaited(response.stream.drain<void>().catchError((_) {}));
+      if (location.isEmpty) {
+        throw const AppUpdateException('GitHub 发布页重定向无效，请稍后再试');
+      }
+      final resolved = webUri.resolve(location);
+      final tag = parseTagFromReleaseUrl(resolved);
+      if (tag != null) return tag;
+      if (resolved.path.endsWith('/releases') ||
+          resolved.path.endsWith('/releases/')) {
+        throw const AppUpdateException('GitHub 仓库暂未发布正式 Release');
+      }
+      throw const AppUpdateException('无法从 GitHub 发布页识别最新版本号');
+    }
+
+    if (code == 200) {
+      final bytes = <int>[];
+      try {
+        await for (final chunk in response.stream) {
+          bytes.addAll(chunk);
+          if (bytes.length > _maxChecksumBytes) break;
+        }
+      } catch (_) {}
+      try {
+        final decoded = jsonDecode(utf8.decode(bytes, allowMalformed: true));
+        if (decoded is Map<String, dynamic>) {
+          final rawTag = (decoded['tag_name'] as String? ?? '').trim();
+          if (rawTag.isNotEmpty &&
+              !rawTag.contains('..') &&
+              _safeTagRe.hasMatch(rawTag)) {
+            return rawTag;
+          }
+        }
+      } catch (_) {}
+      throw const AppUpdateException('无法从 GitHub 解析最新版本号，请使用浏览器下载');
+    }
+
+    unawaited(response.stream.drain<void>().catchError((_) {}));
+    if (code == 404) {
+      throw const AppUpdateException('GitHub 仓库暂未发布正式 Release');
+    }
+    throw AppUpdateException('GitHub 暂时不可用 ($code)，请稍后再试或通过浏览器下载');
+  }
+
+  Future<String?> _fetchTextAsset(Uri uri) async {
+    if (!isTrustedGitHubUrl(uri)) return null;
+    try {
+      final response = await _sendWithSafeRedirects(
+        uri,
+        timeout: const Duration(seconds: 10),
+      );
+      if (response.statusCode != 200) {
+        unawaited(response.stream.drain<void>().catchError((_) {}));
+        return null;
+      }
+      final bytes = <int>[];
+      await for (final chunk in response.stream) {
+        bytes.addAll(chunk);
+        if (bytes.length > _maxChecksumBytes) return null;
+      }
+      return utf8.decode(bytes, allowMalformed: true);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<({int statusCode, int? contentLength})?> _probeHeadStatusAndLength(
+    Uri uri,
+  ) async {
+    if (!isTrustedGitHubUrl(uri)) return null;
+    try {
+      final response = await _sendWithSafeRedirects(
+        uri,
+        method: 'HEAD',
+        timeout: const Duration(seconds: 8),
+      );
+      unawaited(response.stream.drain<void>().catchError((_) {}));
+      final headerLen = int.tryParse(response.headers['content-length'] ?? '');
+      final len = response.contentLength ?? headerLen;
+      return (statusCode: response.statusCode, contentLength: len);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<int?> _probeContentLength(Uri uri) async {
+    final res = await _probeHeadStatusAndLength(uri);
+    if (res == null || res.statusCode != 200) return null;
+    return res.contentLength;
+  }
+
   Future<String?> _fetchExpectedSha256(AppUpdateCheckResult update) async {
     final asset = update.asset;
     if (asset == null) return null;
@@ -428,27 +685,14 @@ class AppUpdateService {
     if (checksumUrl == null || checksumUrl.isEmpty) return null;
     final uri = Uri.tryParse(checksumUrl);
     if (uri == null || !isTrustedGitHubUrl(uri)) return null;
-
-    try {
-      final response = await _sendWithSafeRedirects(
-        uri,
-        timeout: const Duration(seconds: 10),
-      );
-      if (response.statusCode != 200) return null;
-      final bytes = <int>[];
-      await for (final chunk in response.stream) {
-        bytes.addAll(chunk);
-        if (bytes.length > _maxChecksumBytes) return null;
-      }
-      final text = utf8.decode(bytes, allowMalformed: true);
-      return parseSha256Sums(text, asset.name);
-    } catch (_) {
-      return null;
-    }
+    final text = await _fetchTextAsset(uri);
+    if (text == null) return null;
+    return parseSha256Sums(text, asset.name);
   }
 
   Future<http.StreamedResponse> _sendWithSafeRedirects(
     Uri initialUri, {
+    String method = 'GET',
     required Duration timeout,
   }) async {
     var currentUri = initialUri;
@@ -456,7 +700,7 @@ class AppUpdateService {
       if (currentUri.scheme != 'https') {
         throw const AppUpdateException('拒绝不安全的非 HTTPS 下载地址');
       }
-      final request = http.Request('GET', currentUri)..followRedirects = false;
+      final request = http.Request(method, currentUri)..followRedirects = false;
       final response = await _httpClient.send(request).timeout(timeout);
       final code = response.statusCode;
       if (code == 301 ||

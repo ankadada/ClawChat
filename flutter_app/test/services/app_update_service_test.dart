@@ -140,6 +140,39 @@ $digestB *artifacts/ClawChat-v3.4.14-universal.apk
         isFalse,
       );
     });
+
+    test('parseTagFromReleaseUrl extracts safe tags and rejects untrusted or malformed redirects', () {
+      expect(
+        AppUpdateService.parseTagFromReleaseUrl(
+          Uri.parse('https://github.com/ankadada/ClawChat/releases/tag/v3.4.16'),
+        ),
+        'v3.4.16',
+      );
+      expect(
+        AppUpdateService.parseTagFromReleaseUrl(
+          Uri.parse('https://github.com/ankadada/ClawChat/releases'),
+        ),
+        isNull,
+      );
+      expect(
+        AppUpdateService.parseTagFromReleaseUrl(
+          Uri.parse('http://github.com/ankadada/ClawChat/releases/tag/v3.4.16'),
+        ),
+        isNull,
+      );
+      expect(
+        AppUpdateService.parseTagFromReleaseUrl(
+          Uri.parse('https://evil.example.com/ankadada/ClawChat/releases/tag/v3.4.16'),
+        ),
+        isNull,
+      );
+      expect(
+        AppUpdateService.parseTagFromReleaseUrl(
+          Uri.parse('https://github.com/ankadada/ClawChat/releases/tag/v1..2'),
+        ),
+        isNull,
+      );
+    });
   });
 
   group('AppUpdateService network, verification, and caching', () {
@@ -319,6 +352,170 @@ $digestB *artifacts/ClawChat-v3.4.14-universal.apk
           ),
         ),
       );
+    });
+
+    test('checkForUpdate falls back seamlessly to zero-quota web redirect + SHA256SUMS when api.github.com returns 403 rate limit', () async {
+      final apkBytes = utf8.encode('fallback-verified-universal-apk-v3.5.0');
+      final apkSha256 = sha256.convert(apkBytes).toString();
+      final armSha256 = 'a' * 64;
+
+      final client = MockClient.streaming((request, _) async {
+        final url = request.url.toString();
+        if (request.url.host == 'api.github.com') {
+          return http.StreamedResponse(
+            Stream.value(utf8.encode('{"message":"API rate limit exceeded"}')),
+            403,
+          );
+        }
+        if (url == 'https://github.com/ankadada/ClawChat/releases/latest' &&
+            request.method == 'HEAD') {
+          return http.StreamedResponse(
+            const Stream.empty(),
+            302,
+            headers: {
+              'location':
+                  'https://github.com/ankadada/ClawChat/releases/tag/v3.5.0',
+            },
+          );
+        }
+        if (url ==
+            'https://github.com/ankadada/ClawChat/releases/download/v3.5.0/SHA256SUMS.txt') {
+          final sums = '''
+$armSha256  ClawChat-v3.5.0-arm64-v8a.apk
+$apkSha256  ClawChat-v3.5.0-universal.apk
+''';
+          return http.StreamedResponse(Stream.value(utf8.encode(sums)), 200);
+        }
+        if (url ==
+            'https://github.com/ankadada/ClawChat/releases/download/v3.5.0/ClawChat-v3.5.0-universal.apk') {
+          return http.StreamedResponse(
+            const Stream.empty(),
+            302,
+            headers: {
+              'location':
+                  'https://objects.githubusercontent.com/releases/ClawChat-v3.5.0-universal.apk',
+            },
+          );
+        }
+        if (url ==
+            'https://objects.githubusercontent.com/releases/ClawChat-v3.5.0-universal.apk') {
+          if (request.method == 'HEAD') {
+            return http.StreamedResponse(
+              const Stream.empty(),
+              200,
+              headers: {'content-length': '${apkBytes.length}'},
+              contentLength: apkBytes.length,
+            );
+          }
+          return http.StreamedResponse(
+            Stream.value(apkBytes),
+            200,
+            contentLength: apkBytes.length,
+          );
+        }
+        return http.StreamedResponse(const Stream.empty(), 404);
+      });
+
+      final cacheDir = Directory('${tempDir.path}/updates_fallback')
+        ..createSync();
+      final service = AppUpdateService(
+        client: client,
+        currentVersionProvider: () async => '3.4.15',
+        deviceAbiProvider: () async => 'arm64-v8a',
+        updateCacheDirProvider: () async => cacheDir,
+      );
+
+      final check = await service.checkForUpdate();
+      expect(check.hasUpdate, isTrue);
+      expect(check.latestVersion, '3.5.0');
+      expect(check.tagName, 'v3.5.0');
+      expect(
+        check.releaseUrl,
+        'https://github.com/ankadada/ClawChat/releases/tag/v3.5.0',
+      );
+      expect(check.asset?.name, 'ClawChat-v3.5.0-universal.apk');
+      expect(check.asset?.sha256, apkSha256);
+      expect(check.asset?.size, apkBytes.length);
+
+      final downloaded = await service.downloadUpdate(check);
+      expect(downloaded.sha256, apkSha256);
+      expect(downloaded.checksumVerified, isTrue);
+      expect(downloaded.size, apkBytes.length);
+    });
+
+    test('rate-limit web fallback short-circuits without fetching SHA256SUMS when already up to date', () async {
+      var fetchedChecksums = false;
+      final client = MockClient.streaming((request, _) async {
+        if (request.url.host == 'api.github.com') {
+          return http.StreamedResponse(const Stream.empty(), 429);
+        }
+        if (request.url.toString() ==
+            'https://github.com/ankadada/ClawChat/releases/latest') {
+          return http.StreamedResponse(
+            const Stream.empty(),
+            302,
+            headers: {'location': '/ankadada/ClawChat/releases/tag/v3.4.16'},
+          );
+        }
+        if (request.url.path.endsWith('SHA256SUMS.txt')) {
+          fetchedChecksums = true;
+        }
+        return http.StreamedResponse(const Stream.empty(), 404);
+      });
+
+      final service = AppUpdateService(
+        client: client,
+        currentVersionProvider: () async => '3.4.16',
+        deviceAbiProvider: () async => 'arm64-v8a',
+      );
+
+      final check = await service.checkForUpdate();
+      expect(check.hasUpdate, isFalse);
+      expect(check.latestVersion, '3.4.16');
+      expect(fetchedChecksums, isFalse);
+    });
+
+    test('rate-limit web fallback handles 405 HEAD -> GET JSON and missing SHA256SUMS via canonical APK HEAD probe', () async {
+      final client = MockClient.streaming((request, _) async {
+        final url = request.url.toString();
+        if (request.url.host == 'api.github.com') {
+          return http.StreamedResponse(const Stream.empty(), 403);
+        }
+        if (url == 'https://github.com/ankadada/ClawChat/releases/latest') {
+          if (request.method == 'HEAD') {
+            return http.StreamedResponse(const Stream.empty(), 405);
+          }
+          return http.StreamedResponse(
+            Stream.value(utf8.encode(jsonEncode({'tag_name': 'v3.6.0'}))),
+            200,
+          );
+        }
+        if (url.endsWith('SHA256SUMS.txt')) {
+          return http.StreamedResponse(const Stream.empty(), 404);
+        }
+        if (url.endsWith('ClawChat-v3.6.0-universal.apk') &&
+            request.method == 'HEAD') {
+          return http.StreamedResponse(
+            const Stream.empty(),
+            200,
+            headers: {'content-length': '44000000'},
+            contentLength: 44000000,
+          );
+        }
+        return http.StreamedResponse(const Stream.empty(), 404);
+      });
+
+      final service = AppUpdateService(
+        client: client,
+        currentVersionProvider: () async => '3.4.16',
+        deviceAbiProvider: () async => 'arm64-v8a',
+      );
+
+      final check = await service.checkForUpdate();
+      expect(check.hasUpdate, isTrue);
+      expect(check.latestVersion, '3.6.0');
+      expect(check.asset?.name, 'ClawChat-v3.6.0-universal.apk');
+      expect(check.asset?.size, 44000000);
     });
   });
 

@@ -931,7 +931,9 @@ class _AppUpdateSheetState extends State<_AppUpdateSheet>
               const SizedBox(height: 4),
               Text(
                 asset != null
-                    ? '当前 v${result.currentVersion} → v${result.latestVersion} · ${asset.abiLabel} · ${AppUpdateService.formatBytes(asset.size)}'
+                    ? (asset.size > 0
+                        ? '当前 v${result.currentVersion} → v${result.latestVersion} · ${asset.abiLabel} · ${AppUpdateService.formatBytes(asset.size)}'
+                        : '当前 v${result.currentVersion} → v${result.latestVersion} · ${asset.abiLabel}')
                     : '当前 v${result.currentVersion} → v${result.latestVersion}',
                 style: const TextStyle(
                   fontSize: 12.5,
