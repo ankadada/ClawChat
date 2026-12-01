@@ -243,6 +243,56 @@ class NativeBridge {
     return (await _channel.invokeMethod<String>('getArch'))!;
   }
 
+  static Future<String> getAbiDir() async {
+    try {
+      final abi = await _channel.invokeMethod<String>('getAbiDir');
+      if (abi != null && abi.isNotEmpty) return abi;
+    } catch (_) {}
+    final arch = await getArch().catchError((_) => 'aarch64');
+    return switch (arch) {
+      'aarch64' => 'arm64-v8a',
+      'arm' => 'armeabi-v7a',
+      'x86_64' => 'x86_64',
+      _ => 'arm64-v8a',
+    };
+  }
+
+  static Future<String> getUpdateCacheDir() async {
+    return (await _channel.invokeMethod<String>('getUpdateCacheDir'))!;
+  }
+
+  static Future<bool> canRequestPackageInstalls() async {
+    try {
+      return await _channel.invokeMethod<bool>('canRequestPackageInstalls') ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> openUnknownAppSourcesSettings() async {
+    try {
+      return await _channel
+              .invokeMethod<bool>('openUnknownAppSourcesSettings') ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> handoffVerifiedApk({
+    required String path,
+    required int size,
+    required String sha256,
+  }) async {
+    return await _channel.invokeMethod<bool>('handoffVerifiedApk', {
+          'path': path,
+          'size': size,
+          'sha256': sha256,
+        }) ??
+        false;
+  }
+
   static Future<String> getFilesDir() async {
     return (await _channel.invokeMethod<String>('getFilesDir'))!;
   }

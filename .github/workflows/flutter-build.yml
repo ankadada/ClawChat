@@ -6,19 +6,25 @@ on:
     tags: ['v*']
     paths:
       - 'flutter_app/**'
+      - 'release/**'
       - 'scripts/fetch-proot-binaries.sh'
       - 'scripts/build-apk.sh'
       - 'scripts/test_verify_proot_packaging.py'
       - 'scripts/verify-proot-packaging.py'
+      - 'scripts/test_verify_release_signer.py'
+      - 'scripts/verify-release-signer.py'
       - '.github/workflows/flutter-build.yml'
   pull_request:
     branches: [main]
     paths:
       - 'flutter_app/**'
+      - 'release/**'
       - 'scripts/fetch-proot-binaries.sh'
       - 'scripts/build-apk.sh'
       - 'scripts/test_verify_proot_packaging.py'
       - 'scripts/verify-proot-packaging.py'
+      - 'scripts/test_verify_release_signer.py'
+      - 'scripts/verify-release-signer.py'
       - '.github/workflows/flutter-build.yml'
   workflow_dispatch:
 
@@ -41,9 +47,9 @@ jobs:
           java-version: '17'
 
       - name: Setup Flutter
-        uses: subosito/flutter-action@e938fdf56512cc96ef2f93601a5c50a6d005aa65  # v2.19.0
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2  # v2.23.0
         with:
-          flutter-version: '3.27.0'
+          flutter-version: '3.27.4'
           channel: stable
           cache: true
 
@@ -82,8 +88,10 @@ jobs:
           EOF
           sed -i 's/^[[:space:]]*//' flutter_app/android/key.properties
 
-      - name: Test PRoot packaging verifier
-        run: python3 scripts/test_verify_proot_packaging.py
+      - name: Test PRoot packaging and release signer verifiers
+        run: |
+          python3 scripts/test_verify_proot_packaging.py
+          python3 scripts/test_verify_release_signer.py
 
       - name: Fetch PRoot binaries
         run: bash scripts/fetch-proot-binaries.sh
@@ -132,6 +140,23 @@ jobs:
             --artifact-mode split \
             --expected-abi x86_64
 
+      - name: Verify production release signer
+        if: env.KEYSTORE_BASE64 != ''
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+        run: |
+          VERSION=$(grep '^version:' flutter_app/pubspec.yaml | awk '{print $2}' | cut -d'+' -f1)
+          python3 scripts/verify-release-signer.py \
+            --apk flutter_app/build/app/outputs/flutter-apk/app-release.apk \
+            --identity release/signing-identity.json \
+            --pubspec flutter_app/pubspec.yaml
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            python3 scripts/verify-release-signer.py \
+              --apk "flutter_app/build/app/outputs/flutter-apk/app-${abi}-release.apk" \
+              --identity release/signing-identity.json \
+              --expected-version-name "$VERSION"
+          done
+
       - name: Rename and collect artifacts
         id: apks
         run: |
@@ -150,12 +175,15 @@ jobs:
             cp "$SRC" "artifacts/ClawChat-v${VERSION}-${abi}.apk"
           done
 
+          # Generate SHA-256 checksums for in-app update verification
+          (cd artifacts && sha256sum ClawChat-v*.apk > SHA256SUMS.txt)
+
           # Summary
           echo "### Build Artifacts" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "| File | Size |" >> "$GITHUB_STEP_SUMMARY"
           echo "|------|------|" >> "$GITHUB_STEP_SUMMARY"
-          for f in artifacts/*; do
+          for f in artifacts/*.apk artifacts/SHA256SUMS.txt; do
             SIZE=$(du -h "$f" | cut -f1)
             echo "| \`$(basename $f)\` | $SIZE |" >> "$GITHUB_STEP_SUMMARY"
           done
@@ -167,7 +195,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.0
         with:
           name: clawchat-apks
-          path: artifacts/*.apk
+          path: |
+            artifacts/*.apk
+            artifacts/SHA256SUMS.txt
           retention-days: 30
 
       - name: Comment on PR
@@ -305,7 +335,10 @@ jobs:
             - Android 10+ (API 29)
             - ~300-500MB free storage after package installation
             - Internet connection for first-time setup
-          files: artifacts/*.apk
+          files: |
+            artifacts/*.apk
+            artifacts/SHA256SUMS.txt
+          generate_release_notes: true
           draft: false
           prerelease: false
 
@@ -347,7 +380,9 @@ jobs:
             Standalone Android app — no Termux required.
 
             Download the APK that matches your device architecture, or use the universal APK.
-          files: artifacts/*.apk
+          files: |
+            artifacts/*.apk
+            artifacts/SHA256SUMS.txt
           generate_release_notes: true
           draft: false
           prerelease: false

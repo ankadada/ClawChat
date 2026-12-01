@@ -1,0 +1,480 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:clawchat/providers/chat_provider.dart';
+import 'package:clawchat/screens/settings_screen.dart';
+import 'package:clawchat/services/app_update_service.dart';
+import 'package:clawchat/services/browser_service.dart';
+import 'package:clawchat/services/draft_store.dart';
+import 'package:clawchat/services/skill_service.dart';
+import 'package:crypto/crypto.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _MemDraftStorage implements DraftProtectedStorage {
+  String? _val;
+  @override
+  Future<String?> read(String key) async => _val;
+  @override
+  Future<void> write(String key, String value) async => _val = value;
+  @override
+  Future<void> delete(String key) async => _val = null;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  const secureStorageChannel =
+      MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+  const pathProviderChannel = MethodChannel('plugins.flutter.io/path_provider');
+
+  late Directory tempDir;
+
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    tempDir = Directory.systemTemp.createTempSync('clawchat_update_test_');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(secureStorageChannel, (_) async => null);
+    messenger.setMockMethodCallHandler(
+      pathProviderChannel,
+      (_) async => tempDir.path,
+    );
+  });
+
+  tearDown(() {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(secureStorageChannel, null);
+    messenger.setMockMethodCallHandler(pathProviderChannel, null);
+    if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+  });
+
+  group('AppUpdateService pure helpers', () {
+    test('compareSemanticVersions handles numeric parts, v-prefix, build metadata, and prereleases', () {
+      expect(AppUpdateService.compareSemanticVersions('3.4.14', '3.4.9'), greaterThan(0));
+      expect(AppUpdateService.compareSemanticVersions('v3.10.0', '3.4.13'), greaterThan(0));
+      expect(AppUpdateService.compareSemanticVersions('v3.4.14+55', '3.4.14'), 0);
+      expect(AppUpdateService.compareSemanticVersions('3.4.14', '3.4.14-rc.1'), greaterThan(0));
+      expect(AppUpdateService.compareSemanticVersions('3.4.13', '3.4.14'), lessThan(0));
+    });
+
+    test('selectBestApkAsset prefers universal, falls back to device ABI, skips foreign ABIs', () {
+      const arm64 = ReleaseApkAsset(
+        name: 'ClawChat-v3.4.14-arm64-v8a.apk',
+        downloadUrl: 'https://github.com/ankadada/ClawChat/releases/download/v3.4.14/ClawChat-v3.4.14-arm64-v8a.apk',
+        size: 25000000,
+      );
+      const universal = ReleaseApkAsset(
+        name: 'ClawChat-v3.4.14-universal.apk',
+        downloadUrl: 'https://github.com/ankadada/ClawChat/releases/download/v3.4.14/ClawChat-v3.4.14-universal.apk',
+        size: 43000000,
+      );
+      const x86 = ReleaseApkAsset(
+        name: 'ClawChat-v3.4.14-x86_64.apk',
+        downloadUrl: 'https://github.com/ankadada/ClawChat/releases/download/v3.4.14/ClawChat-v3.4.14-x86_64.apk',
+        size: 26000000,
+      );
+
+      expect(
+        AppUpdateService.selectBestApkAsset([arm64, universal, x86], 'arm64-v8a')?.name,
+        universal.name,
+      );
+      expect(
+        AppUpdateService.selectBestApkAsset([arm64, x86], 'arm64-v8a')?.name,
+        arm64.name,
+      );
+      expect(
+        AppUpdateService.selectBestApkAsset([x86], 'arm64-v8a'),
+        isNull,
+      );
+    });
+
+    test('parseSha256Sums extracts matching file digest', () {
+      final digestA = 'a' * 64;
+      final digestB = 'b' * 64;
+      final content = '''
+# checksums
+$digestA  ClawChat-v3.4.14-arm64-v8a.apk
+$digestB *artifacts/ClawChat-v3.4.14-universal.apk
+''';
+      expect(
+        AppUpdateService.parseSha256Sums(content, 'ClawChat-v3.4.14-universal.apk'),
+        digestB,
+      );
+      expect(
+        AppUpdateService.parseSha256Sums(content, 'missing.apk'),
+        isNull,
+      );
+    });
+
+    test('isTrustedGitHubUrl allows GitHub HTTPS hosts and rejects HTTP or untrusted hosts', () {
+      expect(
+        AppUpdateService.isTrustedGitHubUrl(
+          Uri.parse('https://github.com/ankadada/ClawChat/releases/download/v3.4.14/app.apk'),
+        ),
+        isTrue,
+      );
+      expect(
+        AppUpdateService.isTrustedGitHubUrl(
+          Uri.parse('https://objects.githubusercontent.com/some/path.apk'),
+        ),
+        isTrue,
+      );
+      expect(
+        AppUpdateService.isTrustedGitHubUrl(
+          Uri.parse('http://github.com/ankadada/ClawChat/releases/download/v3.4.14/app.apk'),
+        ),
+        isFalse,
+      );
+      expect(
+        AppUpdateService.isTrustedGitHubUrl(
+          Uri.parse('https://evil.example.com/app.apk'),
+        ),
+        isFalse,
+      );
+    });
+  });
+
+  group('AppUpdateService network, verification, and caching', () {
+    test('checkForUpdate + downloadUpdate follows HTTPS redirect, verifies SHA256SUMS, cleans stale files, and reuses cached APK', () async {
+      final apkBytes = utf8.encode('fake-verified-apk-binary-payload-v3.5.0');
+      final apkSha256 = sha256.convert(apkBytes).toString();
+      var apkDownloadHits = 0;
+
+      final client = MockClient.streaming((request, _) async {
+        final url = request.url.toString();
+        if (url.endsWith('/releases/latest')) {
+          final body = jsonEncode({
+            'tag_name': 'v3.5.0',
+            'name': 'ClawChat v3.5.0',
+            'body': '- Foldable sidebar toggle\n- In-app GitHub updater',
+            'html_url': 'https://github.com/ankadada/ClawChat/releases/tag/v3.5.0',
+            'published_at': '2026-12-01T00:00:00Z',
+            'assets': [
+              {
+                'name': 'ClawChat-v3.5.0-universal.apk',
+                'browser_download_url':
+                    'https://github.com/ankadada/ClawChat/releases/download/v3.5.0/ClawChat-v3.5.0-universal.apk',
+                'size': apkBytes.length,
+              },
+              {
+                'name': 'SHA256SUMS.txt',
+                'browser_download_url':
+                    'https://github.com/ankadada/ClawChat/releases/download/v3.5.0/SHA256SUMS.txt',
+                'size': 100,
+              },
+            ],
+          });
+          return http.StreamedResponse(Stream.value(utf8.encode(body)), 200);
+        }
+        if (url.endsWith('/SHA256SUMS.txt')) {
+          final sums = '$apkSha256  ClawChat-v3.5.0-universal.apk\n';
+          return http.StreamedResponse(Stream.value(utf8.encode(sums)), 200);
+        }
+        if (url.contains('github.com/ankadada/ClawChat/releases/download/')) {
+          return http.StreamedResponse(
+            const Stream.empty(),
+            302,
+            headers: {
+              'location':
+                  'https://objects.githubusercontent.com/releases/ClawChat-v3.5.0-universal.apk',
+            },
+          );
+        }
+        if (url.contains('objects.githubusercontent.com')) {
+          apkDownloadHits++;
+          return http.StreamedResponse(
+            Stream.value(apkBytes),
+            200,
+            contentLength: apkBytes.length,
+          );
+        }
+        return http.StreamedResponse(const Stream.empty(), 404);
+      });
+
+      final cacheDir = Directory('${tempDir.path}/updates')..createSync();
+      final staleFile = File('${cacheDir.path}/ClawChat-v3.4.0-universal.apk')
+        ..writeAsStringSync('old');
+
+      final service = AppUpdateService(
+        client: client,
+        currentVersionProvider: () async => '3.4.14',
+        deviceAbiProvider: () async => 'arm64-v8a',
+        updateCacheDirProvider: () async => cacheDir,
+      );
+
+      final check = await service.checkForUpdate();
+      expect(check.hasUpdate, isTrue);
+      expect(check.latestVersion, '3.5.0');
+      expect(check.asset?.name, 'ClawChat-v3.5.0-universal.apk');
+
+      final progressEvents = <(int, int)>[];
+      final downloaded = await service.downloadUpdate(
+        check,
+        onProgress: (r, t) => progressEvents.add((r, t)),
+      );
+      expect(downloaded.sha256, apkSha256);
+      expect(downloaded.size, apkBytes.length);
+      expect(downloaded.checksumVerified, isTrue);
+      expect(File(downloaded.path).existsSync(), isTrue);
+      expect(staleFile.existsSync(), isFalse);
+      expect(apkDownloadHits, 1);
+      expect(progressEvents.last, (apkBytes.length, apkBytes.length));
+
+      // Second call reuses cached verified APK without hitting network again.
+      final cached = await service.downloadUpdate(check);
+      expect(cached.path, downloaded.path);
+      expect(apkDownloadHits, 1);
+    });
+
+    test('downloadUpdate rejects tampered APK SHA-256 and deletes temp file', () async {
+      final apkBytes = utf8.encode('tampered-bytes');
+      final expectedWrongHash = 'f' * 64;
+
+      final client = MockClient.streaming((request, _) async {
+        return http.StreamedResponse(
+          Stream.value(apkBytes),
+          200,
+          contentLength: apkBytes.length,
+        );
+      });
+
+      final cacheDir = Directory('${tempDir.path}/updates_tamper')..createSync();
+      final service = AppUpdateService(
+        client: client,
+        updateCacheDirProvider: () async => cacheDir,
+      );
+
+      final update = AppUpdateCheckResult(
+        currentVersion: '3.4.14',
+        latestVersion: '3.5.0',
+        tagName: 'v3.5.0',
+        releaseName: 'ClawChat v3.5.0',
+        releaseNotes: '',
+        releaseUrl: AppUpdateService.releasesPageUrl,
+        hasUpdate: true,
+        deviceAbi: 'arm64-v8a',
+        asset: ReleaseApkAsset(
+          name: 'ClawChat-v3.5.0-universal.apk',
+          downloadUrl:
+              'https://github.com/ankadada/ClawChat/releases/download/v3.5.0/ClawChat-v3.5.0-universal.apk',
+          size: apkBytes.length,
+          sha256: expectedWrongHash,
+        ),
+      );
+
+      await expectLater(
+        () => service.downloadUpdate(update),
+        throwsA(isA<AppUpdateException>()),
+      );
+      expect(cacheDir.listSync(), isEmpty);
+    });
+
+    test('downloadUpdate rejects insecure HTTP redirect downgrade', () async {
+      final client = MockClient.streaming((request, _) async {
+        return http.StreamedResponse(
+          const Stream.empty(),
+          302,
+          headers: {'location': 'http://insecure.example.com/app.apk'},
+        );
+      });
+
+      final cacheDir = Directory('${tempDir.path}/updates_http')..createSync();
+      final service = AppUpdateService(
+        client: client,
+        updateCacheDirProvider: () async => cacheDir,
+      );
+
+      const update = AppUpdateCheckResult(
+        currentVersion: '3.4.14',
+        latestVersion: '3.5.0',
+        tagName: 'v3.5.0',
+        releaseName: 'ClawChat v3.5.0',
+        releaseNotes: '',
+        releaseUrl: AppUpdateService.releasesPageUrl,
+        hasUpdate: true,
+        deviceAbi: 'arm64-v8a',
+        asset: ReleaseApkAsset(
+          name: 'ClawChat-v3.5.0-universal.apk',
+          downloadUrl:
+              'https://github.com/ankadada/ClawChat/releases/download/v3.5.0/ClawChat-v3.5.0-universal.apk',
+          size: 16,
+        ),
+      );
+
+      await expectLater(
+        () => service.downloadUpdate(update),
+        throwsA(
+          isA<AppUpdateException>().having(
+            (e) => e.message,
+            'message',
+            contains('HTTPS'),
+          ),
+        ),
+      );
+    });
+  });
+
+  testWidgets(
+    'SettingsScreen check-update flow handles update discovery, permission prompt, and verified install handoff at 353dp @ 1.3x',
+    (tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(353.3, 792.0);
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+      });
+
+      final apkBytes = utf8.encode('signed-release-apk-bytes-v3.5.0');
+      final apkHash = sha256.convert(apkBytes).toString();
+      var installAllowed = false;
+      var openedPermSettings = false;
+      DownloadedUpdateApk? handedOff;
+
+      final client = MockClient.streaming((request, _) async {
+        if (request.url.toString().endsWith('/releases/latest')) {
+          return http.StreamedResponse(
+            Stream.value(
+              utf8.encode(
+                jsonEncode({
+                  'tag_name': 'v3.5.0',
+                  'name': 'ClawChat v3.5.0',
+                  'body': '新增折叠屏侧栏收起与应用内检查更新',
+                  'html_url':
+                      'https://github.com/ankadada/ClawChat/releases/tag/v3.5.0',
+                  'assets': [
+                    {
+                      'name': 'ClawChat-v3.5.0-universal.apk',
+                      'browser_download_url':
+                          'https://github.com/ankadada/ClawChat/releases/download/v3.5.0/ClawChat-v3.5.0-universal.apk',
+                      'size': apkBytes.length,
+                      'digest': 'sha256:$apkHash',
+                    },
+                  ],
+                }),
+              ),
+            ),
+            200,
+          );
+        }
+        return http.StreamedResponse(
+          Stream.value(apkBytes),
+          200,
+          contentLength: apkBytes.length,
+        );
+      });
+
+      final cacheDir = Directory('${tempDir.path}/updates_ui')..createSync();
+      final updateService = AppUpdateService(
+        client: client,
+        currentVersionProvider: () async => '3.4.14',
+        deviceAbiProvider: () async => 'arm64-v8a',
+        updateCacheDirProvider: () async => cacheDir,
+        canInstallProvider: () async => installAllowed,
+        openInstallSettingsProvider: () async {
+          openedPermSettings = true;
+          return true;
+        },
+        handoffInstaller: (apk) async {
+          handedOff = apk;
+          return true;
+        },
+      );
+
+      final provider = (await tester.runAsync(() async {
+        final p = ChatProvider(
+          draftStore: DraftStore(storage: _MemDraftStorage()),
+          browserService: BrowserService(),
+          skillService: SkillService(
+            userSkillsDirProvider: () async =>
+                Directory('${tempDir.path}/skills')..createSync(recursive: true),
+            extraScanDirsProvider: () async => const [],
+            assetLoader: (_) async => throw StateError('skip'),
+          ),
+        );
+        await p.init();
+        return p;
+      }))!;
+      addTearDown(provider.dispose);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<ChatProvider>.value(value: provider),
+            ChangeNotifierProvider<BrowserService>.value(
+              value: provider.browserService,
+            ),
+          ],
+          child: MaterialApp(
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: const TextScaler.linear(1.3),
+              ),
+              child: child ?? const SizedBox.shrink(),
+            ),
+            home: SettingsScreen(updateService: updateService),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final entry = find.byKey(const ValueKey('settings-check-update-entry'));
+      await tester.scrollUntilVisible(entry, 250);
+      await tester.ensureVisible(entry);
+      await tester.pumpAndSettle();
+      expect(entry, findsOneWidget);
+
+      await tester.tap(entry);
+      await tester.pumpAndSettle();
+
+      expect(find.text('发现新版本 v3.5.0'), findsOneWidget);
+      final notesWidget =
+          tester.widget<SelectableText>(find.byType(SelectableText));
+      expect(notesWidget.data, contains('新增折叠屏侧栏收起'));
+      expect(tester.takeException(), isNull);
+
+      // Start download -> completes & prompts for install-unknown-apps permission.
+      await tester.tap(find.byKey(const ValueKey('update-download-button')));
+      for (var i = 0;
+          i < 20 &&
+              find
+                  .byKey(const ValueKey('update-open-install-permission-button'))
+                  .evaluate()
+                  .isEmpty;
+          i++) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump();
+      }
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const ValueKey('update-open-install-permission-button')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('update-open-install-permission-button')),
+      );
+      await tester.pump();
+      expect(openedPermSettings, isTrue);
+
+      // Grant permission and tap install now -> hands off verified APK.
+      installAllowed = true;
+      await tester.tap(find.byKey(const ValueKey('update-install-now-button')));
+      await tester.pumpAndSettle();
+
+      expect(handedOff, isNotNull);
+      expect(handedOff!.sha256, apkHash);
+      expect(handedOff!.checksumVerified, isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
+}

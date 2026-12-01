@@ -341,6 +341,55 @@ class MainActivity : FlutterActivity() {
             when (call.method) {
                 "getProotPath" -> result.success(processManager.getProotPath())
                 "getArch" -> result.success(ArchUtils.getArch())
+                "getAbiDir" -> result.success(ArchUtils.getAbiDir())
+                "getUpdateCacheDir" -> {
+                    try {
+                        val dir = File(cacheDir, "updates").apply { mkdirs() }
+                        result.success(dir.canonicalPath)
+                    } catch (e: Throwable) {
+                        result.error("UPDATE_CACHE_ERROR", e.message, null)
+                    }
+                }
+                "canRequestPackageInstalls" -> {
+                    try {
+                        val allowed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            packageManager.canRequestPackageInstalls()
+                        } else {
+                            true
+                        }
+                        result.success(allowed)
+                    } catch (_: Throwable) {
+                        result.success(false)
+                    }
+                }
+                "openUnknownAppSourcesSettings" -> {
+                    try {
+                        val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            Intent(
+                                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                Uri.parse("package:$packageName")
+                            )
+                        } else {
+                            Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName")
+                            )
+                        }
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (_: Throwable) {
+                        try {
+                            val fallback = Intent(
+                                Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:$packageName")
+                            )
+                            startActivity(fallback)
+                            result.success(true)
+                        } catch (e: Throwable) {
+                            result.error("SETTINGS_ERROR", e.message, null)
+                        }
+                    }
+                }
                 "getFilesDir" -> result.success(filesDir)
                 "logDiag" -> {
                     val msg = call.argument<String>("message")?.trim().orEmpty()
@@ -2217,14 +2266,22 @@ class MainActivity : FlutterActivity() {
                                 if (intentPlan.grantReadPermission) {
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
-                            }
-                            if (installIntent.resolveActivity(packageManager) == null) {
-                                throw IllegalStateException("system package installer unavailable")
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                             }
                             startActivity(installIntent)
                             result.success(true)
-                        } catch (_: Throwable) {
-                            result.error("APK_HANDOFF_ERROR", "unable to hand off verified APK", null)
+                        } catch (_: android.content.ActivityNotFoundException) {
+                            result.error(
+                                "APK_HANDOFF_ERROR",
+                                "system package installer unavailable",
+                                null
+                            )
+                        } catch (e: Throwable) {
+                            result.error(
+                                "APK_HANDOFF_ERROR",
+                                e.message ?: "unable to hand off verified APK",
+                                null
+                            )
                         }
                     }
                 }
