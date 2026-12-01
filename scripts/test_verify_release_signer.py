@@ -108,14 +108,14 @@ class VerifierUnitTest(unittest.TestCase):
             )
             aapt = root / "aapt"
             aapt.write_text(
-                "#!/bin/sh\\n"
+                "#!/bin/sh\n"
                 "echo \"package: name='com.anka.clawbot' versionCode='9' versionName='2.5.3'\"\n",
                 encoding="utf-8",
             )
             aapt.chmod(0o755)
             apksigner = root / "apksigner"
             apksigner.write_text(
-                "#!/bin/sh\\n"
+                "#!/bin/sh\n"
                 "cat <<'OUT'\n"
                 + _apksigner_output(certificate="0" * 64)
                 + "\nOUT\n",
