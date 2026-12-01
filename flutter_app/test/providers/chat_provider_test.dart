@@ -583,13 +583,18 @@ void main() {
 
     provider.selectSession(sessionA.id);
     final runA = provider.sendMessage('执行 A');
-    for (var i = 0; i < 20 && !provider.isSessionRunning(sessionA.id); i++) {
+    for (var i = 0;
+        i < 200 && (!provider.isSessionRunning(sessionA.id) || controllers.isEmpty);
+        i++) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
 
     provider.selectSession(sessionB.id);
     final runB = provider.sendMessage('执行 B');
-    for (var i = 0; i < 20 && !provider.isSessionRunning(sessionB.id); i++) {
+    for (var i = 0;
+        i < 200 &&
+            (!provider.isSessionRunning(sessionB.id) || controllers.length < 2);
+        i++) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
     }
 
