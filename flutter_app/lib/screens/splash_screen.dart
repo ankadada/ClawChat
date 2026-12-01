@@ -6,6 +6,7 @@ import '../providers/chat_provider.dart';
 import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
 import '../widgets/claw_brand_mark.dart';
+import '../widgets/smooth_page_transitions.dart';
 import 'onboarding_screen.dart';
 
 class SplashScreen extends StatefulWidget {
@@ -39,7 +40,7 @@ class _SplashScreenState extends State<SplashScreen> {
 
     if (!mounted) return;
     Navigator.of(context).pushReplacement(
-      MaterialPageRoute(
+      FadePageRoute(
         builder: (_) => needsOnboarding
             ? OnboardingScreen(initiallyBootstrapped: bootstrapped)
             : const ResponsiveHomeShell(),

@@ -8,6 +8,7 @@ import 'package:provider/provider.dart';
 import '../l10n/app_strings.dart';
 import '../models/workspace.dart';
 import '../providers/chat_provider.dart';
+import '../widgets/smooth_popup_menu.dart';
 
 /// Local workspace management.
 ///
@@ -104,22 +105,22 @@ class WorkspacesScreen extends StatelessWidget {
         onTap: isActive
             ? null
             : () => unawaited(_switchTo(context, provider, workspace)),
-        trailing: PopupMenuButton<_WorkspaceAction>(
+        trailing: SmoothPopupMenuButton<_WorkspaceAction>(
           tooltip: AppStrings.more,
           onSelected: (action) =>
               unawaited(_handleAction(context, provider, workspace, action)),
           itemBuilder: (_) => [
             if (!isActive)
-              const PopupMenuItem(
+              const SmoothPopupMenuItem(
                 value: _WorkspaceAction.switchTo,
                 child: Text(AppStrings.workspaceSwitch),
               ),
-            const PopupMenuItem(
+            const SmoothPopupMenuItem(
               value: _WorkspaceAction.rename,
               child: Text(AppStrings.workspaceRename),
             ),
             if (!workspace.isDefault)
-              const PopupMenuItem(
+              const SmoothPopupMenuItem(
                 value: _WorkspaceAction.delete,
                 child: Text(AppStrings.workspaceDelete),
               ),

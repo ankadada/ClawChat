@@ -10,6 +10,7 @@ import 'services/app_http.dart';
 import 'services/browser_service.dart';
 import 'services/preferences_service.dart';
 import 'widgets/app_hardware_shortcuts.dart';
+import 'widgets/smooth_page_transitions.dart';
 
 final themeNotifier = ValueNotifier<ThemeMode>(ThemeMode.system);
 final themeAccentNotifier =
@@ -225,6 +226,16 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
     super.dispose();
   }
 
+  static const _pageTransitionsTheme = PageTransitionsTheme(
+    builders: {
+      TargetPlatform.android: SmoothSlidePageTransitionsBuilder(),
+      TargetPlatform.iOS: SmoothSlidePageTransitionsBuilder(),
+      TargetPlatform.macOS: SmoothSlidePageTransitionsBuilder(),
+      TargetPlatform.linux: SmoothSlidePageTransitionsBuilder(),
+      TargetPlatform.windows: SmoothSlidePageTransitionsBuilder(),
+    },
+  );
+
   ThemeData _buildLightTheme(String accentPreset) {
     final isGraphite = accentPreset == PreferencesService.themeAccentGraphite;
     final primary = isGraphite ? const Color(0xFF334155) : AppColors.accent;
@@ -257,7 +268,16 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
       brightness: Brightness.light,
       colorScheme: scheme,
       extensions: [bubble],
+      pageTransitionsTheme: _pageTransitionsTheme,
       scaffoldBackgroundColor: bg,
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: surface,
+        surfaceTintColor: Colors.transparent,
+        clipBehavior: Clip.antiAlias,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(AppRadii.l)),
+        ),
+      ),
       appBarTheme: AppBarTheme(
         backgroundColor: bg,
         foregroundColor: const Color(0xFF0F172A),
@@ -338,7 +358,16 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
       brightness: Brightness.dark,
       colorScheme: scheme,
       extensions: [bubble],
+      pageTransitionsTheme: _pageTransitionsTheme,
       scaffoldBackgroundColor: bg,
+      bottomSheetTheme: BottomSheetThemeData(
+        backgroundColor: surface,
+        surfaceTintColor: Colors.transparent,
+        clipBehavior: Clip.antiAlias,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(AppRadii.l)),
+        ),
+      ),
       appBarTheme: AppBarTheme(
         backgroundColor: bg,
         foregroundColor: const Color(0xFFF8FAFC),
@@ -542,6 +571,32 @@ class _ResponsiveHomeShellState extends State<ResponsiveHomeShell>
         : notchAwareWidth;
     final totalSidebarWidth = sidebarWidth + dividerWidth;
 
+    final sidebarPane = RepaintBoundary(
+      child: SizedBox(
+        width: totalSidebarWidth,
+        child: Row(
+          children: [
+            SizedBox(
+              width: sidebarWidth,
+              child: ChatSessionsScreen(
+                key: _sessionsKey,
+                embedded: true,
+              ),
+            ),
+            if (hingeGap > 0)
+              SizedBox(
+                width: dividerWidth,
+                child: const Center(
+                  child: VerticalDivider(width: 1),
+                ),
+              )
+            else
+              const VerticalDivider(width: 1),
+          ],
+        ),
+      ),
+    );
+
     final chatWidget = ChatScreen(
       key: _chatKey,
       showDrawerButton: false,
@@ -601,29 +656,7 @@ class _ResponsiveHomeShellState extends State<ResponsiveHomeShell>
                       ignoring: _sidebarCollapsed,
                       child: ExcludeSemantics(
                         excluding: _sidebarCollapsed,
-                        child: SizedBox(
-                          width: totalSidebarWidth,
-                          child: Row(
-                            children: [
-                              SizedBox(
-                                width: sidebarWidth,
-                                child: ChatSessionsScreen(
-                                  key: _sessionsKey,
-                                  embedded: true,
-                                ),
-                              ),
-                              if (hingeGap > 0)
-                                SizedBox(
-                                  width: dividerWidth,
-                                  child: const Center(
-                                    child: VerticalDivider(width: 1),
-                                  ),
-                                )
-                              else
-                                const VerticalDivider(width: 1),
-                            ],
-                          ),
-                        ),
+                        child: sidebarPane,
                       ),
                     ),
                   ),

@@ -15,6 +15,7 @@ import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
 import '../services/skill_service.dart';
 import '../services/tools/tool_policy.dart';
+import '../widgets/smooth_page_transitions.dart';
 import 'browser_screen.dart';
 import 'terminal_screen.dart';
 
@@ -113,11 +114,14 @@ class _SkillsSettingsScreenState extends State<SkillsSettingsScreen> {
 
   final TextEditingController _searchController = TextEditingController();
   String _query = '';
+  bool _scheduledPostTransitionLoad = false;
 
   @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_scheduledPostTransitionLoad) return;
+    _scheduledPostTransitionLoad = true;
+    runAfterRouteTransition(context, () {
       if (mounted) context.read<ChatProvider>().reloadSkills();
     });
   }
@@ -648,12 +652,20 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
     with WidgetsBindingObserver {
   bool? _batteryOptimized;
   NotificationReadinessStatus? _notificationStatus;
+  bool _scheduledPostTransitionLoad = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_scheduledPostTransitionLoad) return;
+    _scheduledPostTransitionLoad = true;
+    runAfterRouteTransition(context, () {
       if (!mounted) return;
       context.read<ChatProvider>().refreshAccessibilityStatus();
       _refreshBatteryOptimization();
@@ -1168,6 +1180,7 @@ class _EnvironmentSettingsScreenState extends State<EnvironmentSettingsScreen>
   MachineDnsStatus? _dnsStatus;
   bool? _storagePermissionGranted;
   bool _loadingHealth = false;
+  bool _scheduledPostTransitionLoad = false;
 
   @override
   void initState() {
@@ -1175,7 +1188,14 @@ class _EnvironmentSettingsScreenState extends State<EnvironmentSettingsScreen>
     WidgetsBinding.instance.addObserver(this);
     _diskUsage = MachineHealthProbe.cachedDiskUsage;
     _dnsStatus = MachineHealthProbe.cachedDnsStatus;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_scheduledPostTransitionLoad) return;
+    _scheduledPostTransitionLoad = true;
+    runAfterRouteTransition(context, () {
       if (!mounted) return;
       _refreshStoragePermission();
       _loadHealth();

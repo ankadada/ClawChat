@@ -10,6 +10,7 @@ import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
 import '../services/terminal_service.dart';
 import '../l10n/app_strings.dart';
+import '../widgets/smooth_page_transitions.dart';
 import 'browser_screen.dart';
 
 class TerminalScreen extends StatefulWidget {
@@ -68,6 +69,7 @@ class _TerminalScreenState extends State<TerminalScreen> {
   final _screenshotKey = GlobalKey();
   final _prefs = PreferencesService();
   double? _terminalFontSizeOverride;
+  bool _scheduledPostTransitionStart = false;
   final List<String> _detectedDevUrls = [];
   String _ptyTailBuffer = '';
   static final _anyUrlRegex = RegExp(r'https?://[^\s<>\[\]"' "'" r'\)]+');
@@ -93,13 +95,19 @@ class _TerminalScreenState extends State<TerminalScreen> {
     _terminal = Terminal(maxLines: 10000);
     _controller = TerminalController();
     _loadTerminalPreferences();
-    NativeBridge.startTerminalService().catchError((_) {
-      return false;
-    });
-    // Defer PTY start until after the first frame so TerminalView has been
-    // laid out and _terminal.viewWidth/viewHeight reflect real screen
-    // dimensions instead of the 80×24 default.
-    WidgetsBinding.instance.addPostFrameCallback((_) {
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_scheduledPostTransitionStart) return;
+    _scheduledPostTransitionStart = true;
+    // Defer PTY and foreground service startup until the page push transition
+    // completes so the slide animation stays at 120fps and TerminalView has
+    // settled to its real screen dimensions before PRoot launches.
+    runAfterRouteTransition(context, () {
+      if (!mounted) return;
+      NativeBridge.startTerminalService().catchError((_) => false);
       _startPty();
     });
   }

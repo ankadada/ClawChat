@@ -6,6 +6,8 @@ import '../models/chat_models.dart';
 import '../providers/chat_provider.dart';
 import '../services/preferences_service.dart';
 import '../widgets/claw_brand_mark.dart';
+import '../widgets/smooth_page_transitions.dart';
+import '../widgets/smooth_popup_menu.dart';
 import 'browser_screen.dart';
 import 'schedules_screen.dart';
 import 'settings_screen.dart';
@@ -18,10 +20,12 @@ class ChatSessionsScreen extends StatefulWidget {
     super.key,
     this.embedded = false,
     this.onSessionSelected,
+    this.onDismissDrawerSilently,
   });
 
   final bool embedded;
   final VoidCallback? onSessionSelected;
+  final VoidCallback? onDismissDrawerSilently;
 
   @override
   State<ChatSessionsScreen> createState() => _ChatSessionsScreenState();
@@ -30,25 +34,41 @@ class ChatSessionsScreen extends StatefulWidget {
 class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
   String _query = '';
 
+  void _attachDrawerDismissOnRouteCompleted(PageRoute<dynamic> route) {
+    if (widget.embedded) return;
+    final silentDismiss = widget.onDismissDrawerSilently;
+    final scaffold = silentDismiss == null ? Scaffold.maybeOf(context) : null;
+    if (silentDismiss == null && scaffold == null) return;
+
+    runWhenRouteTransitionCompletes(route, () {
+      if (silentDismiss != null) {
+        silentDismiss();
+      } else if (scaffold != null && scaffold.mounted && scaffold.isDrawerOpen) {
+        scaffold.closeDrawer();
+      }
+    });
+  }
+
   void _openRoute(Widget screen) {
-    if (!widget.embedded) {
-      Navigator.of(context).pop();
-    }
-    Navigator.of(context).push(MaterialPageRoute(builder: (_) => screen));
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    final route = MaterialPageRoute<void>(builder: (_) => screen);
+    Navigator.of(context).push<void>(route);
+    _attachDrawerDismissOnRouteCompleted(route);
   }
 
   Future<void> _openWorkspaceBrowser(ChatProvider provider) async {
+    if (ModalRoute.of(context)?.isCurrent != true) return;
+    FocusManager.instance.primaryFocus?.unfocus();
     final navigator = Navigator.of(context);
-    if (!widget.embedded) {
-      navigator.pop();
-    }
-    final reference = await navigator.push<String>(
-      MaterialPageRoute(
-        builder: (_) => WorkspaceBrowserScreen(
-          workspace: provider.activeWorkspace,
-        ),
+    final route = MaterialPageRoute<String>(
+      builder: (_) => WorkspaceBrowserScreen(
+        workspace: provider.activeWorkspace,
       ),
     );
+    final resultFuture = navigator.push<String>(route);
+    _attachDrawerDismissOnRouteCompleted(route);
+    final reference = await resultFuture;
     if (reference != null && reference.trim().isNotEmpty) {
       await provider.appendToCurrentDraft(reference);
     }
@@ -277,7 +297,7 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
         if (widget.embedded) {
           return Material(color: cs.surfaceContainerLowest, child: body);
         }
-        return Drawer(child: body);
+        return Drawer(child: RepaintBoundary(child: body));
       },
     );
   }
@@ -473,7 +493,7 @@ class _SessionRow extends StatelessWidget {
                           ),
                         ),
                       ),
-                    PopupMenuButton<String>(
+                    SmoothPopupMenuButton<String>(
                       iconSize: 18,
                       padding: EdgeInsets.zero,
                       constraints: const BoxConstraints(
@@ -488,11 +508,11 @@ class _SessionRow extends StatelessWidget {
                         }
                       },
                       itemBuilder: (_) => const [
-                        PopupMenuItem(
+                        SmoothPopupMenuItem(
                           value: 'rename',
                           child: Text('重命名'),
                         ),
-                        PopupMenuItem(
+                        SmoothPopupMenuItem(
                           value: 'delete',
                           child: Text(
                             '删除',

@@ -13,6 +13,7 @@ import '../services/machine_health_probe.dart';
 import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
 import '../widgets/claw_brand_mark.dart';
+import '../widgets/smooth_page_transitions.dart';
 import 'model_api_settings_screen.dart';
 import 'schedules_screen.dart';
 import 'settings_subpages.dart';
@@ -76,23 +77,9 @@ class _SettingsScreenState extends State<SettingsScreen>
     super.didChangeDependencies();
     if (_scheduledPostTransitionRefresh) return;
     _scheduledPostTransitionRefresh = true;
-    final routeAnim = ModalRoute.of(context)?.animation;
-    if (routeAnim == null || routeAnim.status == AnimationStatus.completed) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _runPostTransitionRefresh();
-      });
-    } else {
-      void listener(AnimationStatus status) {
-        if (status == AnimationStatus.completed ||
-            status == AnimationStatus.dismissed) {
-          routeAnim.removeStatusListener(listener);
-          if (status == AnimationStatus.completed && mounted) {
-            _runPostTransitionRefresh();
-          }
-        }
-      }
-      routeAnim.addStatusListener(listener);
-    }
+    runAfterRouteTransition(context, () {
+      if (mounted) _runPostTransitionRefresh();
+    });
   }
 
   void _runPostTransitionRefresh() {

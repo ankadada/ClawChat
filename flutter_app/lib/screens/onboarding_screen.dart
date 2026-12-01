@@ -8,6 +8,7 @@ import '../providers/chat_provider.dart';
 import '../services/bootstrap_service.dart';
 import '../services/preferences_service.dart';
 import '../widgets/claw_brand_mark.dart';
+import '../widgets/smooth_page_transitions.dart';
 
 class _ProviderPreset {
   final String name;
@@ -156,7 +157,7 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     prefs.setupComplete = true;
     if (!mounted) return;
     Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => const ResponsiveHomeShell()),
+      FadePageRoute(builder: (_) => const ResponsiveHomeShell()),
     );
   }
 

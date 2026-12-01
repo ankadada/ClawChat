@@ -22,6 +22,7 @@ import '../widgets/agent_status_bar.dart';
 import '../widgets/claw_brand_mark.dart';
 import '../widgets/pasted_text_blocks.dart';
 import '../widgets/reasoning_text_panel.dart';
+import '../widgets/smooth_popup_menu.dart';
 import '../widgets/streaming_text.dart';
 import '../widgets/tool_call_card.dart';
 import 'browser_screen.dart';
@@ -53,9 +54,11 @@ class _ChatScreenState extends State<ChatScreen> {
   static const _uuid = Uuid();
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   bool _closingDrawerForDualPane = false;
+  bool _resettingHiddenDrawer = false;
   final _inputController = TextEditingController();
   final _scrollController = ScrollController();
   final _inputFocus = FocusNode();
+  final _composerTick = ValueNotifier<int>(0);
   String? _loadedDraftSessionId;
   int _loadedDraftRevision = -1;
   bool _syncingInputController = false;
@@ -96,9 +99,24 @@ class _ChatScreenState extends State<ChatScreen> {
     }
   }
 
+  /// Closes and resets the drawer offstage after an opaque pushed route has
+  /// finished animating in, avoiding both a mid-push flash of [ChatScreen] and
+  /// a frozen reverse-fling animation under Flutter's offstage [TickerMode].
+  void _dismissDrawerSilently() {
+    if (!mounted) return;
+    final scaffold = _scaffoldKey.currentState;
+    if (scaffold == null || !scaffold.isDrawerOpen) return;
+    scaffold.closeDrawer();
+    setState(() => _resettingHiddenDrawer = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_resettingHiddenDrawer) return;
+      setState(() => _resettingHiddenDrawer = false);
+    });
+  }
+
   void _onInputChanged() {
     if (_syncingInputController) return;
-    if (mounted) setState(() {});
+    if (mounted) _composerTick.value++;
   }
 
   @override
@@ -112,6 +130,7 @@ class _ChatScreenState extends State<ChatScreen> {
     if (_listeningSystemSpeech) {
       NativeBridge.cancelSpeechRecognition().catchError((_) => false);
     }
+    _composerTick.dispose();
     _inputController.dispose();
     _scrollController.dispose();
     _inputFocus.dispose();
@@ -622,13 +641,14 @@ class _ChatScreenState extends State<ChatScreen> {
                       ),
                       TextButton.icon(
                         onPressed: () {
-                          Navigator.pop(ctx);
-                          Navigator.push(
-                            context,
-                            MaterialPageRoute(
-                              builder: (_) => const ModelApiSettingsScreen(),
-                            ),
-                          ).then((_) => provider.notifyProfilesChanged());
+                          Navigator.of(ctx)
+                              .pushReplacement(
+                                MaterialPageRoute<void>(
+                                  builder: (_) =>
+                                      const ModelApiSettingsScreen(),
+                                ),
+                              )
+                              .then((_) => provider.notifyProfilesChanged());
                         },
                         icon: const Icon(Icons.settings_outlined, size: 16),
                         label: const Text('管理代理与模型'),
@@ -901,10 +921,13 @@ class _ChatScreenState extends State<ChatScreen> {
         return Scaffold(
           key: _scaffoldKey,
           drawerEnableOpenDragGesture: widget.showDrawerButton,
-          drawer: (widget.showDrawerButton || _closingDrawerForDualPane)
+          drawer: ((widget.showDrawerButton || _closingDrawerForDualPane) &&
+                  !_resettingHiddenDrawer)
               ? ChatSessionsScreen(
                   embedded: false,
-                  onSessionSelected: () => Navigator.of(context).pop(),
+                  onSessionSelected: () =>
+                      _scaffoldKey.currentState?.closeDrawer(),
+                  onDismissDrawerSilently: _dismissDrawerSilently,
                 )
               : null,
           appBar: AppBar(
@@ -919,7 +942,10 @@ class _ChatScreenState extends State<ChatScreen> {
                           : cs.primary;
                       return IconButton(
                         tooltip: '会话列表',
-                        onPressed: () => Scaffold.of(ctx).openDrawer(),
+                        onPressed: () {
+                          _inputFocus.unfocus();
+                          Scaffold.of(ctx).openDrawer();
+                        },
                         icon: badgeCount > 0
                             ? Badge.count(
                                 key: const ValueKey('chat-drawer-status-badge'),
@@ -1097,7 +1123,7 @@ class _ChatScreenState extends State<ChatScreen> {
               SizedBox(
                 width: 38,
                 height: 40,
-                child: PopupMenuButton<String>(
+                child: SmoothPopupMenuButton<String>(
                   key: const ValueKey('chat-more-menu'),
                   tooltip: '更多操作',
                   icon: const Icon(Icons.more_vert_rounded, size: 20),
@@ -1128,10 +1154,11 @@ class _ChatScreenState extends State<ChatScreen> {
                     }
                   },
                   itemBuilder: (_) => [
-                    PopupMenuItem<String>(
+                    SmoothPopupMenuItem<String>(
                       key: const ValueKey('chat-voice-conversation-toggle'),
                       value: 'voice_mode',
                       child: Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(
                             provider.voiceConversationMode
@@ -1143,35 +1170,53 @@ class _ChatScreenState extends State<ChatScreen> {
                                 : null,
                           ),
                           const SizedBox(width: 10),
-                          Text(
-                            provider.voiceConversationMode
-                                ? '关闭语音对话模式'
-                                : '开启语音对话模式',
+                          Flexible(
+                            child: Text(
+                              provider.voiceConversationMode
+                                  ? '关闭语音对话模式'
+                                  : '开启语音对话模式',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
                         ],
                       ),
                     ),
-                    PopupMenuItem<String>(
+                    SmoothPopupMenuItem<String>(
                       key: const ValueKey('chat-menu-outline'),
                       value: 'outline',
                       enabled: messages.isNotEmpty,
                       child: const Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(Icons.format_list_bulleted_rounded, size: 18),
                           SizedBox(width: 10),
-                          Text('消息目录（楼层速跳）'),
+                          Flexible(
+                            child: Text(
+                              '消息目录（楼层速跳）',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
                         ],
                       ),
                     ),
-                    PopupMenuItem<String>(
+                    SmoothPopupMenuItem<String>(
                       key: const ValueKey('chat-menu-export-md'),
                       value: 'export_md',
                       enabled: messages.isNotEmpty,
                       child: const Row(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(Icons.download_outlined, size: 18),
                           SizedBox(width: 10),
-                          Text('导出对话 (.md)'),
+                          Flexible(
+                            child: Text(
+                              '导出对话 (.md)',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
                         ],
                       ),
                     ),
@@ -1299,7 +1344,10 @@ class _ChatScreenState extends State<ChatScreen> {
                     );
                   },
                 ),
-              _buildComposer(context, provider, cs),
+              ValueListenableBuilder<int>(
+                valueListenable: _composerTick,
+                builder: (ctx, _, __) => _buildComposer(ctx, provider, cs),
+              ),
             ],
           ),
         );
