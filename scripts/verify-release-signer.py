@@ -124,20 +124,29 @@ def parse_apksigner_output(output: str) -> dict[str, object]:
     if signer_count != 1:
         raise VerificationError(f"expected exactly one APK signer, found {signer_count}")
 
+    signer_prefix = r"Signer (?:#[0-9]+|\(minSdkVersion=[0-9]+,\s*maxSdkVersion=[0-9]+\))"
     certs = re.findall(
-        r"^Signer #[0-9]+ certificate SHA-256 digest:\s*([0-9A-Fa-f:]+)\s*$",
+        rf"^{signer_prefix} certificate SHA-256 digest:\s*([0-9A-Fa-f:]+)\s*$",
         output,
         flags=re.MULTILINE,
     )
     public_keys = re.findall(
-        r"^Signer #[0-9]+ public key SHA-256 digest:\s*([0-9A-Fa-f:]+)\s*$",
+        rf"^{signer_prefix} public key SHA-256 digest:\s*([0-9A-Fa-f:]+)\s*$",
         output,
         flags=re.MULTILINE,
     )
     if len(certs) != 1:
-        raise VerificationError(f"expected one signer certificate digest, found {len(certs)}")
+        signer_lines = [line.strip() for line in output.splitlines() if "Signer" in line]
+        raise VerificationError(
+            f"expected one signer certificate digest, found {len(certs)} "
+            f"(observed signer lines: {signer_lines[:8]})"
+        )
     if len(public_keys) != 1:
-        raise VerificationError(f"expected one signer public-key digest, found {len(public_keys)}")
+        signer_lines = [line.strip() for line in output.splitlines() if "Signer" in line]
+        raise VerificationError(
+            f"expected one signer public-key digest, found {len(public_keys)} "
+            f"(observed signer lines: {signer_lines[:8]})"
+        )
 
     schemes: dict[str, bool] = {}
     for line in output.splitlines():

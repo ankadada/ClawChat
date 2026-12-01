@@ -69,6 +69,25 @@ class VerifierUnitTest(unittest.TestCase):
         self.assertEqual(parsed["publicKeySha256"], PUBLIC_KEY)
         self.assertTrue(parsed["signatureSchemes"]["v3"])
 
+    def test_parse_v3_sdk_range_signer_output(self) -> None:
+        output = "\n".join(
+            [
+                "Verifies",
+                "Verified using v1 scheme (JAR signing): false",
+                "Verified using v2 scheme (APK Signature Scheme v2): true",
+                "Verified using v3 scheme (APK Signature Scheme v3): true",
+                "Verified using v3.1 scheme (APK Signature Scheme v3.1): false",
+                "Verified using v4 scheme (APK Signature Scheme v4): false",
+                "Number of signers: 1",
+                f"Signer (minSdkVersion=29, maxSdkVersion=2147483647) certificate SHA-256 digest: {CERT}",
+                f"Signer (minSdkVersion=29, maxSdkVersion=2147483647) public key SHA-256 digest: {PUBLIC_KEY}",
+            ]
+        )
+        parsed = VERIFIER.parse_apksigner_output(output)
+        self.assertEqual(parsed["certificateSha256"], CERT)
+        self.assertEqual(parsed["publicKeySha256"], PUBLIC_KEY)
+        self.assertTrue(parsed["signatureSchemes"]["v3"])
+
     def test_mismatched_signer_fails_identity_check(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -89,14 +108,14 @@ class VerifierUnitTest(unittest.TestCase):
             )
             aapt = root / "aapt"
             aapt.write_text(
-                "#!/bin/sh\n"
+                "#!/bin/sh\\n"
                 "echo \"package: name='com.anka.clawbot' versionCode='9' versionName='2.5.3'\"\n",
                 encoding="utf-8",
             )
             aapt.chmod(0o755)
             apksigner = root / "apksigner"
             apksigner.write_text(
-                "#!/bin/sh\n"
+                "#!/bin/sh\\n"
                 "cat <<'OUT'\n"
                 + _apksigner_output(certificate="0" * 64)
                 + "\nOUT\n",
