@@ -124,7 +124,7 @@ def parse_apksigner_output(output: str) -> dict[str, object]:
     if signer_count != 1:
         raise VerificationError(f"expected exactly one APK signer, found {signer_count}")
 
-    signer_prefix = r"Signer (?:#[0-9]+|\(minSdkVersion=[0-9]+,\s*maxSdkVersion=[0-9]+\))"
+    signer_prefix = r"(?:V[1234](?:\.1)?\s+)?Signer(?:\s*#[0-9]+|\s*\(minSdkVersion=[0-9]+,\s*maxSdkVersion=[0-9]+\))?:?"
     certs = re.findall(
         rf"^{signer_prefix} certificate SHA-256 digest:\s*([0-9A-Fa-f:]+)\s*$",
         output,

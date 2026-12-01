@@ -88,6 +88,25 @@ class VerifierUnitTest(unittest.TestCase):
         self.assertEqual(parsed["publicKeySha256"], PUBLIC_KEY)
         self.assertTrue(parsed["signatureSchemes"]["v3"])
 
+    def test_parse_v2_prefixed_signer_output(self) -> None:
+        output = "\n".join(
+            [
+                "Verifies",
+                "Verified using v1 scheme (JAR signing): false",
+                "Verified using v2 scheme (APK Signature Scheme v2): true",
+                "Verified using v3 scheme (APK Signature Scheme v3): false",
+                "Verified using v3.1 scheme (APK Signature Scheme v3.1): false",
+                "Verified using v4 scheme (APK Signature Scheme v4): false",
+                "Number of signers: 1",
+                f"V2 Signer: certificate SHA-256 digest: {CERT}",
+                f"V2 Signer: public key SHA-256 digest: {PUBLIC_KEY}",
+            ]
+        )
+        parsed = VERIFIER.parse_apksigner_output(output)
+        self.assertEqual(parsed["certificateSha256"], CERT)
+        self.assertEqual(parsed["publicKeySha256"], PUBLIC_KEY)
+        self.assertTrue(parsed["signatureSchemes"]["v2"])
+
     def test_mismatched_signer_fails_identity_check(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
