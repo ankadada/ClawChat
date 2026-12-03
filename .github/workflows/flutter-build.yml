@@ -320,10 +320,10 @@ jobs:
             ### Downloads
             | File | Description |
             |------|-------------|
-            | `ClawChat-v${{ steps.version.outputs.version }}-arm64-v8a.apk` | Most modern Android phones (recommended) |
+            | `ClawChat-v${{ steps.version.outputs.version }}-universal.apk` | All architectures (recommended for seamless in-app & local updates) |
+            | `ClawChat-v${{ steps.version.outputs.version }}-arm64-v8a.apk` | Smaller 64-bit ARM build for modern Android phones |
             | `ClawChat-v${{ steps.version.outputs.version }}-armeabi-v7a.apk` | Older 32-bit ARM devices |
             | `ClawChat-v${{ steps.version.outputs.version }}-x86_64.apk` | Emulators / x86 devices |
-            | `ClawChat-v${{ steps.version.outputs.version }}-universal.apk` | All architectures (larger) |
 
             ### First Run
             1. Install the APK

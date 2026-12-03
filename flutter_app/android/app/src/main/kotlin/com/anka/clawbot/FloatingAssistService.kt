@@ -1,5 +1,7 @@
 package com.anka.clawbot
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.NotificationChannel
@@ -23,6 +25,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputType
 import android.text.TextUtils
@@ -210,10 +213,12 @@ class FloatingAssistService : Service() {
     // Compact menu window state
     private var menuRoot: FrameLayout? = null
     private var menuLp: WindowManager.LayoutParams? = null
+    private var menuClosedByOutsideAtMs: Long = 0L
 
     // Streaming panel window state
     private var panelRoot: FrameLayout? = null
     private var panelLp: WindowManager.LayoutParams? = null
+    private var panelMaxBodyH: Int = 0
     private var panelModeBadge: TextView? = null
     private var panelModelBadge: TextView? = null
     private var panelNoticeBox: LinearLayout? = null
@@ -233,17 +238,25 @@ class FloatingAssistService : Service() {
     private var panelFollowUpBtn: TextView? = null
     private var panelHandoffBtn: TextView? = null
 
+    private data class ConversationTurn(
+        val role: String,
+        val text: String,
+    )
+
     // Active floating session state
     private var activeMode: String = "ask" // summarize | translate | ask
     private var activeRequestId: String? = null
     private var isStreaming: Boolean = false
     private var currentPrompt: String = ""
+    private var currentTurnUserLabel: String = ""
     private var currentScreenText: String = ""
     private var currentSourcePackage: String = ""
     private var includeScreenInAsk: Boolean = false
     private var currentResponseText: String = ""
     private var userScrolledOutputUp: Boolean = false
     private var copyFeedbackRunnable: Runnable? = null
+    private val conversationTurns = ArrayList<ConversationTurn>()
+    private var lastTurnCommitted: Boolean = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -334,6 +347,12 @@ class FloatingAssistService : Service() {
             if (pRoot != null && pLp != null) {
                 pLp.width = FloatingAssistLogic.computePanelWidth(newW, resources.displayMetrics.density)
                 pLp.y = topInset + dp(18)
+                panelMaxBodyH = FloatingAssistLogic.computePanelMaxBodyHeight(
+                    screenH = newH,
+                    density = resources.displayMetrics.density,
+                    inputVisible = panelInputContainer?.visibility == View.VISIBLE,
+                )
+                panelScrollView?.requestLayout()
                 safeUpdateViewLayout(pRoot, pLp)
             }
             if (menuRoot != null) {
@@ -523,8 +542,30 @@ class FloatingAssistService : Service() {
             hostAppForeground = hostAppForeground,
             hasOverlayCardOpen = panelRoot != null || menuRoot != null,
         )
-        bv.visibility = if (hide) View.GONE else View.VISIBLE
-        if (!hide && panelRoot == null && menuRoot == null) {
+        if (hide) {
+            cancelPeek()
+            snapAnimator?.cancel()
+            snapAnimator = null
+            isPeeking = false
+            ballCircle?.animate()?.cancel()
+            ballCircle?.alpha = 1f
+            val lp = ballLp
+            if (lp != null) {
+                val (screenW, _) = displaySize()
+                lp.x = FloatingAssistLogic.edgeX(
+                    left = dockedLeft,
+                    ballSize = dp(46),
+                    screenW = screenW,
+                    margin = dp(10),
+                    peek = false,
+                )
+                safeUpdateViewLayout(bv, lp)
+            }
+            bv.visibility = View.GONE
+            return
+        }
+        bv.visibility = View.VISIBLE
+        if (panelRoot == null && menuRoot == null) {
             schedulePeek()
         }
     }
@@ -631,12 +672,22 @@ class FloatingAssistService : Service() {
         var startX = 0
         var startY = 0
         var dragging = false
+        var suppressMenuToggleOnUp = false
 
         container.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     cancelPeek()
                     snapAnimator?.cancel()
+                    val elapsedSinceOutsideClose = if (menuClosedByOutsideAtMs > 0L) {
+                        SystemClock.uptimeMillis() - menuClosedByOutsideAtMs
+                    } else {
+                        Long.MAX_VALUE
+                    }
+                    suppressMenuToggleOnUp = FloatingAssistLogic.shouldSuppressMenuReopenOnTap(
+                        menuOpenOnDown = menuRoot != null,
+                        elapsedSinceOutsideCloseMs = elapsedSinceOutsideClose,
+                    )
                     if (isPeeking) {
                         isPeeking = false
                         circle.animate().alpha(1f).setDuration(110).start()
@@ -655,6 +706,7 @@ class FloatingAssistService : Service() {
                     val dy = event.rawY - downRawY
                     if (!dragging && (abs(dx) > touchSlop || abs(dy) > touchSlop)) {
                         dragging = true
+                        suppressMenuToggleOnUp = false
                         closeMenu()
                         showDismissTarget()
                     }
@@ -712,7 +764,55 @@ class FloatingAssistService : Service() {
                             schedulePeek()
                         }
                     } else if (event.actionMasked == MotionEvent.ACTION_UP) {
-                        handleBallTap()
+                        if (suppressMenuToggleOnUp) {
+                            suppressMenuToggleOnUp = false
+                            menuClosedByOutsideAtMs = 0L
+                            closeMenu()
+                            val (screenW, screenH) = displaySize()
+                            val (topInset, bottomInset) = safeVerticalInsets()
+                            val targetX = FloatingAssistLogic.edgeX(
+                                left = dockedLeft,
+                                ballSize = ballSize,
+                                screenW = screenW,
+                                margin = dp(10),
+                                peek = false,
+                            )
+                            val targetY = FloatingAssistLogic.clampY(
+                                y = lp.y,
+                                ballSize = ballSize,
+                                screenH = screenH,
+                                topInset = topInset,
+                                bottomInset = bottomInset,
+                            )
+                            animateBallTo(lp, container, targetX, targetY) {
+                                schedulePeek()
+                            }
+                        } else {
+                            handleBallTap()
+                        }
+                    } else {
+                        // ACTION_CANCEL (e.g. system edge-back gesture interrupted tap):
+                        // snap cleanly back to resting edge and re-arm auto-peek.
+                        suppressMenuToggleOnUp = false
+                        val (screenW, screenH) = displaySize()
+                        val (topInset, bottomInset) = safeVerticalInsets()
+                        val targetX = FloatingAssistLogic.edgeX(
+                            left = dockedLeft,
+                            ballSize = ballSize,
+                            screenW = screenW,
+                            margin = dp(10),
+                            peek = false,
+                        )
+                        val targetY = FloatingAssistLogic.clampY(
+                            y = lp.y,
+                            ballSize = ballSize,
+                            screenH = screenH,
+                            topInset = topInset,
+                            bottomInset = bottomInset,
+                        )
+                        animateBallTo(lp, container, targetX, targetY) {
+                            schedulePeek()
+                        }
                     }
                     true
                 }
@@ -756,6 +856,7 @@ class FloatingAssistService : Service() {
             onEnd?.invoke()
             return
         }
+        var cancelled = false
         snapAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = 210L
             interpolator = DecelerateInterpolator(1.6f)
@@ -764,10 +865,21 @@ class FloatingAssistService : Service() {
                 lp.x = (fromX + (targetX - fromX) * t).roundToInt()
                 lp.y = (fromY + (targetY - fromY) * t).roundToInt()
                 safeUpdateViewLayout(view, lp)
-                if (t >= 1f) {
-                    onEnd?.invoke()
-                }
             }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    if (!cancelled) {
+                        lp.x = targetX
+                        lp.y = targetY
+                        safeUpdateViewLayout(view, lp)
+                        onEnd?.invoke()
+                    }
+                }
+            })
             start()
         }
     }
@@ -1006,6 +1118,7 @@ class FloatingAssistService : Service() {
             clipToPadding = false
             setOnTouchListener { _, ev ->
                 if (ev.actionMasked == MotionEvent.ACTION_OUTSIDE) {
+                    menuClosedByOutsideAtMs = SystemClock.uptimeMillis()
                     closeMenu()
                     true
                 } else {
@@ -1143,11 +1256,14 @@ class FloatingAssistService : Service() {
     private fun launchScreenAction(mode: String) {
         activeMode = mode
         currentPrompt = ""
+        currentTurnUserLabel = if (mode == "summarize") "请总结当前屏幕内容" else "请翻译当前屏幕内容"
         currentResponseText = ""
         currentScreenText = ""
         currentSourcePackage = ""
         includeScreenInAsk = true
         userScrolledOutputUp = false
+        conversationTurns.clear()
+        lastTurnCommitted = false
 
         val capture = ClawAccessibilityService.captureScreenTextForFloating(
             excludePackage = packageName,
@@ -1180,14 +1296,18 @@ class FloatingAssistService : Service() {
             screenText = currentScreenText,
             packageName = currentSourcePackage,
             includeScreen = true,
+            history = emptyList(),
         )
     }
 
     private fun launchAskAction() {
         activeMode = "ask"
         currentPrompt = ""
+        currentTurnUserLabel = ""
         currentResponseText = ""
         userScrolledOutputUp = false
+        conversationTurns.clear()
+        lastTurnCommitted = false
 
         // Pre-capture underlying screen text quietly before panel grabs input
         // focus so toggling 「附带当前屏幕」 works instantaneously.
@@ -1212,7 +1332,7 @@ class FloatingAssistService : Service() {
     private fun openOrResetPanel(mode: String, showInput: Boolean) {
         if (!hasOverlayPermission(this)) return
         cancelPeek()
-        closePanel(cancelRequest = true)
+        closePanel(cancelRequest = true, clearHistory = false)
 
         val p = currentPalette()
         val (screenW, screenH) = displaySize()
@@ -1323,10 +1443,11 @@ class FloatingAssistService : Service() {
             setHintTextColor(p.mutedText)
             setTextColor(p.text)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            maxLines = 3
+            // Keep IME_ACTION_SEND active while still wrapping cleanly up to 3 lines.
             inputType = InputType.TYPE_CLASS_TEXT or
-                InputType.TYPE_TEXT_FLAG_MULTI_LINE or
                 InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            setHorizontallyScrolling(false)
+            maxLines = 3
             imeOptions = EditorInfo.IME_ACTION_SEND
             background = GradientDrawable().apply {
                 setColor(p.surfaceAlt)
@@ -1334,8 +1455,10 @@ class FloatingAssistService : Service() {
                 setStroke(dp(1), p.border)
             }
             setPadding(dp(12), dp(9), dp(12), dp(9))
-            setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_SEND) {
+            setOnEditorActionListener { _, actionId, event ->
+                if (actionId == EditorInfo.IME_ACTION_SEND ||
+                    (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+                ) {
                     submitAskInput()
                     true
                 } else {
@@ -1433,13 +1556,20 @@ class FloatingAssistService : Service() {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setTextColor(p.text)
             setLineSpacing(dpF(2f), 1.25f)
-            setTextIsSelectable(true)
+            setTextIsSelectable(false)
             visibility = View.GONE
         }
-        val maxBodyH = ((screenH * 0.38f).roundToInt()).coerceIn(dp(150), dp(340))
+        panelMaxBodyH = FloatingAssistLogic.computePanelMaxBodyHeight(
+            screenH = screenH,
+            density = resources.displayMetrics.density,
+            inputVisible = showInput,
+        )
         val scrollView = object : ScrollView(this) {
             override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val boundedH = MeasureSpec.makeMeasureSpec(maxBodyH, MeasureSpec.AT_MOST)
+                val boundedH = MeasureSpec.makeMeasureSpec(
+                    panelMaxBodyH.coerceAtLeast(dp(110)),
+                    MeasureSpec.AT_MOST,
+                )
                 super.onMeasure(widthMeasureSpec, boundedH)
             }
         }.apply {
@@ -1684,6 +1814,11 @@ class FloatingAssistService : Service() {
         }
     }
 
+    private fun snapshotConversationTurns(): List<Map<String, String>> =
+        conversationTurns.map { turn ->
+            hashMapOf("role" to turn.role, "text" to turn.text)
+        }
+
     private fun submitAskInput() {
         val text = panelInputEdit?.text?.toString()?.trim().orEmpty()
         if (text.isEmpty()) return
@@ -1692,14 +1827,17 @@ class FloatingAssistService : Service() {
         activeMode = "ask"
         panelModeBadge?.text = modeDisplayTitle("ask")
         currentPrompt = text
+        currentTurnUserLabel = text
         currentResponseText = ""
         userScrolledOutputUp = false
+        panelInputEdit?.setText("")
         startStreamingRequest(
             mode = "ask",
             prompt = text,
             screenText = if (includeScreenInAsk) currentScreenText else "",
             packageName = currentSourcePackage,
             includeScreen = includeScreenInAsk && currentScreenText.isNotBlank(),
+            history = snapshotConversationTurns(),
         )
     }
 
@@ -1709,18 +1847,34 @@ class FloatingAssistService : Service() {
             includeScreenInAsk = true
             refreshAttachChipUi()
         }
+        panelMaxBodyH = FloatingAssistLogic.computePanelMaxBodyHeight(
+            screenH = displaySize().second,
+            density = resources.displayMetrics.density,
+            inputVisible = true,
+        )
+        panelScrollView?.requestLayout()
         panelInputEdit?.setText("")
-        panelInputEdit?.hint = "继续追问当前屏幕内容..."
+        panelInputEdit?.hint = if (currentScreenText.isNotBlank()) {
+            "继续追问上一轮回答或屏幕内容..."
+        } else {
+            "继续追问上一轮回答..."
+        }
         focusPanelInput()
     }
 
     private fun retryCurrentRequest() {
         hidePanelNotice()
+        if (lastTurnCommitted && conversationTurns.size >= 2) {
+            conversationTurns.removeAt(conversationTurns.lastIndex)
+            conversationTurns.removeAt(conversationTurns.lastIndex)
+            lastTurnCommitted = false
+        }
         if (activeMode == "summarize" || activeMode == "translate") {
             if (currentScreenText.isBlank()) {
                 launchScreenAction(activeMode)
                 return
             }
+            currentTurnUserLabel = if (activeMode == "summarize") "请总结当前屏幕内容" else "请翻译当前屏幕内容"
             currentResponseText = ""
             userScrolledOutputUp = false
             startStreamingRequest(
@@ -1729,6 +1883,7 @@ class FloatingAssistService : Service() {
                 screenText = currentScreenText,
                 packageName = currentSourcePackage,
                 includeScreen = true,
+                history = snapshotConversationTurns(),
             )
             return
         }
@@ -1737,6 +1892,8 @@ class FloatingAssistService : Service() {
             focusPanelInput()
             return
         }
+        currentPrompt = prompt
+        currentTurnUserLabel = prompt
         currentResponseText = ""
         userScrolledOutputUp = false
         startStreamingRequest(
@@ -1745,6 +1902,7 @@ class FloatingAssistService : Service() {
             screenText = if (includeScreenInAsk) currentScreenText else "",
             packageName = currentSourcePackage,
             includeScreen = includeScreenInAsk && currentScreenText.isNotBlank(),
+            history = snapshotConversationTurns(),
         )
     }
 
@@ -1770,12 +1928,21 @@ class FloatingAssistService : Service() {
     }
 
     private fun handoffToFullChat() {
+        val handoffHistory = ArrayList(snapshotConversationTurns())
+        if (!lastTurnCommitted && currentResponseText.isNotBlank()) {
+            val pendingUser = currentTurnUserLabel.ifBlank {
+                currentPrompt.ifBlank { modeDisplayTitle(activeMode) }
+            }
+            handoffHistory.add(hashMapOf("role" to "user", "text" to pendingUser))
+            handoffHistory.add(hashMapOf("role" to "assistant", "text" to currentResponseText))
+        }
         val payload = hashMapOf<String, Any?>(
             "mode" to activeMode,
             "prompt" to currentPrompt,
             "screenText" to (if (activeMode == "ask" && !includeScreenInAsk) "" else currentScreenText),
             "packageName" to currentSourcePackage,
             "responseText" to currentResponseText,
+            "history" to handoffHistory,
         )
         closePanel(cancelRequest = isStreaming)
         val channel = callbackOwnership.current?.value
@@ -1834,9 +2001,14 @@ class FloatingAssistService : Service() {
         panelHandoffBtn?.visibility = if (hasOutput) View.VISIBLE else View.GONE
     }
 
-    private fun closePanel(cancelRequest: Boolean) {
+    private fun closePanel(cancelRequest: Boolean, clearHistory: Boolean = true) {
         if (cancelRequest) {
             cancelActiveRequest(notifyDart = true)
+        }
+        if (clearHistory) {
+            conversationTurns.clear()
+            lastTurnCommitted = false
+            currentTurnUserLabel = ""
         }
         copyFeedbackRunnable?.let { mainHandler.removeCallbacks(it) }
         copyFeedbackRunnable = null
@@ -1844,6 +2016,7 @@ class FloatingAssistService : Service() {
         val root = panelRoot
         panelRoot = null
         panelLp = null
+        panelMaxBodyH = 0
         panelModeBadge = null
         panelModelBadge = null
         panelNoticeBox = null
@@ -1876,11 +2049,13 @@ class FloatingAssistService : Service() {
         screenText: String,
         packageName: String,
         includeScreen: Boolean,
+        history: List<Map<String, String>> = emptyList(),
     ) {
         cancelActiveRequest(notifyDart = true)
         val reqId = UUID.randomUUID().toString()
         activeRequestId = reqId
         isStreaming = true
+        lastTurnCommitted = false
         currentResponseText = ""
 
         hidePanelNotice()
@@ -1899,6 +2074,7 @@ class FloatingAssistService : Service() {
             "screenText" to screenText,
             "packageName" to packageName,
             "includeScreen" to includeScreen,
+            "history" to ArrayList(history),
         )
 
         val channel = callbackOwnership.current?.value
@@ -1980,6 +2156,16 @@ class FloatingAssistService : Service() {
                     setPanelLoading(false)
                     if (currentResponseText.isBlank()) {
                         showPanelNotice("模型未返回内容，可点重试或转入完整对话")
+                    } else if (!lastTurnCommitted) {
+                        val userTurn = currentTurnUserLabel.ifBlank {
+                            currentPrompt.ifBlank { modeDisplayTitle(activeMode) }
+                        }
+                        conversationTurns.add(ConversationTurn("user", userTurn.take(1600)))
+                        conversationTurns.add(ConversationTurn("assistant", currentResponseText.take(2400)))
+                        while (conversationTurns.size > 8) {
+                            conversationTurns.removeAt(0)
+                        }
+                        lastTurnCommitted = true
                     }
                     updateFooterForSettledState()
                 }

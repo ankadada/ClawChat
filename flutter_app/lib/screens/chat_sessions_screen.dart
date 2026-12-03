@@ -99,11 +99,21 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
       );
       return;
     }
+    if (provider.hasOverlayPermission) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text('悬浮球服务启动失败，请确认通知与后台运行权限后重试'),
+          duration: Duration(seconds: 3),
+        ),
+      );
+      return;
+    }
+    provider.markPendingEnableFloatingAfterOverlayGrant();
     await NativeBridge.openOverlayPermissionSettings();
     if (!mounted) return;
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
       const SnackBar(
-        content: Text('请先允许「显示在其他应用上层」权限后再开启悬浮球'),
+        content: Text('请先允许「显示在其他应用上层」权限，返回后将自动开启悬浮球'),
         duration: Duration(seconds: 3),
       ),
     );

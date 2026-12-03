@@ -2235,6 +2235,7 @@ class _HoldCodexRunner extends CodexCliRunner {
     Map<String, String> envVars = const {},
     CodexToolBridge? toolBridge,
     void Function(String threadId)? onThreadId,
+    String? codexHomeGuest,
   }) =>
       _controller.stream;
 

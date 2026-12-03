@@ -2583,7 +2583,27 @@ class MainActivity : FlutterActivity() {
         val channel = floatingCallbackOwners.values.firstOrNull()?.first ?: return
         safeRunOnUiThread {
             try {
-                channel.invokeMethod("onFloatingPendingPayload", payload)
+                channel.invokeMethod(
+                    "onFloatingPendingPayload",
+                    payload,
+                    object : MethodChannel.Result {
+                        override fun success(result: Any?) {
+                            if (result == true && pendingFloatingPayload === payload) {
+                                pendingFloatingPayload = null
+                            }
+                        }
+
+                        override fun error(
+                            errorCode: String,
+                            errorMessage: String?,
+                            errorDetails: Any?,
+                        ) {
+                        }
+
+                        override fun notImplemented() {
+                        }
+                    },
+                )
             } catch (_: Exception) {
             }
         }
@@ -3133,6 +3153,9 @@ class MainActivity : FlutterActivity() {
         processManager.sweepStaleMcpLaunchScripts()
         for (engine in agentCallbackOwners.keys.toList()) {
             detachAgentCallbackChannel(engine)
+        }
+        for (engine in floatingCallbackOwners.keys.toList()) {
+            detachFloatingCallbackChannel(engine)
         }
         destroySpeechRecognizer()
         destroyTextToSpeech()

@@ -129,6 +129,57 @@ class FloatingAssistLogicTest {
     }
 
     @Test
+    fun computePanelMaxBodyHeightShrinksForInputAndLandscape() {
+        val portraitReadOnly = FloatingAssistLogic.computePanelMaxBodyHeight(
+            screenH = 2376,
+            density = 3f,
+            inputVisible = false,
+        )
+        val portraitWithInput = FloatingAssistLogic.computePanelMaxBodyHeight(
+            screenH = 2376,
+            density = 3f,
+            inputVisible = true,
+        )
+        val landscapeWithInput = FloatingAssistLogic.computePanelMaxBodyHeight(
+            screenH = 1060,
+            density = 3f,
+            inputVisible = true,
+        )
+        assertTrue(portraitReadOnly > portraitWithInput)
+        assertTrue(portraitWithInput >= landscapeWithInput)
+        assertTrue(landscapeWithInput >= 330)
+        assertTrue(landscapeWithInput <= 450)
+    }
+
+    @Test
+    fun shouldSuppressMenuReopenOnTapPreventsBounceAfterOutsideClose() {
+        assertTrue(
+            FloatingAssistLogic.shouldSuppressMenuReopenOnTap(
+                menuOpenOnDown = true,
+                elapsedSinceOutsideCloseMs = 5000L,
+            ),
+        )
+        assertTrue(
+            FloatingAssistLogic.shouldSuppressMenuReopenOnTap(
+                menuOpenOnDown = false,
+                elapsedSinceOutsideCloseMs = 35L,
+            ),
+        )
+        assertFalse(
+            FloatingAssistLogic.shouldSuppressMenuReopenOnTap(
+                menuOpenOnDown = false,
+                elapsedSinceOutsideCloseMs = 600L,
+            ),
+        )
+        assertFalse(
+            FloatingAssistLogic.shouldSuppressMenuReopenOnTap(
+                menuOpenOnDown = false,
+                elapsedSinceOutsideCloseMs = -1L,
+            ),
+        )
+    }
+
+    @Test
     fun captureScreenTextForFloatingPromptsAccessibilityWhenServiceOffline() {
         val result = ClawAccessibilityService.captureScreenTextForFloating()
         assertEquals(false, result["ok"])

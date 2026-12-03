@@ -85,6 +85,7 @@ class CodexCliService {
   CodexCliService._();
 
   static const String managedCodexHomeGuest = '/root/.clawchat-codex';
+  static const String floatingCodexHomeGuest = '/root/.clawchat-codex-floating';
   static const String managedApiKeyEnvName = 'CLAWCHAT_CODEX_API_KEY';
   static const String managedProviderId = 'clawchat_configured';
   static const String defaultInstallBinary = '/usr/local/bin/codex';
@@ -147,6 +148,7 @@ class CodexCliService {
     String? mcpServerUrl,
     String mcpBearerTokenEnvVar = CodexToolBridge.mcpEnvVarName,
     String? developerInstructions,
+    String codexHomeGuest = managedCodexHomeGuest,
   }) {
     final normalizedModel = model.trim();
     final normalizedUrl = normalizeBaseUrl(baseUrl);
@@ -195,7 +197,7 @@ class CodexCliService {
       ..writeln()
       ..writeln('[[skills.config]]')
       ..writeln(
-        'path = "$managedCodexHomeGuest/skills/.system/imagegen/SKILL.md"',
+        'path = "$codexHomeGuest/skills/.system/imagegen/SKILL.md"',
       )
       ..writeln('enabled = false');
 
@@ -1108,9 +1110,14 @@ class CodexCliRunner {
     Map<String, String> envVars = const {},
     CodexToolBridge? toolBridge,
     void Function(String threadId)? onThreadId,
+    String? codexHomeGuest,
   }) async* {
     _cancelled = false;
     _activeToolBridge = toolBridge;
+    final effectiveCodexHome =
+        (codexHomeGuest != null && codexHomeGuest.trim().isNotEmpty)
+            ? codexHomeGuest.trim()
+            : CodexCliService.managedCodexHomeGuest;
     final secretValues = <String, String>{
       ...envVars,
       if (apiKey.trim().isNotEmpty) '_codex_api_key': apiKey.trim(),
@@ -1133,10 +1140,24 @@ class CodexCliRunner {
     final rootfsDir = prootConfig['rootfsDir'] ?? '';
     if (rootfsDir.isNotEmpty) {
       try {
-        final codexHomeHost =
-            Directory('$rootfsDir${CodexCliService.managedCodexHomeGuest}');
+        final codexHomeHost = Directory('$rootfsDir$effectiveCodexHome');
         if (!codexHomeHost.existsSync()) {
           codexHomeHost.createSync(recursive: true);
+        }
+        // When running in an isolated CODEX_HOME (e.g. floating assist overlay),
+        // mirror OAuth credential files from the primary CODEX_HOME without
+        // mutating the primary session's config.toml or AGENTS.md.
+        if (effectiveCodexHome != CodexCliService.managedCodexHomeGuest) {
+          final primaryHomePath =
+              '$rootfsDir${CodexCliService.managedCodexHomeGuest}';
+          for (final credName in const ['auth.json', 'credentials.json']) {
+            final src = File('$primaryHomePath/$credName');
+            if (src.existsSync() && !FileSystemEntity.isLinkSync(src.path)) {
+              try {
+                await src.copy('${codexHomeHost.path}/$credName');
+              } catch (_) {}
+            }
+          }
         }
         final defs = toolBridge?.exposedToolDefinitions ?? const [];
         final exposedNames = defs.map((d) => d.name).toList(growable: false);
@@ -1149,6 +1170,7 @@ class CodexCliRunner {
           baseUrl: baseUrl,
           thinkingBudget: thinkingBudget,
           mcpServerUrl: toolBridge?.endpointUrl,
+          codexHomeGuest: effectiveCodexHome,
           developerInstructions: toolBridge != null
               ? CodexCliService.buildManagedDeveloperInstructions(
                   exposedNames,
@@ -1206,7 +1228,7 @@ class CodexCliRunner {
       cwd: cwd,
       mountStorage: mountStorage,
       guestEnv: {
-        'CODEX_HOME': CodexCliService.managedCodexHomeGuest,
+        'CODEX_HOME': effectiveCodexHome,
         'SHELL': '/bin/bash',
         'NO_PROXY': noProxyValue,
         'no_proxy': noProxyValue,
@@ -1216,7 +1238,7 @@ class CodexCliRunner {
     final trimmedKey = apiKey.trim();
     final extraEnv = <String, String>{
       ...envVars,
-      'CODEX_HOME': CodexCliService.managedCodexHomeGuest,
+      'CODEX_HOME': effectiveCodexHome,
       'NO_PROXY': noProxyValue,
       'no_proxy': noProxyValue,
       if (trimmedKey.isNotEmpty) ...{

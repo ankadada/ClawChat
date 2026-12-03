@@ -6,8 +6,10 @@ import 'package:clawchat/models/provider_profile.dart';
 import 'package:clawchat/providers/chat_provider.dart';
 import 'package:clawchat/screens/chat_sessions_screen.dart';
 import 'package:clawchat/screens/settings_subpages.dart';
+import 'package:clawchat/services/agent_service.dart';
 import 'package:clawchat/services/browser_service.dart';
 import 'package:clawchat/services/codex_cli_service.dart';
+import 'package:clawchat/services/codex_tool_bridge.dart';
 import 'package:clawchat/services/draft_store.dart';
 import 'package:clawchat/services/floating_assist_service.dart';
 import 'package:clawchat/services/llm_service.dart';
@@ -37,14 +39,60 @@ class _FakeStreamLlm extends LlmService {
   _FakeStreamLlm(super.config, this.streamFactory);
 
   final Stream<StreamEvent> Function() streamFactory;
+  bool disposed = false;
+  List<Map<String, dynamic>>? lastMessages;
 
   @override
   Stream<StreamEvent> chatStream({
     required String system,
     required List<Map<String, dynamic>> messages,
     required List<ToolDefinition> tools,
-  }) =>
-      streamFactory();
+  }) {
+    lastMessages = messages;
+    return streamFactory();
+  }
+
+  @override
+  void dispose() {
+    disposed = true;
+    super.dispose();
+  }
+}
+
+class _FakeCodexRunner extends CodexCliRunner {
+  _FakeCodexRunner(this.streamFactory);
+
+  final Stream<AgentEvent> Function() streamFactory;
+  bool cancelled = false;
+  String? lastPrompt;
+  String? lastBaseUrl;
+  String? lastCodexHomeGuest;
+
+  @override
+  void cancel() {
+    cancelled = true;
+    super.cancel();
+  }
+
+  @override
+  Stream<AgentEvent> run({
+    required String prompt,
+    required String model,
+    required String apiKey,
+    String baseUrl = '',
+    int thinkingBudget = 0,
+    String cwd = '/root/workspace',
+    String? threadId,
+    Map<String, String> envVars = const {},
+    CodexToolBridge? toolBridge,
+    void Function(String threadId)? onThreadId,
+    String? codexHomeGuest,
+  }) {
+    lastPrompt = prompt;
+    lastBaseUrl = baseUrl;
+    lastCodexHomeGuest = codexHomeGuest;
+    return streamFactory();
+  }
 }
 
 void main() {
@@ -147,6 +195,32 @@ void main() {
       expect(userMsg, contains('【悬浮屏幕翻译】'));
       expect(userMsg, contains('com.android.chrome'));
       expect(userMsg, contains('Hello world from browser'));
+    });
+
+    test('buildMessages preserves multi-turn follow-up history and attaches screen context once', () {
+      const req = FloatingAssistRequest(
+        requestId: 'r-followup',
+        mode: FloatingAssistMode.ask,
+        prompt: '第 2 点展开讲讲',
+        screenText: '会议纪要正文',
+        packageName: 'com.tencent.mm',
+        includeScreen: true,
+        history: [
+          FloatingAssistTurn(role: 'user', text: '请总结当前屏幕内容'),
+          FloatingAssistTurn(role: 'assistant', text: '1. 预算审批\n2. 下周上线'),
+        ],
+      );
+
+      final messages = FloatingAssistPromptBuilder.buildMessages(req);
+      expect(messages, hasLength(3));
+      expect(messages[0]['role'], 'user');
+      expect(messages[0]['content'], contains('<screen_content source="com.tencent.mm">'));
+      expect(messages[0]['content'], contains('会议纪要正文'));
+      expect(messages[1]['role'], 'assistant');
+      expect(messages[1]['content'], contains('下周上线'));
+      expect(messages[2]['role'], 'user');
+      expect(messages[2]['content'], '第 2 点展开讲讲');
+      expect(messages[2]['content'], isNot(contains('<screen_content')));
     });
   });
 
@@ -298,6 +372,124 @@ void main() {
       expect(events.length, countAfterCancel);
       await coordinator.dispose();
     });
+
+    test('resolves official default baseUrl when profile baseUrl is empty and disposes LlmService on cancel', () async {
+      LlmConfig? capturedConfig;
+      _FakeStreamLlm? createdLlm;
+      final controller = StreamController<StreamEvent>();
+      final coordinator = FloatingAssistCoordinator(
+        profileProvider: () => ProviderProfile(
+          id: 'p-default',
+          name: 'Official Anthropic',
+          apiFormat: ProviderProfile.anthropicFormat,
+          apiKey: 'sk-ant-test',
+          baseUrl: '',
+          model: 'claude-sonnet-4-20250514',
+          maxTokens: 4096,
+          thinkingBudget: 0,
+          temperature: 0.7,
+        ),
+        baseUrlResolver: (p) => p.baseUrl.trim(),
+        modelResolver: (p) => p.effectiveModel,
+        apiFormatResolver: (_) => ApiFormat.anthropic,
+        envVarsProvider: () => const {},
+        workspaceRootProvider: () => '/root/workspace',
+        llmFactory: (cfg) {
+          capturedConfig = cfg;
+          createdLlm = _FakeStreamLlm(cfg, () => controller.stream);
+          return createdLlm!;
+        },
+        codexFactory: CodexCliRunner.new,
+        pushEvent: ({
+          required String requestId,
+          required String type,
+          required String text,
+          String? modelLabel,
+        }) async =>
+            true,
+      );
+
+      final future = coordinator.handleRequest(
+        const FloatingAssistRequest(
+          requestId: 'req-default-url',
+          mode: FloatingAssistMode.ask,
+          prompt: '测试官方地址',
+          screenText: '',
+          packageName: '',
+          includeScreen: false,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(capturedConfig?.baseUrl, 'https://api.anthropic.com');
+      expect(createdLlm?.disposed, isFalse);
+
+      await coordinator.cancelRequest('req-default-url');
+      expect(createdLlm?.disposed, isTrue);
+      await controller.close();
+      await future.timeout(const Duration(seconds: 1), onTimeout: () {});
+      await coordinator.dispose();
+    });
+
+    test('routes BYOK codex_cli with custom baseUrl through isolated CodexCliRunner and cancels runner', () async {
+      final controller = StreamController<AgentEvent>();
+      late _FakeCodexRunner fakeRunner;
+      final coordinator = FloatingAssistCoordinator(
+        profileProvider: () => ProviderProfile(
+          id: 'p-codex-byok',
+          name: 'Codex BYOK',
+          apiFormat: ProviderProfile.codexCliFormat,
+          apiKey: 'sk-codex-byok',
+          baseUrl: 'https://proxy.example.com/v1',
+          model: 'gpt-5.3-codex',
+          maxTokens: 4096,
+          thinkingBudget: 0,
+          temperature: 0.7,
+        ),
+        baseUrlResolver: (p) => p.baseUrl.trim(),
+        modelResolver: (p) => p.effectiveModel,
+        apiFormatResolver: (_) => ApiFormat.openai,
+        envVarsProvider: () => const {},
+        workspaceRootProvider: () => '/root/workspace',
+        llmFactory: (_) => throw StateError('must not bypass CodexCliRunner'),
+        codexFactory: () {
+          fakeRunner = _FakeCodexRunner(() => controller.stream);
+          return fakeRunner;
+        },
+        pushEvent: ({
+          required String requestId,
+          required String type,
+          required String text,
+          String? modelLabel,
+        }) async =>
+            true,
+      );
+
+      final future = coordinator.handleRequest(
+        const FloatingAssistRequest(
+          requestId: 'req-codex-byok',
+          mode: FloatingAssistMode.ask,
+          prompt: '解释一下',
+          screenText: '',
+          packageName: '',
+          includeScreen: false,
+          history: [
+            FloatingAssistTurn(role: 'user', text: '上轮问题'),
+            FloatingAssistTurn(role: 'assistant', text: '上轮回答'),
+          ],
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      expect(fakeRunner.lastBaseUrl, 'https://proxy.example.com/v1');
+      expect(fakeRunner.lastCodexHomeGuest, CodexCliService.floatingCodexHomeGuest);
+      expect(fakeRunner.lastPrompt, contains('上轮回答'));
+      expect(fakeRunner.lastPrompt, contains('解释一下'));
+
+      await coordinator.cancelRequest('req-codex-byok');
+      expect(fakeRunner.cancelled, isTrue);
+      await controller.close();
+      await future.timeout(const Duration(seconds: 1), onTimeout: () {});
+      await coordinator.dispose();
+    });
   });
 
   group('ChatProvider & UI integration', () {
@@ -335,6 +527,83 @@ void main() {
       expect(session.messages, hasLength(2));
       expect(session.messages[0].textContent, contains('会议纪要'));
       expect(session.messages[1].textContent, '要点：1) 下周上线 2) 保持低延迟');
+    });
+
+    test('multi-turn handoff preserves full conversation history and pops to root chat route', () async {
+      final provider = await buildProvider();
+      addTearDown(provider.dispose);
+
+      var poppedToRoot = 0;
+      provider.setNavigateToChatRootHandler(() => poppedToRoot++);
+
+      final session = await provider.handleFloatingAssistHandoff(
+        const FloatingAssistHandoff(
+          mode: FloatingAssistMode.ask,
+          prompt: '第 2 点展开讲讲',
+          screenText: '屏幕原文内容',
+          packageName: 'com.tencent.mm',
+          responseText: '第 2 点详细说明：保持 45ms 节流。',
+          history: [
+            FloatingAssistTurn(role: 'user', text: '请总结当前屏幕内容'),
+            FloatingAssistTurn(role: 'assistant', text: '1) 上线 2) 低延迟'),
+            FloatingAssistTurn(role: 'user', text: '第 2 点展开讲讲'),
+            FloatingAssistTurn(role: 'assistant', text: '第 2 点详细说明：保持 45ms 节流。'),
+          ],
+        ),
+      );
+
+      expect(poppedToRoot, 1);
+      expect(session.messages, hasLength(4));
+      expect(session.messages[0].textContent, contains('请总结当前屏幕内容'));
+      expect(session.messages[0].textContent, contains('屏幕原文内容'));
+      expect(session.messages[1].textContent, '1) 上线 2) 低延迟');
+      expect(session.messages[2].textContent, '第 2 点展开讲讲');
+      expect(session.messages[3].textContent, '第 2 点详细说明：保持 45ms 节流。');
+    });
+
+    test('pending overlay grant auto-starts on resume and honors async service startup grace window', () async {
+      var hasPerm = false;
+      var nativeRunning = false;
+      var startCalls = 0;
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(nativeChannel, (call) async {
+        switch (call.method) {
+          case 'hasOverlayPermission':
+            return hasPerm;
+          case 'isFloatingAssistRunning':
+            return nativeRunning;
+          case 'startFloatingAssist':
+            startCalls++;
+            // Simulate Android startForegroundService returning true before
+            // Service.onCreate has asynchronously set instanceRef.
+            return hasPerm;
+          case 'stopFloatingAssist':
+            nativeRunning = false;
+            return true;
+          case 'updateFloatingAssistAppearance':
+            return true;
+          default:
+            return null;
+        }
+      });
+
+      final provider = await buildProvider();
+      addTearDown(provider.dispose);
+
+      expect(await provider.setFloatingAssistEnabled(true), isFalse);
+      provider.markPendingEnableFloatingAfterOverlayGrant();
+
+      // User grants overlay permission and returns to app.
+      hasPerm = true;
+      await provider.refreshFloatingAssistStatus(fromResume: true);
+      expect(startCalls, 1);
+      expect(provider.isFloatingAssistEnabled, isTrue);
+
+      // Immediate concurrent resume refresh while nativeRunning is still false
+      // must NOT clobber the switch back off during the startup grace window.
+      await provider.refreshFloatingAssistStatus(fromResume: true);
+      expect(provider.isFloatingAssistEnabled, isTrue);
     });
 
     testWidgets(

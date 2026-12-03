@@ -37,6 +37,7 @@ class _ControllableCodexRunner extends CodexCliRunner {
     Map<String, String> envVars = const {},
     CodexToolBridge? toolBridge,
     void Function(String threadId)? onThreadId,
+    String? codexHomeGuest,
   }) =>
       _controller.stream;
 
@@ -98,6 +99,7 @@ class _FakeCodexRunner extends CodexCliRunner {
     Map<String, String> envVars = const {},
     CodexToolBridge? toolBridge,
     void Function(String threadId)? onThreadId,
+    String? codexHomeGuest,
   }) async* {
     for (final event in _events) {
       yield event;

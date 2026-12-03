@@ -694,20 +694,17 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
   }
 
   Future<void> _handleFloatingResume(ChatProvider provider) async {
-    await provider.refreshFloatingAssistStatus();
+    await provider.refreshFloatingAssistStatus(fromResume: true);
     if (!mounted) return;
     if (_pendingEnableFloatingOnResume) {
       _pendingEnableFloatingOnResume = false;
-      if (provider.hasOverlayPermission && !provider.isFloatingAssistEnabled) {
-        final ok = await provider.setFloatingAssistEnabled(true);
-        if (ok && mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('已开启系统悬浮球：切去其他应用即可使用，拖到底部 ✕ 可关闭'),
-              duration: Duration(seconds: 3),
-            ),
-          );
-        }
+      if (provider.isFloatingAssistEnabled) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('已开启系统悬浮球：切去其他应用即可使用，拖到底部 ✕ 可关闭'),
+            duration: Duration(seconds: 3),
+          ),
+        );
       }
     }
   }
@@ -741,9 +738,20 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
       return;
     }
 
+    if (provider.hasOverlayPermission) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('悬浮球服务启动失败，请确认通知与后台运行权限已开启后重试'),
+          duration: Duration(seconds: 3),
+        ),
+      );
+      return;
+    }
+
     // Permission not granted yet: open Android's "Display over other apps" page
     // and auto-start as soon as the user returns.
     _pendingEnableFloatingOnResume = true;
+    provider.markPendingEnableFloatingAfterOverlayGrant();
     await NativeBridge.openOverlayPermissionSettings();
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(

@@ -224,6 +224,38 @@ internal object FloatingAssistLogic {
     }
 
     /**
+     * Responsive max height for the scrollable streaming answer body inside the
+     * floating panel. Shrinks cleanly on landscape screens or when the follow-up
+     * input + soft keyboard are open so action buttons remain visible.
+     */
+    fun computePanelMaxBodyHeight(
+        screenH: Int,
+        density: Float,
+        inputVisible: Boolean,
+    ): Int {
+        val safeDensity = density.coerceAtLeast(1f)
+        val safeScreenH = screenH.coerceAtLeast(1)
+        val fraction = if (inputVisible) 0.24f else 0.38f
+        val minPx = (110f * safeDensity).roundToInt()
+        val maxPx = ((if (inputVisible) 240f else 340f) * safeDensity).roundToInt()
+        val screenCap = (safeScreenH * 0.42f).roundToInt().coerceAtLeast(minPx)
+        return (safeScreenH * fraction).roundToInt()
+            .coerceIn(minPx, maxPx)
+            .coerceAtMost(screenCap)
+    }
+
+    /**
+     * Suppresses reopening the quick menu on ball ACTION_UP when the menu was
+     * open at ACTION_DOWN or closed milliseconds earlier by ACTION_OUTSIDE from
+     * that same tap on the ball.
+     */
+    fun shouldSuppressMenuReopenOnTap(
+        menuOpenOnDown: Boolean,
+        elapsedSinceOutsideCloseMs: Long,
+        thresholdMs: Long = 250L,
+    ): Boolean = menuOpenOnDown || (elapsedSinceOutsideCloseMs in 0L..thresholdMs)
+
+    /**
      * Hide the floating ball while ClawChat itself is in the foreground so it
      * never obscures ChatScreen controls, unless an overlay panel/menu is active.
      */

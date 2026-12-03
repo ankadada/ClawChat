@@ -30,6 +30,31 @@ enum FloatingAssistMode {
       };
 }
 
+class FloatingAssistTurn {
+  const FloatingAssistTurn({
+    required this.role,
+    required this.text,
+  });
+
+  final String role; // 'user' | 'assistant'
+  final String text;
+
+  static List<FloatingAssistTurn> parseList(Object? raw) {
+    if (raw is! List) return const [];
+    final turns = <FloatingAssistTurn>[];
+    for (final item in raw) {
+      if (item is! Map) continue;
+      final role = item['role']?.toString().trim() == 'assistant'
+          ? 'assistant'
+          : 'user';
+      final text = item['text']?.toString().trim() ?? '';
+      if (text.isEmpty) continue;
+      turns.add(FloatingAssistTurn(role: role, text: text));
+    }
+    return turns;
+  }
+}
+
 class FloatingAssistRequest {
   const FloatingAssistRequest({
     required this.requestId,
@@ -38,6 +63,7 @@ class FloatingAssistRequest {
     required this.screenText,
     required this.packageName,
     required this.includeScreen,
+    this.history = const [],
   });
 
   final String requestId;
@@ -46,6 +72,7 @@ class FloatingAssistRequest {
   final String screenText;
   final String packageName;
   final bool includeScreen;
+  final List<FloatingAssistTurn> history;
 
   factory FloatingAssistRequest.fromNative(Map<dynamic, dynamic> raw) {
     return FloatingAssistRequest(
@@ -55,6 +82,7 @@ class FloatingAssistRequest {
       screenText: raw['screenText']?.toString().trim() ?? '',
       packageName: raw['packageName']?.toString().trim() ?? '',
       includeScreen: raw['includeScreen'] == true,
+      history: FloatingAssistTurn.parseList(raw['history']),
     );
   }
 }
@@ -66,6 +94,7 @@ class FloatingAssistHandoff {
     required this.screenText,
     required this.packageName,
     required this.responseText,
+    this.history = const [],
   });
 
   final FloatingAssistMode mode;
@@ -73,6 +102,7 @@ class FloatingAssistHandoff {
   final String screenText;
   final String packageName;
   final String responseText;
+  final List<FloatingAssistTurn> history;
 
   factory FloatingAssistHandoff.fromNative(Map<dynamic, dynamic> raw) {
     return FloatingAssistHandoff(
@@ -81,6 +111,7 @@ class FloatingAssistHandoff {
       screenText: raw['screenText']?.toString().trim() ?? '',
       packageName: raw['packageName']?.toString().trim() ?? '',
       responseText: raw['responseText']?.toString().trim() ?? '',
+      history: FloatingAssistTurn.parseList(raw['history']),
     );
   }
 }
@@ -135,6 +166,79 @@ class FloatingAssistPromptBuilder {
         }
         return req.prompt;
     }
+  }
+
+  /// Builds single- or multi-turn messages for LLM chat APIs while attaching
+  /// untrusted `<screen_content>` only once on the initial user turn.
+  static List<Map<String, dynamic>> buildMessages(FloatingAssistRequest req) {
+    if (req.history.isEmpty) {
+      final single = buildUserMessage(req).trim();
+      if (single.isEmpty) return const [];
+      return [
+        {'role': 'user', 'content': single},
+      ];
+    }
+
+    final clippedScreen = clipScreenText(req.screenText);
+    final sourceAttr = req.packageName.isNotEmpty
+        ? ' source="${req.packageName.replaceAll('"', '')}"'
+        : '';
+    final screenBlock = req.includeScreen && clippedScreen.isNotEmpty
+        ? '<screen_content$sourceAttr>\n$clippedScreen\n</screen_content>'
+        : '';
+
+    final messages = <Map<String, dynamic>>[];
+    var attachedScreen = false;
+    for (final turn in req.history) {
+      var content = turn.text.trim();
+      if (content.isEmpty) continue;
+      if (turn.role == 'user' && !attachedScreen && screenBlock.isNotEmpty) {
+        content = '$content\n\n参考当前屏幕内容：\n$screenBlock';
+        attachedScreen = true;
+      }
+      if (messages.isNotEmpty && messages.last['role'] == turn.role) {
+        messages.last['content'] = '${messages.last['content']}\n\n$content';
+      } else {
+        messages.add({'role': turn.role, 'content': content});
+      }
+    }
+
+    var latestPrompt = req.prompt.trim();
+    if (latestPrompt.isEmpty) {
+      latestPrompt = buildUserMessage(req).trim();
+    } else if (!attachedScreen && screenBlock.isNotEmpty) {
+      latestPrompt = '$latestPrompt\n\n参考当前屏幕内容：\n$screenBlock';
+    }
+    if (latestPrompt.isEmpty) return messages;
+
+    if (messages.isNotEmpty && messages.last['role'] == 'user') {
+      messages.last['content'] = '${messages.last['content']}\n\n$latestPrompt';
+    } else {
+      messages.add({'role': 'user', 'content': latestPrompt});
+    }
+    return messages;
+  }
+
+  static String formatMessagesForCli({
+    required String system,
+    required List<Map<String, dynamic>> messages,
+  }) {
+    if (messages.length <= 1) {
+      final content =
+          messages.isEmpty ? '' : (messages.first['content']?.toString() ?? '');
+      return '$system\n\n$content';
+    }
+    final buf = StringBuffer(system)..writeln('\n');
+    buf.writeln('以下是你在浮窗中的前序对话记录，请结合上下文直接回答用户最新一条追问：');
+    for (var i = 0; i < messages.length; i++) {
+      final role = messages[i]['role'] == 'assistant' ? '助手' : '用户';
+      final content = messages[i]['content']?.toString() ?? '';
+      final prefix = (i == messages.length - 1 && role == '用户')
+          ? '用户（最新追问）'
+          : role;
+      buf.writeln('\n[$prefix]\n$content');
+    }
+    return buf.toString();
   }
 
   static String buildHandoffTitle(FloatingAssistHandoff handoff) {
@@ -201,6 +305,8 @@ class FloatingAssistCoordinator {
   final Duration flushInterval;
 
   String? _activeRequestId;
+  LlmService? _activeLlm;
+  CodexCliRunner? _activeCodexRunner;
   StreamSubscription<dynamic>? _activeSubscription;
   Completer<void>? _activeCompleter;
   Timer? _flushTimer;
@@ -209,6 +315,18 @@ class FloatingAssistCoordinator {
   bool _disposed = false;
 
   String? get activeRequestId => _activeRequestId;
+
+  /// Resolves an effective API base URL, falling back to the official Anthropic
+  /// or OpenAI endpoint when the user left the optional Base URL field blank.
+  static String resolveEffectiveBaseUrl(ProviderProfile profile) {
+    final trimmed = profile.baseUrl.trim();
+    if (trimmed.isNotEmpty) return trimmed;
+    return switch (profile.apiFormat) {
+      ProviderProfile.anthropicFormat => 'https://api.anthropic.com',
+      ProviderProfile.openaiFormat => 'https://api.openai.com',
+      _ => '',
+    };
+  }
 
   Future<void> handleRequest(FloatingAssistRequest request) async {
     if (_disposed || request.requestId.isEmpty) return;
@@ -219,19 +337,20 @@ class FloatingAssistCoordinator {
     _buffer = '';
     _lastPushed = '';
 
-    final userMessage = FloatingAssistPromptBuilder.buildUserMessage(request);
-    if (userMessage.trim().isEmpty) {
+    final messages = FloatingAssistPromptBuilder.buildMessages(request);
+    if (messages.isEmpty) {
       await _finishWithError(reqId, '未提供有效提问或屏幕内容');
       return;
     }
 
     final profile = profileProvider();
     final activeModel = modelResolver(profile).trim();
-    final baseUrl = baseUrlResolver(profile).trim();
+    final configuredBaseUrl = baseUrlResolver(profile).trim();
     final isCodex = profile.apiFormat == ProviderProfile.codexCliFormat;
     final hasApiKey = profile.apiKey.trim().isNotEmpty;
+    final needsApiKey = !isCodex || configuredBaseUrl.isNotEmpty;
 
-    if (!isCodex && !hasApiKey) {
+    if (needsApiKey && !hasApiKey) {
       await _finishWithError(
         reqId,
         '尚未配置 API Key，请先在 ClawChat「设置 → 模型与 API」完成配置',
@@ -242,42 +361,54 @@ class FloatingAssistCoordinator {
 
     final system = FloatingAssistPromptBuilder.systemPrompt(request.mode);
 
-    // For Codex CLI with OAuth login (no API key), stream through CodexCliService.
-    // For Anthropic, OpenAI, or Codex CLI with direct API key + baseUrl, stream
-    // directly through LlmService for instant sub-second first-token latency.
-    if (isCodex && (!hasApiKey || baseUrl.isEmpty)) {
+    // Route all Codex CLI profiles (both ChatGPT OAuth and BYOK Responses-API
+    // proxies) through CodexCliRunner with an isolated CODEX_HOME so custom
+    // Responses-only endpoints work reliably without clobbering active chat
+    // sessions' config.toml or AGENTS.md.
+    if (isCodex) {
       await _runViaCodexCli(
         reqId: reqId,
         profile: profile,
         activeModel: activeModel,
-        baseUrl: baseUrl,
+        baseUrl: configuredBaseUrl,
         system: system,
-        userMessage: userMessage,
+        messages: messages,
       );
       return;
     }
 
-    final format = isCodex ? ApiFormat.openai : apiFormatResolver(profile);
+    final effectiveBaseUrl = configuredBaseUrl.isNotEmpty
+        ? configuredBaseUrl
+        : resolveEffectiveBaseUrl(profile);
+    final format = apiFormatResolver(profile);
     final llm = llmFactory(
       LlmConfig(
         apiKey: profile.apiKey,
-        baseUrl: baseUrl,
+        baseUrl: effectiveBaseUrl,
         model: activeModel,
         format: format,
-        maxTokens: profile.maxTokens.clamp(512, 2048),
+        maxTokens: profile.maxTokens.clamp(1024, 4096),
         thinkingBudget: 0,
         temperature: profile.temperature,
       ),
     );
+    _activeLlm = llm;
+
+    void cleanupLlm() {
+      if (identical(_activeLlm, llm)) {
+        _activeLlm = null;
+      }
+      try {
+        llm.dispose();
+      } catch (_) {}
+    }
 
     final completer = Completer<void>();
     _activeCompleter = completer;
     _activeSubscription = llm
         .chatStream(
           system: system,
-          messages: [
-            {'role': 'user', 'content': userMessage},
-          ],
+          messages: messages,
           tools: const [],
         )
         .listen(
@@ -294,6 +425,7 @@ class FloatingAssistCoordinator {
           _flushTimer = null;
           _activeRequestId = null;
           _activeSubscription = null;
+          cleanupLlm();
           unawaited(
             pushEvent(
               requestId: reqId,
@@ -306,6 +438,7 @@ class FloatingAssistCoordinator {
         }
       },
       onError: (Object err) {
+        cleanupLlm();
         if (_disposed || _activeRequestId != reqId) {
           if (!completer.isCompleted) completer.complete();
           return;
@@ -314,6 +447,7 @@ class FloatingAssistCoordinator {
         if (!completer.isCompleted) completer.complete();
       },
       onDone: () {
+        cleanupLlm();
         if (_disposed || _activeRequestId != reqId) {
           if (!completer.isCompleted) completer.complete();
           return;
@@ -345,10 +479,20 @@ class FloatingAssistCoordinator {
     required String activeModel,
     required String baseUrl,
     required String system,
-    required String userMessage,
+    required List<Map<String, dynamic>> messages,
   }) async {
     final runner = codexFactory();
-    final combinedPrompt = '$system\n\n$userMessage';
+    _activeCodexRunner = runner;
+    void cleanupRunner() {
+      if (identical(_activeCodexRunner, runner)) {
+        _activeCodexRunner = null;
+      }
+    }
+
+    final combinedPrompt = FloatingAssistPromptBuilder.formatMessagesForCli(
+      system: system,
+      messages: messages,
+    );
     final completer = Completer<void>();
     _activeCompleter = completer;
     _activeSubscription = runner
@@ -360,6 +504,7 @@ class FloatingAssistCoordinator {
           thinkingBudget: 0,
           cwd: workspaceRootProvider(),
           envVars: envVarsProvider(),
+          codexHomeGuest: CodexCliService.floatingCodexHomeGuest,
         )
         .listen(
       (event) {
@@ -375,6 +520,7 @@ class FloatingAssistCoordinator {
           _flushTimer = null;
           _activeRequestId = null;
           _activeSubscription = null;
+          cleanupRunner();
           unawaited(
             pushEvent(
               requestId: reqId,
@@ -387,6 +533,7 @@ class FloatingAssistCoordinator {
         }
       },
       onError: (Object err) {
+        cleanupRunner();
         if (_disposed || _activeRequestId != reqId) {
           if (!completer.isCompleted) completer.complete();
           return;
@@ -395,6 +542,7 @@ class FloatingAssistCoordinator {
         if (!completer.isCompleted) completer.complete();
       },
       onDone: () {
+        cleanupRunner();
         if (_disposed || _activeRequestId != reqId) {
           if (!completer.isCompleted) completer.complete();
           return;
@@ -474,10 +622,24 @@ class FloatingAssistCoordinator {
     _flushTimer?.cancel();
     _flushTimer = null;
     _activeRequestId = null;
+    final llm = _activeLlm;
+    _activeLlm = null;
+    final codex = _activeCodexRunner;
+    _activeCodexRunner = null;
     final sub = _activeSubscription;
     _activeSubscription = null;
     final completer = _activeCompleter;
     _activeCompleter = null;
+    if (llm != null) {
+      try {
+        llm.dispose();
+      } catch (_) {}
+    }
+    if (codex != null) {
+      try {
+        codex.cancel();
+      } catch (_) {}
+    }
     if (sub != null) {
       try {
         await sub.cancel();

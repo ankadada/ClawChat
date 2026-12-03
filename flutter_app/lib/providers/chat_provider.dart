@@ -13,6 +13,7 @@ import '../models/provider_profile.dart';
 import '../models/scheduled_task.dart';
 import '../models/workspace.dart';
 import '../services/agent_service.dart';
+import '../services/app_update_service.dart';
 import '../services/browser_service.dart';
 import '../services/chat_context_utils.dart';
 import '../services/codex_cli_service.dart';
@@ -222,6 +223,9 @@ class ChatProvider extends ChangeNotifier {
   bool _accessibilityServiceEnabled = false;
   bool _hasOverlayPermission = false;
   bool _floatingAssistRunning = false;
+  bool _pendingEnableFloatingAfterOverlayGrant = false;
+  DateTime? _floatingStartRequestedAt;
+  VoidCallback? _navigateToChatRootHandler;
   FloatingAssistCoordinator? _floatingCoordinator;
   bool _isAppInBackground = false;
   bool _isSpeaking = false;
@@ -917,15 +921,27 @@ class ChatProvider extends ChangeNotifier {
       });
       NativeBridge.setShareIntentHandler(_handleIncomingShare);
       _initFloatingAssist();
+      unawaited(AppUpdateService().pruneStaleCachedApks());
     } catch (_) {
       // Safe on host tests where platform channels are absent.
     }
   }
 
+  void setNavigateToChatRootHandler(VoidCallback? handler) {
+    _navigateToChatRootHandler = handler;
+  }
+
+  void markPendingEnableFloatingAfterOverlayGrant() {
+    _pendingEnableFloatingAfterOverlayGrant = true;
+  }
+
+  String get floatingAssistModelLabel => _prefs.activeProfile.effectiveModel;
+
   void _initFloatingAssist() {
     _floatingCoordinator ??= FloatingAssistCoordinator(
       profileProvider: () => _prefs.activeProfile,
-      baseUrlResolver: (profile) => profile.baseUrl.trim(),
+      baseUrlResolver: (profile) =>
+          FloatingAssistCoordinator.resolveEffectiveBaseUrl(profile),
       modelResolver: (profile) => profile.effectiveModel,
       apiFormatResolver: (profile) =>
           profile.apiFormat == ProviderProfile.openaiFormat
@@ -963,6 +979,8 @@ class ChatProvider extends ChangeNotifier {
       },
       onStoppedByUser: () {
         if (_disposed) return;
+        _pendingEnableFloatingAfterOverlayGrant = false;
+        _floatingStartRequestedAt = null;
         _prefs.floatingAssistEnabled = false;
         _floatingAssistRunning = false;
         _safeNotify();
@@ -990,49 +1008,111 @@ class ChatProvider extends ChangeNotifier {
       final userText = FloatingAssistPromptBuilder.buildUserMessage(req).trim();
       if (userText.isEmpty) return;
       final session = await createNewSession(reuseEmpty: true, select: true);
+      _navigateToChatRootHandler?.call();
       await sendMessage(userText, sessionId: session.id);
     }
   }
 
-  /// Creates a clean ClawChat session seeded with a floating overlay Q&A turn
-  /// so the user can keep following up with full tools/history seamlessly.
+  /// Creates a clean ClawChat session seeded with a floating overlay Q&A
+  /// conversation so the user can keep following up with full tools/history
+  /// seamlessly.
   Future<ChatSession> handleFloatingAssistHandoff(
     FloatingAssistHandoff handoff,
   ) async {
     final session = await createNewSession(reuseEmpty: true, select: true);
-    final userText = FloatingAssistPromptBuilder.buildHandoffUserMessage(handoff);
-    session.messages.add(ChatMessage.user(userText));
-    if (handoff.responseText.trim().isNotEmpty) {
-      session.messages.add(
-        ChatMessage.assistant([
-          {'type': 'text', 'text': handoff.responseText.trim()},
-        ]),
-      );
+    if (handoff.history.length > 2) {
+      final screen =
+          FloatingAssistPromptBuilder.clipScreenText(handoff.screenText);
+      final preview = screen.length > 1200
+          ? '${screen.substring(0, 1200)}\n…（已截断）'
+          : screen;
+      final pkgSuffix = handoff.packageName.isNotEmpty
+          ? '（来源：${handoff.packageName}）'
+          : '';
+      var attachedPreview = false;
+      for (final turn in handoff.history) {
+        final text = turn.text.trim();
+        if (text.isEmpty) continue;
+        if (turn.role == 'assistant') {
+          session.messages.add(
+            ChatMessage.assistant([
+              {'type': 'text', 'text': text},
+            ]),
+          );
+        } else {
+          final content = !attachedPreview && preview.isNotEmpty
+              ? '$text\n\n> 屏幕摘录$pkgSuffix：\n$preview'
+              : text;
+          attachedPreview = true;
+          session.messages.add(ChatMessage.user(content));
+        }
+      }
+    } else {
+      final userText =
+          FloatingAssistPromptBuilder.buildHandoffUserMessage(handoff);
+      session.messages.add(ChatMessage.user(userText));
+      if (handoff.responseText.trim().isNotEmpty) {
+        session.messages.add(
+          ChatMessage.assistant([
+            {'type': 'text', 'text': handoff.responseText.trim()},
+          ]),
+        );
+      }
     }
     session.title = FloatingAssistPromptBuilder.buildHandoffTitle(handoff);
     session.updatedAt = DateTime.now();
     await _storage.saveSession(session);
     _safeNotify();
+    _navigateToChatRootHandler?.call();
     return session;
   }
 
   Future<void> refreshFloatingAssistStatus({
     bool restoreIfEnabled = false,
+    bool fromResume = false,
   }) async {
     final hasPerm = await NativeBridge.hasOverlayPermission();
     var running = await NativeBridge.isFloatingAssistRunning();
+
+    if (fromResume && _pendingEnableFloatingAfterOverlayGrant) {
+      _pendingEnableFloatingAfterOverlayGrant = false;
+      if (hasPerm && !running) {
+        await setFloatingAssistEnabled(true);
+        return;
+      }
+    }
+
     if (restoreIfEnabled && _prefs.floatingAssistEnabled) {
       if (hasPerm && !running) {
         running = await NativeBridge.startFloatingAssist(
           themeMode: _prefs.themeMode,
           themeAccent: _prefs.themeAccent,
-          modelLabel: currentModelLabel,
+          modelLabel: floatingAssistModelLabel,
         );
+        if (running) {
+          _floatingStartRequestedAt = DateTime.now();
+        }
       } else if (!hasPerm) {
         _prefs.floatingAssistEnabled = false;
+        _floatingStartRequestedAt = null;
         running = false;
       }
+    } else if (!hasPerm) {
+      if (_prefs.floatingAssistEnabled) {
+        _prefs.floatingAssistEnabled = false;
+      }
+      _floatingStartRequestedAt = null;
+      running = false;
+    } else if (!running &&
+        _prefs.floatingAssistEnabled &&
+        _floatingStartRequestedAt != null &&
+        DateTime.now().difference(_floatingStartRequestedAt!) <
+            const Duration(milliseconds: 1500)) {
+      // Android startForegroundService dispatches Service.onCreate asynchronously;
+      // avoid flipping the toggle back off during the startup grace window.
+      running = true;
     }
+
     final changed =
         hasPerm != _hasOverlayPermission || running != _floatingAssistRunning;
     _hasOverlayPermission = hasPerm;
@@ -1045,6 +1125,8 @@ class ChatProvider extends ChangeNotifier {
 
   Future<bool> setFloatingAssistEnabled(bool enabled) async {
     if (!enabled) {
+      _pendingEnableFloatingAfterOverlayGrant = false;
+      _floatingStartRequestedAt = null;
       _prefs.floatingAssistEnabled = false;
       await _floatingCoordinator?.cancelActive();
       await NativeBridge.stopFloatingAssist();
@@ -1061,8 +1143,9 @@ class ChatProvider extends ChangeNotifier {
     final started = await NativeBridge.startFloatingAssist(
       themeMode: _prefs.themeMode,
       themeAccent: _prefs.themeAccent,
-      modelLabel: currentModelLabel,
+      modelLabel: floatingAssistModelLabel,
     );
+    _floatingStartRequestedAt = started ? DateTime.now() : null;
     _floatingAssistRunning = started;
     _prefs.floatingAssistEnabled = started;
     _safeNotify();
@@ -1074,7 +1157,7 @@ class ChatProvider extends ChangeNotifier {
     await NativeBridge.updateFloatingAssistAppearance(
       themeMode: _prefs.themeMode,
       themeAccent: _prefs.themeAccent,
-      modelLabel: currentModelLabel,
+      modelLabel: floatingAssistModelLabel,
     );
   }
 

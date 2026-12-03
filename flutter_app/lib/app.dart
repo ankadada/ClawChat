@@ -183,6 +183,7 @@ class ClawChatApp extends StatefulWidget {
 class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
   late final ChatProvider _chatProvider;
   late final bool _ownsProvider;
+  final GlobalKey<NavigatorState> _navigatorKey = GlobalKey<NavigatorState>();
   final Map<String, ThemeData> _lightThemeCache = {};
   final Map<String, ThemeData> _darkThemeCache = {};
 
@@ -199,8 +200,13 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
     final injected = widget.chatProviderForTesting;
     _ownsProvider = injected == null;
     _chatProvider = injected ?? ChatProvider();
+    _chatProvider.setNavigateToChatRootHandler(_popToChatRoot);
     themeNotifier.addListener(_onThemeAppearanceChanged);
     themeAccentNotifier.addListener(_onThemeAppearanceChanged);
+  }
+
+  void _popToChatRoot() {
+    _navigatorKey.currentState?.popUntil((route) => route.isFirst);
   }
 
   void _onThemeAppearanceChanged() {
@@ -212,7 +218,7 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
     switch (state) {
       case AppLifecycleState.resumed:
         _chatProvider.setAppInBackground(false);
-        _chatProvider.refreshFloatingAssistStatus();
+        _chatProvider.refreshFloatingAssistStatus(fromResume: true);
         break;
       case AppLifecycleState.paused:
       case AppLifecycleState.hidden:
@@ -226,6 +232,7 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    _chatProvider.setNavigateToChatRootHandler(null);
     themeNotifier.removeListener(_onThemeAppearanceChanged);
     themeAccentNotifier.removeListener(_onThemeAppearanceChanged);
     WidgetsBinding.instance.removeObserver(this);
@@ -442,6 +449,7 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
                 valueListenable: fontScaleNotifier,
                 builder: (context, scale, _) {
                   return MaterialApp(
+                    navigatorKey: _navigatorKey,
                     title: 'ClawChat',
                     debugShowCheckedModeBanner: false,
                     themeMode: mode,

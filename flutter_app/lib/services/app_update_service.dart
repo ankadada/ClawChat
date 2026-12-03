@@ -101,20 +101,24 @@ class AppUpdateService {
     String? latestReleaseApiUrl,
     String? latestReleaseWebUrl,
     Future<String> Function()? currentVersionProvider,
+    Future<int?> Function()? currentBuildNumberProvider,
     Future<String> Function()? deviceAbiProvider,
     Future<Directory> Function()? updateCacheDirProvider,
     Future<bool> Function()? canInstallProvider,
     Future<bool> Function()? openInstallSettingsProvider,
     Future<bool> Function(DownloadedUpdateApk apk)? handoffInstaller,
+    Duration streamIdleTimeout = const Duration(seconds: 30),
   })  : _client = client,
         _latestReleaseApiUrl = latestReleaseApiUrl ?? defaultLatestReleaseApiUrl,
         _latestReleaseWebUrl = latestReleaseWebUrl ?? defaultLatestReleaseWebUrl,
         _currentVersionProvider = currentVersionProvider,
+        _currentBuildNumberProvider = currentBuildNumberProvider,
         _deviceAbiProvider = deviceAbiProvider,
         _updateCacheDirProvider = updateCacheDirProvider,
         _canInstallProvider = canInstallProvider,
         _openInstallSettingsProvider = openInstallSettingsProvider,
-        _handoffInstaller = handoffInstaller;
+        _handoffInstaller = handoffInstaller,
+        _streamIdleTimeout = streamIdleTimeout;
 
   static const String releasesPageUrl = '${AppConstants.githubUrl}/releases';
   static const String defaultLatestReleaseApiUrl =
@@ -129,11 +133,13 @@ class AppUpdateService {
   final String _latestReleaseApiUrl;
   final String _latestReleaseWebUrl;
   final Future<String> Function()? _currentVersionProvider;
+  final Future<int?> Function()? _currentBuildNumberProvider;
   final Future<String> Function()? _deviceAbiProvider;
   final Future<Directory> Function()? _updateCacheDirProvider;
   final Future<bool> Function()? _canInstallProvider;
   final Future<bool> Function()? _openInstallSettingsProvider;
   final Future<bool> Function(DownloadedUpdateApk apk)? _handoffInstaller;
+  final Duration _streamIdleTimeout;
 
   http.Client get _httpClient => _client ?? AppHttpClientRegistry.instance.client;
 
@@ -188,21 +194,41 @@ class AppUpdateService {
         host.endsWith('.githubusercontent.com');
   }
 
-  /// Picks the best APK asset for [deviceAbi]: prefers the universal APK first
-  /// so its `versionCode` stays in the exact same monotonically increasing
-  /// lineage as local `scripts/build-apk.sh` installs (Flutter's
-  /// `--split-per-abi` offsets `versionCode` by +1000/+2000/+4000, which would
-  /// otherwise block switching back to universal builds without downgrade),
-  /// falling back to the exact [deviceAbi] split APK when no universal APK is
-  /// present.
+  /// Flutter `--split-per-abi` offsets `versionCode` by `abiCode * 1000`
+  /// (e.g. `1058` for armeabi-v7a, `2058` for arm64-v8a, `4058` for x86_64),
+  /// whereas universal builds use the raw pubspec build number (`< 1000`).
+  static bool isSplitAbiBuildCode(int? buildNumber) =>
+      buildNumber != null && buildNumber >= 1000;
+
+  /// Picks the best APK asset for [deviceAbi] while preserving Android's
+  /// monotonic `versionCode` upgrade lineage:
+  /// - Universal installs (`installedBuildNumber == null` or `< 1000`) prefer
+  ///   the universal APK first so local `scripts/build-apk.sh` and in-app
+  ///   updates stay on the same `< 1000` lineage.
+  /// - Split-ABI installs (`installedBuildNumber >= 1000`, e.g. manually
+  ///   installed `arm64-v8a` APK with `versionCode = 2057`) prefer the exact
+  ///   [deviceAbi] split APK first so Android never rejects the update as a
+  ///   version downgrade (`58 < 2057`).
   static ReleaseApkAsset? selectBestApkAsset(
     List<ReleaseApkAsset> assets,
-    String deviceAbi,
-  ) {
+    String deviceAbi, {
+    int? installedBuildNumber,
+  }) {
     final apkAssets = assets
         .where((a) => a.name.toLowerCase().endsWith('.apk'))
         .toList();
     if (apkAssets.isEmpty) return null;
+
+    final targetAbi = deviceAbi.trim().toLowerCase();
+    final preferSplitAbi = isSplitAbiBuildCode(installedBuildNumber);
+
+    if (preferSplitAbi && targetAbi.isNotEmpty) {
+      for (final asset in apkAssets) {
+        if (asset.name.toLowerCase().contains(targetAbi)) {
+          return asset;
+        }
+      }
+    }
 
     for (final asset in apkAssets) {
       if (asset.name.toLowerCase().contains('universal')) {
@@ -210,8 +236,7 @@ class AppUpdateService {
       }
     }
 
-    final targetAbi = deviceAbi.trim().toLowerCase();
-    if (targetAbi.isNotEmpty) {
+    if (!preferSplitAbi && targetAbi.isNotEmpty) {
       for (final asset in apkAssets) {
         if (asset.name.toLowerCase().contains(targetAbi)) {
           return asset;
@@ -297,6 +322,60 @@ class AppUpdateService {
     return normalizeVersion(AppConstants.version);
   }
 
+  Future<int?> resolveCurrentBuildNumber() async {
+    if (_currentBuildNumberProvider != null) {
+      return _currentBuildNumberProvider();
+    }
+    if (_currentVersionProvider != null) {
+      // Caller injected a test/custom version without a build number; do not
+      // mix it with host PackageInfo or block FakeAsync widget tests.
+      return null;
+    }
+    try {
+      final info = await PackageInfo.fromPlatform();
+      return int.tryParse(info.buildNumber.trim());
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static final RegExp _cachedApkVersionRe = RegExp(
+    r'^ClawChat-v([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)-.*\.apk$',
+    caseSensitive: false,
+  );
+
+  /// Deletes stale `.tmp` files and cached APKs whose version is `<=` the
+  /// currently installed version while preserving any *newer* verified APK
+  /// (e.g. downloaded right before Android restarted the app after granting
+  /// "Install unknown apps").
+  Future<void> pruneStaleCachedApks() async {
+    try {
+      final currentVersion = await resolveCurrentVersion();
+      final cacheDir = await _resolveUpdateCacheDir();
+      if (!cacheDir.existsSync()) return;
+      for (final entity in cacheDir.listSync()) {
+        if (entity is! File) continue;
+        final name = entity.uri.pathSegments.isEmpty
+            ? ''
+            : entity.uri.pathSegments.last;
+        if (name.endsWith('.tmp')) {
+          try {
+            entity.deleteSync();
+          } catch (_) {}
+          continue;
+        }
+        final match = _cachedApkVersionRe.firstMatch(name);
+        if (match == null) continue;
+        final cachedVer = match.group(1)!;
+        if (compareSemanticVersions(cachedVer, currentVersion) <= 0) {
+          try {
+            entity.deleteSync();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
+  }
+
   Future<String> _resolveDeviceAbi() async {
     if (_deviceAbiProvider != null) {
       return (await _deviceAbiProvider()).trim();
@@ -347,6 +426,7 @@ class AppUpdateService {
   /// version.
   Future<AppUpdateCheckResult> checkForUpdate() async {
     final currentVersion = await resolveCurrentVersion();
+    final currentBuildNumber = await resolveCurrentBuildNumber();
     final deviceAbi = await _resolveDeviceAbi();
 
     final uri = Uri.parse(_latestReleaseApiUrl);
@@ -378,6 +458,7 @@ class AppUpdateService {
       // Fall back to GitHub's zero-quota web redirect + `SHA256SUMS.txt`.
       return _checkViaLatestReleaseWeb(
         currentVersion: currentVersion,
+        currentBuildNumber: currentBuildNumber,
         deviceAbi: deviceAbi,
       );
     }
@@ -439,9 +520,16 @@ class AppUpdateService {
       }
     }
 
-    final bestAsset = selectBestApkAsset(apkAssets, deviceAbi);
+    final bestAsset = selectBestApkAsset(
+      apkAssets,
+      deviceAbi,
+      installedBuildNumber: currentBuildNumber,
+    );
     final hasUpdate =
         compareSemanticVersions(latestVersion, currentVersion) > 0;
+    if (!hasUpdate) {
+      unawaited(pruneStaleCachedApks());
+    }
 
     return AppUpdateCheckResult(
       currentVersion: currentVersion,
@@ -460,6 +548,7 @@ class AppUpdateService {
 
   Future<AppUpdateCheckResult> _checkViaLatestReleaseWeb({
     required String currentVersion,
+    required int? currentBuildNumber,
     required String deviceAbi,
   }) async {
     final webUri = Uri.parse(_latestReleaseWebUrl);
@@ -477,6 +566,7 @@ class AppUpdateService {
         compareSemanticVersions(latestVersion, currentVersion) > 0;
 
     if (!hasUpdate) {
+      unawaited(pruneStaleCachedApks());
       return AppUpdateCheckResult(
         currentVersion: currentVersion,
         latestVersion: latestVersion,
@@ -510,7 +600,11 @@ class AppUpdateService {
       }
     }
 
-    var bestAsset = selectBestApkAsset(apkAssets, deviceAbi);
+    var bestAsset = selectBestApkAsset(
+      apkAssets,
+      deviceAbi,
+      installedBuildNumber: currentBuildNumber,
+    );
     if (bestAsset != null) {
       final probedSize =
           await _probeContentLength(Uri.parse(bestAsset.downloadUrl));
@@ -524,11 +618,15 @@ class AppUpdateService {
       }
     } else {
       // Fallback for older releases without `SHA256SUMS.txt`: probe canonical
-      // universal APK first, then device-ABI APK via HEAD.
+      // APK matching the installed versionCode lineage first.
+      final preferSplit = isSplitAbiBuildCode(currentBuildNumber);
+      final splitCandidate = deviceAbi.trim().isNotEmpty
+          ? 'ClawChat-$tagName-${deviceAbi.trim()}.apk'
+          : null;
       final candidates = <String>[
+        if (preferSplit && splitCandidate != null) splitCandidate,
         'ClawChat-$tagName-universal.apk',
-        if (deviceAbi.trim().isNotEmpty)
-          'ClawChat-$tagName-${deviceAbi.trim()}.apk',
+        if (!preferSplit && splitCandidate != null) splitCandidate,
       ];
       for (final name in candidates) {
         final url =
@@ -845,7 +943,7 @@ class AppUpdateService {
     var received = 0;
 
     try {
-      await for (final chunk in response.stream) {
+      await for (final chunk in response.stream.timeout(_streamIdleTimeout)) {
         if (cancellationToken?.isCancelled ?? false) {
           throw const AppUpdateException('已取消下载');
         }
@@ -868,6 +966,9 @@ class AppUpdateService {
         if (tmpFile.existsSync()) tmpFile.deleteSync();
       } catch (_) {}
       if (e is AppUpdateException) rethrow;
+      if (e is TimeoutException) {
+        throw const AppUpdateException('下载连接超时，请检查网络或使用浏览器下载');
+      }
       throw AppUpdateException('下载中断：$e');
     }
 

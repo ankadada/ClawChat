@@ -87,6 +87,22 @@ void main() {
         universal.name,
       );
       expect(
+        AppUpdateService.selectBestApkAsset(
+          [arm64, universal, x86],
+          'arm64-v8a',
+          installedBuildNumber: 57,
+        )?.name,
+        universal.name,
+      );
+      expect(
+        AppUpdateService.selectBestApkAsset(
+          [arm64, universal, x86],
+          'arm64-v8a',
+          installedBuildNumber: 2057,
+        )?.name,
+        arm64.name,
+      );
+      expect(
         AppUpdateService.selectBestApkAsset([arm64, x86], 'arm64-v8a')?.name,
         arm64.name,
       );
@@ -674,4 +690,143 @@ $apkSha256  ClawChat-v3.5.0-universal.apk
       expect(tester.takeException(), isNull);
     },
   );
+
+  group('Cross-version lineage, stream timeout, and cache pruning', () {
+    test('cross-version jump v3.4.16 -> v3.4.18 via web redirect selects split ABI for split installs and universal for universal installs', () async {
+      final sumUniversal = '1' * 64;
+      final sumArm64 = '2' * 64;
+      final client = MockClient.streaming((request, _) async {
+        final url = request.url.toString();
+        if (url.contains('api.github.com')) {
+          return http.StreamedResponse(Stream.value(utf8.encode('{}')), 403);
+        }
+        if (url == 'https://github.com/ankadada/ClawChat/releases/latest') {
+          return http.StreamedResponse(
+            const Stream.empty(),
+            302,
+            headers: {
+              'location': 'https://github.com/ankadada/ClawChat/releases/tag/v3.4.18',
+            },
+          );
+        }
+        if (url.endsWith('/SHA256SUMS.txt')) {
+          final body = utf8.encode(
+            '$sumArm64  ClawChat-v3.4.18-arm64-v8a.apk\n'
+            '$sumUniversal  ClawChat-v3.4.18-universal.apk\n',
+          );
+          return http.StreamedResponse(Stream.value(body), 200);
+        }
+        if (request.method == 'HEAD') {
+          return http.StreamedResponse(
+            const Stream.empty(),
+            200,
+            contentLength: url.contains('universal') ? 44500000 : 26100000,
+          );
+        }
+        return http.StreamedResponse(const Stream.empty(), 404);
+      });
+
+      final universalSvc = AppUpdateService(
+        client: client,
+        currentVersionProvider: () async => '3.4.16',
+        currentBuildNumberProvider: () async => 57,
+        deviceAbiProvider: () async => 'arm64-v8a',
+        updateCacheDirProvider: () async =>
+            Directory('${tempDir.path}/updates_u')..createSync(),
+      );
+      final uRes = await universalSvc.checkForUpdate();
+      expect(uRes.hasUpdate, isTrue);
+      expect(uRes.latestVersion, '3.4.18');
+      expect(uRes.asset?.name, 'ClawChat-v3.4.18-universal.apk');
+      expect(uRes.asset?.sha256, sumUniversal);
+
+      final splitSvc = AppUpdateService(
+        client: client,
+        currentVersionProvider: () async => '3.4.16',
+        currentBuildNumberProvider: () async => 2057,
+        deviceAbiProvider: () async => 'arm64-v8a',
+        updateCacheDirProvider: () async =>
+            Directory('${tempDir.path}/updates_s')..createSync(),
+      );
+      final sRes = await splitSvc.checkForUpdate();
+      expect(sRes.hasUpdate, isTrue);
+      expect(sRes.latestVersion, '3.4.18');
+      expect(sRes.asset?.name, 'ClawChat-v3.4.18-arm64-v8a.apk');
+      expect(sRes.asset?.sha256, sumArm64);
+    });
+
+    test('downloadUpdate aborts cleanly and deletes temp file on stream idle timeout', () async {
+      final stalledController = StreamController<List<int>>();
+      addTearDown(stalledController.close);
+
+      final client = MockClient.streaming((request, _) async {
+        stalledController.add([1, 2, 3, 4]);
+        return http.StreamedResponse(
+          stalledController.stream,
+          200,
+          contentLength: 1000,
+        );
+      });
+      final cacheDir = Directory('${tempDir.path}/updates_stall')..createSync();
+      final service = AppUpdateService(
+        client: client,
+        currentVersionProvider: () async => '3.4.16',
+        deviceAbiProvider: () async => 'arm64-v8a',
+        updateCacheDirProvider: () async => cacheDir,
+        streamIdleTimeout: const Duration(milliseconds: 60),
+      );
+      const check = AppUpdateCheckResult(
+        currentVersion: '3.4.16',
+        latestVersion: '3.4.18',
+        tagName: 'v3.4.18',
+        releaseName: 'ClawChat v3.4.18',
+        releaseNotes: '',
+        releaseUrl: 'https://github.com/ankadada/ClawChat/releases/tag/v3.4.18',
+        hasUpdate: true,
+        deviceAbi: 'arm64-v8a',
+        asset: ReleaseApkAsset(
+          name: 'ClawChat-v3.4.18-universal.apk',
+          downloadUrl:
+              'https://github.com/ankadada/ClawChat/releases/download/v3.4.18/ClawChat-v3.4.18-universal.apk',
+          size: 1000,
+        ),
+      );
+
+      await expectLater(
+        service.downloadUpdate(check),
+        throwsA(
+          isA<AppUpdateException>().having(
+            (e) => e.message,
+            'message',
+            contains('超时'),
+          ),
+        ),
+      );
+      expect(cacheDir.listSync(), isEmpty);
+    });
+
+    test('pruneStaleCachedApks removes installed/older APKs and temp files while keeping newer pending APK', () async {
+      final cacheDir = Directory('${tempDir.path}/updates_prune')..createSync();
+      final older = File('${cacheDir.path}/ClawChat-v3.4.16-universal.apk')
+        ..writeAsBytesSync([1, 2, 3]);
+      final current = File('${cacheDir.path}/ClawChat-v3.4.18-universal.apk')
+        ..writeAsBytesSync([4, 5, 6]);
+      final newer = File('${cacheDir.path}/ClawChat-v3.4.19-universal.apk')
+        ..writeAsBytesSync([7, 8, 9]);
+      final temp = File('${cacheDir.path}/ClawChat-v3.4.19-universal.apk.tmp')
+        ..writeAsBytesSync([0]);
+
+      final service = AppUpdateService(
+        currentVersionProvider: () async => '3.4.18',
+        updateCacheDirProvider: () async => cacheDir,
+      );
+
+      await service.pruneStaleCachedApks();
+
+      expect(older.existsSync(), isFalse);
+      expect(current.existsSync(), isFalse);
+      expect(temp.existsSync(), isFalse);
+      expect(newer.existsSync(), isTrue);
+    });
+  });
 }

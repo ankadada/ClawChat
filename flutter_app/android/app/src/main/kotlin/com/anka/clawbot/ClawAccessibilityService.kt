@@ -186,7 +186,11 @@ class ClawAccessibilityService : AccessibilityService() {
             if (!allWindows.isNullOrEmpty()) {
                 val appWindows = allWindows
                     .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-                    .sortedByDescending { it.layer }
+                    .sortedWith(
+                        compareByDescending<AccessibilityWindowInfo> { it.isActive }
+                            .thenByDescending { it.isFocused }
+                            .thenByDescending { it.layer },
+                    )
                 for (win in appWindows) {
                     val root = win.root ?: continue
                     val pkg = root.packageName?.toString().orEmpty()
