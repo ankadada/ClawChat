@@ -653,6 +653,7 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
   bool? _batteryOptimized;
   NotificationReadinessStatus? _notificationStatus;
   bool _scheduledPostTransitionLoad = false;
+  bool _pendingEnableFloatingOnResume = false;
 
   @override
   void initState() {
@@ -667,7 +668,9 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
     _scheduledPostTransitionLoad = true;
     runAfterRouteTransition(context, () {
       if (!mounted) return;
-      context.read<ChatProvider>().refreshAccessibilityStatus();
+      final provider = context.read<ChatProvider>();
+      provider.refreshAccessibilityStatus();
+      provider.refreshFloatingAssistStatus();
       _refreshBatteryOptimization();
       _refreshNotificationStatus();
     });
@@ -682,10 +685,73 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed && mounted) {
-      context.read<ChatProvider>().refreshAccessibilityStatus();
+      final provider = context.read<ChatProvider>();
+      provider.refreshAccessibilityStatus();
+      _handleFloatingResume(provider);
       _refreshBatteryOptimization();
       _refreshNotificationStatus();
     }
+  }
+
+  Future<void> _handleFloatingResume(ChatProvider provider) async {
+    await provider.refreshFloatingAssistStatus();
+    if (!mounted) return;
+    if (_pendingEnableFloatingOnResume) {
+      _pendingEnableFloatingOnResume = false;
+      if (provider.hasOverlayPermission && !provider.isFloatingAssistEnabled) {
+        final ok = await provider.setFloatingAssistEnabled(true);
+        if (ok && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('已开启系统悬浮球：切去其他应用即可使用，拖到底部 ✕ 可关闭'),
+              duration: Duration(seconds: 3),
+            ),
+          );
+        }
+      }
+    }
+  }
+
+  Future<void> _handleToggleFloatingAssist(
+    ChatProvider provider,
+    bool enabled,
+  ) async {
+    if (!enabled) {
+      _pendingEnableFloatingOnResume = false;
+      await provider.setFloatingAssistEnabled(false);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('已关闭系统悬浮球'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+
+    final started = await provider.setFloatingAssistEnabled(true);
+    if (!mounted) return;
+    if (started) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('已开启系统悬浮球：切去其他应用即可使用，拖到底部 ✕ 可关闭'),
+          duration: Duration(seconds: 3),
+        ),
+      );
+      return;
+    }
+
+    // Permission not granted yet: open Android's "Display over other apps" page
+    // and auto-start as soon as the user returns.
+    _pendingEnableFloatingOnResume = true;
+    await NativeBridge.openOverlayPermissionSettings();
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('请开启「显示在其他应用上层」权限，返回后将自动启动悬浮球'),
+        duration: Duration(seconds: 3),
+      ),
+    );
   }
 
   Future<void> _refreshNotificationStatus() async {
@@ -971,6 +1037,36 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
                           ),
                         ),
                       ),
+                    ),
+                    const Divider(),
+                    SwitchListTile(
+                      key: const ValueKey('settings-floating-assist-switch'),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 4,
+                      ),
+                      secondary: Icon(
+                        provider.isFloatingAssistEnabled
+                            ? Icons.bubble_chart_rounded
+                            : Icons.bubble_chart_outlined,
+                        size: 20,
+                        color: provider.isFloatingAssistEnabled
+                            ? cs.primary
+                            : null,
+                      ),
+                      title: const Text('系统悬浮球（任意应用随叫随到）'),
+                      subtitle: Text(
+                        provider.isFloatingAssistEnabled
+                            ? (a11yServiceOn
+                                ? '运行中 · 切出 ClawChat 后显示，支持识屏总结、屏幕翻译与随时问 AI'
+                                : '运行中 · 可随时问 AI（开启上方无障碍后解锁识屏总结与翻译）')
+                            : (provider.hasOverlayPermission
+                                ? '在微信、浏览器等任意应用上悬浮小球，就地流式识屏、翻译与问 AI'
+                                : '需开启「显示在其他应用上层」权限，开启后可在任意应用就地呼出'),
+                      ),
+                      value: provider.isFloatingAssistEnabled,
+                      onChanged: (v) =>
+                          _handleToggleFloatingAssist(provider, v),
                     ),
                     const Divider(),
                     ListTile(

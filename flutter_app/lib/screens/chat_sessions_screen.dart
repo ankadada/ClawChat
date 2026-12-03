@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../app.dart';
 import '../models/chat_models.dart';
 import '../providers/chat_provider.dart';
+import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
 import '../widgets/claw_brand_mark.dart';
 import '../widgets/smooth_page_transitions.dart';
@@ -74,6 +75,40 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
     }
   }
 
+  Future<void> _toggleFloatingAssist(ChatProvider provider) async {
+    final next = !provider.isFloatingAssistEnabled;
+    if (!next) {
+      await provider.setFloatingAssistEnabled(false);
+      if (!mounted) return;
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text('已关闭系统悬浮球'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    final started = await provider.setFloatingAssistEnabled(true);
+    if (!mounted) return;
+    if (started) {
+      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+        const SnackBar(
+          content: Text('已开启系统悬浮球：切去其他应用即可使用'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    await NativeBridge.openOverlayPermissionSettings();
+    if (!mounted) return;
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      const SnackBar(
+        content: Text('请先允许「显示在其他应用上层」权限后再开启悬浮球'),
+        duration: Duration(seconds: 3),
+      ),
+    );
+  }
+
   Future<void> _renameDialog(ChatProvider provider, ChatSession session) async {
     final result = await showDialog<String>(
       context: context,
@@ -133,13 +168,34 @@ class _ChatSessionsScreenState extends State<ChatSessionsScreen> {
                             ?.copyWith(fontWeight: FontWeight.w700),
                       ),
                     ),
-                    const SizedBox(width: 4),
+                    const SizedBox(width: 2),
+                    IconButton(
+                      key: const ValueKey('sessions-floating-assist-button'),
+                      tooltip: provider.isFloatingAssistEnabled
+                          ? '关闭系统悬浮球'
+                          : '开启系统悬浮球',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints:
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
+                      icon: Icon(
+                        provider.isFloatingAssistEnabled
+                            ? Icons.bubble_chart_rounded
+                            : Icons.bubble_chart_outlined,
+                        size: 19,
+                        color: provider.isFloatingAssistEnabled
+                            ? cs.primary
+                            : null,
+                      ),
+                      onPressed: () => _toggleFloatingAssist(provider),
+                    ),
                     IconButton(
                       key: const ValueKey('sessions-schedules-button'),
                       tooltip: '定时任务',
                       visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
                       constraints:
-                          const BoxConstraints(minWidth: 34, minHeight: 34),
+                          const BoxConstraints(minWidth: 32, minHeight: 32),
                       icon: const Icon(Icons.schedule_rounded, size: 19),
                       onPressed: () => _openRoute(const SchedulesScreen()),
                     ),

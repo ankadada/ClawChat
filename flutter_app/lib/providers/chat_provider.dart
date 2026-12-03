@@ -20,6 +20,7 @@ import '../services/codex_tool_bridge.dart';
 import '../services/context_manager.dart';
 import '../services/draft_store.dart';
 import '../services/file_attachment_service.dart';
+import '../services/floating_assist_service.dart';
 import '../services/llm_service.dart';
 import '../services/model_capability_registry.dart';
 import '../services/native_bridge.dart';
@@ -219,6 +220,9 @@ class ChatProvider extends ChangeNotifier {
   final Map<String, List<String>> _followUpSuggestions = {};
   final Map<String, List<PreparedAttachment>> _pendingAttachmentsBySession = {};
   bool _accessibilityServiceEnabled = false;
+  bool _hasOverlayPermission = false;
+  bool _floatingAssistRunning = false;
+  FloatingAssistCoordinator? _floatingCoordinator;
   bool _isAppInBackground = false;
   bool _isSpeaking = false;
   Timer? _speakingTimer;
@@ -412,6 +416,10 @@ class ChatProvider extends ChangeNotifier {
       _runningScheduledTaskIds.contains(taskId);
 
   bool get isAccessibilityServiceEnabled => _accessibilityServiceEnabled;
+  bool get hasOverlayPermission => _hasOverlayPermission;
+  bool get isFloatingAssistRunning => _floatingAssistRunning;
+  bool get isFloatingAssistEnabled =>
+      _prefs.floatingAssistEnabled && _floatingAssistRunning;
   bool get isAppInBackground => _isAppInBackground;
   bool get notifyOnComplete => _prefs.notifyOnComplete;
   BackgroundSessionNotice? get inAppCompletionNotice => _inAppCompletionNotice;
@@ -908,9 +916,166 @@ class ChatProvider extends ChangeNotifier {
         unawaited(checkDueScheduledTasks());
       });
       NativeBridge.setShareIntentHandler(_handleIncomingShare);
+      _initFloatingAssist();
     } catch (_) {
       // Safe on host tests where platform channels are absent.
     }
+  }
+
+  void _initFloatingAssist() {
+    _floatingCoordinator ??= FloatingAssistCoordinator(
+      profileProvider: () => _prefs.activeProfile,
+      baseUrlResolver: (profile) => profile.baseUrl.trim(),
+      modelResolver: (profile) => profile.effectiveModel,
+      apiFormatResolver: (profile) =>
+          profile.apiFormat == ProviderProfile.openaiFormat
+              ? ApiFormat.openai
+              : ApiFormat.anthropic,
+      envVarsProvider: () => _prefs.envVars,
+      workspaceRootProvider: () => activeWorkspace.rootPath,
+      llmFactory: _llmFactory,
+      codexFactory: _codexRunnerFactory ??
+          () => CodexCliRunner(mountStorage: _prefs.mountSharedStorage),
+      pushEvent: ({
+        required String requestId,
+        required String type,
+        required String text,
+        String? modelLabel,
+      }) =>
+          NativeBridge.pushFloatingAssistEvent(
+        requestId: requestId,
+        type: type,
+        text: text,
+        modelLabel: modelLabel,
+      ),
+    );
+    NativeBridge.setFloatingAssistHandlers(
+      onRequest: (request) async {
+        if (_disposed) return;
+        await _floatingCoordinator?.handleRequest(request);
+      },
+      onCancel: (requestId) async {
+        await _floatingCoordinator?.cancelRequest(requestId);
+      },
+      onHandoff: (handoff) async {
+        if (_disposed) return;
+        await handleFloatingAssistHandoff(handoff);
+      },
+      onStoppedByUser: () {
+        if (_disposed) return;
+        _prefs.floatingAssistEnabled = false;
+        _floatingAssistRunning = false;
+        _safeNotify();
+      },
+      onPendingPayload: (payload) async {
+        if (_disposed) return;
+        await _handleFloatingPendingPayload(payload);
+      },
+    );
+    unawaited(refreshFloatingAssistStatus(restoreIfEnabled: true));
+  }
+
+  Future<void> _handleFloatingPendingPayload(
+    Map<String, dynamic> payload,
+  ) async {
+    final kind = payload['kind']?.toString() ?? '';
+    if (kind == 'handoff') {
+      await handleFloatingAssistHandoff(
+        FloatingAssistHandoff.fromNative(payload),
+      );
+      return;
+    }
+    if (kind == 'request') {
+      final req = FloatingAssistRequest.fromNative(payload);
+      final userText = FloatingAssistPromptBuilder.buildUserMessage(req).trim();
+      if (userText.isEmpty) return;
+      final session = await createNewSession(reuseEmpty: true, select: true);
+      await sendMessage(userText, sessionId: session.id);
+    }
+  }
+
+  /// Creates a clean ClawChat session seeded with a floating overlay Q&A turn
+  /// so the user can keep following up with full tools/history seamlessly.
+  Future<ChatSession> handleFloatingAssistHandoff(
+    FloatingAssistHandoff handoff,
+  ) async {
+    final session = await createNewSession(reuseEmpty: true, select: true);
+    final userText = FloatingAssistPromptBuilder.buildHandoffUserMessage(handoff);
+    session.messages.add(ChatMessage.user(userText));
+    if (handoff.responseText.trim().isNotEmpty) {
+      session.messages.add(
+        ChatMessage.assistant([
+          {'type': 'text', 'text': handoff.responseText.trim()},
+        ]),
+      );
+    }
+    session.title = FloatingAssistPromptBuilder.buildHandoffTitle(handoff);
+    session.updatedAt = DateTime.now();
+    await _storage.saveSession(session);
+    _safeNotify();
+    return session;
+  }
+
+  Future<void> refreshFloatingAssistStatus({
+    bool restoreIfEnabled = false,
+  }) async {
+    final hasPerm = await NativeBridge.hasOverlayPermission();
+    var running = await NativeBridge.isFloatingAssistRunning();
+    if (restoreIfEnabled && _prefs.floatingAssistEnabled) {
+      if (hasPerm && !running) {
+        running = await NativeBridge.startFloatingAssist(
+          themeMode: _prefs.themeMode,
+          themeAccent: _prefs.themeAccent,
+          modelLabel: currentModelLabel,
+        );
+      } else if (!hasPerm) {
+        _prefs.floatingAssistEnabled = false;
+        running = false;
+      }
+    }
+    final changed =
+        hasPerm != _hasOverlayPermission || running != _floatingAssistRunning;
+    _hasOverlayPermission = hasPerm;
+    _floatingAssistRunning = running;
+    if (running) {
+      unawaited(syncFloatingAssistAppearance());
+    }
+    if (changed) _safeNotify();
+  }
+
+  Future<bool> setFloatingAssistEnabled(bool enabled) async {
+    if (!enabled) {
+      _prefs.floatingAssistEnabled = false;
+      await _floatingCoordinator?.cancelActive();
+      await NativeBridge.stopFloatingAssist();
+      _floatingAssistRunning = false;
+      _safeNotify();
+      return true;
+    }
+    final hasPerm = await NativeBridge.hasOverlayPermission();
+    _hasOverlayPermission = hasPerm;
+    if (!hasPerm) {
+      _safeNotify();
+      return false;
+    }
+    final started = await NativeBridge.startFloatingAssist(
+      themeMode: _prefs.themeMode,
+      themeAccent: _prefs.themeAccent,
+      modelLabel: currentModelLabel,
+    );
+    _floatingAssistRunning = started;
+    _prefs.floatingAssistEnabled = started;
+    _safeNotify();
+    return started;
+  }
+
+  Future<void> syncFloatingAssistAppearance() async {
+    if (!_floatingAssistRunning) return;
+    await NativeBridge.updateFloatingAssistAppearance(
+      themeMode: _prefs.themeMode,
+      themeAccent: _prefs.themeAccent,
+      modelLabel: currentModelLabel,
+    );
   }
 
   Future<void> _handleIncomingShare(SharedContent content) async {
@@ -951,6 +1116,7 @@ class ChatProvider extends ChangeNotifier {
   // ── Profile Switching ───────────────────────────────────────────
 
   void notifyProfilesChanged() {
+    unawaited(syncFloatingAssistAppearance());
     _safeNotify();
   }
 
@@ -966,6 +1132,7 @@ class ChatProvider extends ChangeNotifier {
       session.codexThreadId = null;
       await _storage.saveSession(session);
     }
+    unawaited(syncFloatingAssistAppearance());
     _safeNotify();
   }
 
@@ -1007,6 +1174,7 @@ class ChatProvider extends ChangeNotifier {
       session.codexThreadId = null;
       await _storage.saveSession(session);
     }
+    unawaited(syncFloatingAssistAppearance());
     _safeNotify();
   }
 
@@ -3513,6 +3681,8 @@ class ChatProvider extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    unawaited(_floatingCoordinator?.dispose() ?? Future<void>.value());
+    _floatingCoordinator = null;
     _speakingTimer?.cancel();
     _speakingTimer = null;
     _scheduleTicker?.cancel();

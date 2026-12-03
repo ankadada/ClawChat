@@ -146,8 +146,11 @@ class MainActivity : FlutterActivity() {
     private var pendingNavigateToSessionId: String? = null
     private var pendingDueScheduleTrigger: Boolean = false
     private var pendingShareIntent: Map<String, Any?>? = null
+    private var pendingFloatingPayload: Map<String, Any?>? = null
     private var shareCallbackChannel: MethodChannel? = null
     private val agentCallbackOwners =
+        IdentityHashMap<FlutterEngine, Pair<MethodChannel, Long>>()
+    private val floatingCallbackOwners =
         IdentityHashMap<FlutterEngine, Pair<MethodChannel, Long>>()
     private var mediaPlayer: MediaPlayer? = null
     private var mediaPlaybackPath: String? = null
@@ -2417,6 +2420,78 @@ class MainActivity : FlutterActivity() {
                     result.success(pendingShareIntent)
                     pendingShareIntent = null
                 }
+                "hasOverlayPermission" -> {
+                    result.success(FloatingAssistService.hasOverlayPermission(applicationContext))
+                }
+                "openOverlayPermissionSettings" -> {
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        ).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        try {
+                            startActivity(intent)
+                        } catch (_: Exception) {
+                            val fallback = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            startActivity(fallback)
+                        }
+                        result.success(true)
+                    } catch (e: Exception) {
+                        result.error("OVERLAY_SETTINGS_ERROR", e.message, null)
+                    }
+                }
+                "startFloatingAssist" -> {
+                    val themeMode = call.argument<String>("themeMode") ?: "system"
+                    val themeAccent = call.argument<String>("themeAccent") ?: "mist_blue"
+                    val modelLabel = call.argument<String>("modelLabel") ?: ""
+                    val started = FloatingAssistService.start(
+                        applicationContext,
+                        themeMode = themeMode,
+                        themeAccent = themeAccent,
+                        modelLabel = modelLabel,
+                    )
+                    if (started) {
+                        FloatingAssistService.setHostAppForeground(activityResumed)
+                    }
+                    result.success(started)
+                }
+                "stopFloatingAssist" -> {
+                    FloatingAssistService.stop(applicationContext)
+                    result.success(true)
+                }
+                "isFloatingAssistRunning" -> {
+                    result.success(FloatingAssistService.isRunning())
+                }
+                "updateFloatingAssistAppearance" -> {
+                    FloatingAssistService.updateAppearance(
+                        themeMode = call.argument<String>("themeMode"),
+                        themeAccent = call.argument<String>("themeAccent"),
+                        modelLabel = call.argument<String>("modelLabel"),
+                    )
+                    result.success(true)
+                }
+                "pushFloatingAssistEvent" -> {
+                    val requestId = call.argument<String>("requestId") ?: ""
+                    val type = call.argument<String>("type") ?: ""
+                    val text = call.argument<String>("text") ?: ""
+                    val modelLabel = call.argument<String>("modelLabel")
+                    result.success(
+                        FloatingAssistService.pushStreamEvent(
+                            requestId = requestId,
+                            type = type,
+                            text = text,
+                            modelLabel = modelLabel,
+                        )
+                    )
+                }
+                "consumePendingFloatingPayload" -> {
+                    result.success(pendingFloatingPayload)
+                    pendingFloatingPayload = null
+                }
                 else -> result.notImplemented()
             }
         }
@@ -2428,12 +2503,22 @@ class MainActivity : FlutterActivity() {
         detachAgentCallbackChannel(flutterEngine)
         val callbackGeneration = AgentTaskService.attachCallbackChannel(callbackChannel)
         agentCallbackOwners[flutterEngine] = callbackChannel to callbackGeneration
+
+        val floatingChannel = MethodChannel(
+            flutterEngine.dartExecutor.binaryMessenger,
+            FLOATING_CALLBACK_CHANNEL
+        )
+        detachFloatingCallbackChannel(flutterEngine)
+        val floatingGeneration = FloatingAssistService.attachCallbackChannel(floatingChannel)
+        floatingCallbackOwners[flutterEngine] = floatingChannel to floatingGeneration
+
         createNotificationChannel()
         createAgentCompleteNotificationChannel()
         requestNotificationPermission()
         handleNavigateToSession(intent)
         handleDueScheduleIntent(intent)
         handleShareIntent(intent)
+        handleFloatingPendingIntent(intent)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
@@ -2448,6 +2533,7 @@ class MainActivity : FlutterActivity() {
         McpStdioRegistry.closeEpoch("engine_detached")
         processManager.sweepStaleMcpLaunchScripts()
         detachAgentCallbackChannel(flutterEngine)
+        detachFloatingCallbackChannel(flutterEngine)
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -2456,22 +2542,51 @@ class MainActivity : FlutterActivity() {
         AgentTaskService.detachCallbackChannel(owner.first, owner.second)
     }
 
+    private fun detachFloatingCallbackChannel(flutterEngine: FlutterEngine) {
+        val owner = floatingCallbackOwners.remove(flutterEngine) ?: return
+        FloatingAssistService.detachCallbackChannel(owner.first, owner.second)
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         handleNavigateToSession(intent)
         handleDueScheduleIntent(intent)
         handleShareIntent(intent)
+        handleFloatingPendingIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        FloatingAssistService.setHostAppForeground(true)
     }
 
     override fun onPause() {
         activityResumed = false
+        FloatingAssistService.setHostAppForeground(false)
         super.onPause()
+    }
+
+    @Suppress("DEPRECATION", "UNCHECKED_CAST")
+    private fun handleFloatingPendingIntent(intent: Intent?) {
+        if (intent == null || intent.getBooleanExtra(FLOATING_CONSUMED_EXTRA, false)) return
+        val raw = intent.getSerializableExtra(
+            FloatingAssistService.EXTRA_FLOATING_PENDING_PAYLOAD
+        ) as? Map<*, *> ?: return
+        intent.putExtra(FLOATING_CONSUMED_EXTRA, true)
+        val payload = HashMap<String, Any?>()
+        for ((k, v) in raw) {
+            if (k is String) payload[k] = v
+        }
+        pendingFloatingPayload = payload
+        val channel = floatingCallbackOwners.values.firstOrNull()?.first ?: return
+        safeRunOnUiThread {
+            try {
+                channel.invokeMethod("onFloatingPendingPayload", payload)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun handleShareIntent(intent: Intent?) {
@@ -3115,6 +3230,8 @@ class MainActivity : FlutterActivity() {
         const val MAX_TOOL_RESULT_IMAGE_BYTES = 2L * 1024L * 1024L
         const val AGENT_CALLBACK_CHANNEL = "com.anka.clawbot/native/agent_callbacks"
         const val SHARE_CALLBACK_CHANNEL = "com.anka.clawbot/native/share_callbacks"
+        const val FLOATING_CALLBACK_CHANNEL = "com.anka.clawbot/native/floating_callbacks"
+        const val FLOATING_CONSUMED_EXTRA = "com.anka.clawbot.FLOATING_CONSUMED"
         const val AGENT_COMPLETE_CHANNEL_ID = NotificationChannelSpec.COMPLETION_ID
         const val NOTIFICATION_PERMISSION_REQUEST = 1001
         const val STORAGE_PERMISSION_REQUEST = 1003

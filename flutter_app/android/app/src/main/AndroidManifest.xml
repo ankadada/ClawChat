@@ -88,6 +88,15 @@
         </service>
 
         <service
+            android:name=".FloatingAssistService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse" >
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Hosts the opt-in floating assist overlay ball that lets users invoke on-demand screen summary, translation, or AI Q&amp;A over other apps." />
+        </service>
+
+        <service
             android:name=".CommandCleanupJobService"
             android:permission="android.permission.BIND_JOB_SERVICE"
             android:exported="true" />

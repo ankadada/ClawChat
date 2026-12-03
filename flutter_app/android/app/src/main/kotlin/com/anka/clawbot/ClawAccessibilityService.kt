@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.Bundle
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -86,6 +87,11 @@ class ClawAccessibilityService : AccessibilityService() {
                 "scroll" -> performScroll(params)
                 "swipe" -> performSwipe(params)
                 "global" -> performGlobal(params)
+                "capture_text" -> captureVisibleScreenText(
+                    excludePackage = params["excludePackage"]?.toString() ?: packageName,
+                    maxChars = (params["maxChars"] as? Number)?.toInt()
+                        ?: FloatingAssistLogic.MAX_SCREEN_TEXT_CHARS,
+                )
                 else -> mapOf("ok" to false, "error" to "Unknown android_ui action: $action")
             }
         } catch (e: Exception) {
@@ -121,6 +127,122 @@ class ClawAccessibilityService : AccessibilityService() {
             )
         } finally {
             root.recycle()
+        }
+    }
+
+    /**
+     * On-demand read-only visible text capture for the Floating Assist Ball.
+     * Prefers the topmost non-ClawChat application window so reading still
+     * works while our own floating overlay panel is open, and strictly skips
+     * password fields and sensitive payment/banking apps.
+     */
+    fun captureVisibleScreenText(
+        excludePackage: String = packageName,
+        maxChars: Int = FloatingAssistLogic.MAX_SCREEN_TEXT_CHARS,
+    ): Map<String, Any?> {
+        val targetRoot = resolveTargetApplicationRoot(excludePackage)
+            ?: return mapOf(
+                "ok" to false,
+                "error" to "当前屏幕没有可读取的应用内容",
+            )
+        try {
+            val pkg = targetRoot.packageName?.toString().orEmpty()
+            if (FloatingAssistLogic.isSensitivePackage(pkg)) {
+                return mapOf(
+                    "ok" to false,
+                    "blocked" to true,
+                    "packageName" to pkg,
+                    "error" to "为保护隐私，支付与银行类应用不支持识屏读取",
+                )
+            }
+            val collected = ArrayList<FloatingAssistLogic.ScreenTextItem>(64)
+            collectVisibleTextItems(targetRoot, collected, depth = 0)
+            val text = FloatingAssistLogic.extractVisibleScreenText(
+                collected,
+                maxChars = maxChars.coerceIn(200, 8000),
+            )
+            if (text.isBlank()) {
+                return mapOf(
+                    "ok" to false,
+                    "packageName" to pkg,
+                    "error" to "未在当前页面读取到文字内容（图片或画布类界面可能不支持无障碍读字）",
+                )
+            }
+            return mapOf(
+                "ok" to true,
+                "packageName" to pkg,
+                "text" to text,
+                "charCount" to text.length,
+            )
+        } finally {
+            targetRoot.recycle()
+        }
+    }
+
+    private fun resolveTargetApplicationRoot(excludePackage: String): AccessibilityNodeInfo? {
+        val excluded = excludePackage.trim()
+        try {
+            val allWindows = windows
+            if (!allWindows.isNullOrEmpty()) {
+                val appWindows = allWindows
+                    .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                    .sortedByDescending { it.layer }
+                for (win in appWindows) {
+                    val root = win.root ?: continue
+                    val pkg = root.packageName?.toString().orEmpty()
+                    if (pkg.isNotEmpty() && pkg != excluded) {
+                        return root
+                    }
+                    root.recycle()
+                }
+            }
+        } catch (_: Exception) {
+            // Fall through to rootInActiveWindow if interactive windows are unavailable.
+        }
+        val active = rootInActiveWindow ?: return null
+        val activePkg = active.packageName?.toString().orEmpty()
+        if (activePkg == excluded) {
+            active.recycle()
+            return null
+        }
+        return active
+    }
+
+    private fun collectVisibleTextItems(
+        node: AccessibilityNodeInfo,
+        out: MutableList<FloatingAssistLogic.ScreenTextItem>,
+        depth: Int,
+    ) {
+        if (depth > MAX_CAPTURE_DEPTH || out.size >= MAX_CAPTURE_ITEMS) return
+        if (!node.isVisibleToUser || node.isPassword) return
+
+        val rawText = node.text?.toString()?.trim().orEmpty()
+        val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+        val chosen = if (rawText.isNotEmpty()) rawText else rawDesc
+        if (chosen.isNotEmpty()) {
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            if (!bounds.isEmpty) {
+                out.add(
+                    FloatingAssistLogic.ScreenTextItem(
+                        text = chosen.take(600),
+                        top = bounds.top,
+                        visible = true,
+                        isPassword = false,
+                    ),
+                )
+            }
+        }
+
+        val count = node.childCount
+        for (i in 0 until count) {
+            if (out.size >= MAX_CAPTURE_ITEMS) break
+            val child = node.getChild(i) ?: continue
+            try {
+                collectVisibleTextItems(child, out, depth + 1)
+            } finally {
+                child.recycle()
+            }
         }
     }
 
@@ -409,10 +531,32 @@ class ClawAccessibilityService : AccessibilityService() {
     companion object {
         const val MAX_TREE_DEPTH = 24
         const val MAX_SNAPSHOT_NODES = 120
+        const val MAX_CAPTURE_DEPTH = 28
+        const val MAX_CAPTURE_ITEMS = 280
 
         private val instanceRef = AtomicReference<ClawAccessibilityService?>(null)
 
         fun isRunning(): Boolean = instanceRef.get() != null
+
+        fun captureScreenTextForFloating(
+            excludePackage: String = "com.anka.clawbot",
+            maxChars: Int = FloatingAssistLogic.MAX_SCREEN_TEXT_CHARS,
+        ): Map<String, Any?> {
+            val svc = instanceRef.get()
+                ?: return mapOf(
+                    "ok" to false,
+                    "needsAccessibility" to true,
+                    "error" to "请先在系统无障碍中开启「ClawChat」以使用识屏和翻译",
+                )
+            return try {
+                svc.captureVisibleScreenText(
+                    excludePackage = excludePackage,
+                    maxChars = maxChars,
+                )
+            } catch (e: Exception) {
+                mapOf("ok" to false, "error" to (e.message ?: "识屏读取失败"))
+            }
+        }
 
         fun dispatch(action: String, params: Map<String, Any?>): Map<String, Any?> {
             val svc = instanceRef.get()

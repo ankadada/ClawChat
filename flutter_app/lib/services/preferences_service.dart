@@ -94,6 +94,7 @@ class PreferencesService {
   static const _keyNotifyOnComplete = 'notify_on_complete';
   static const _keyPrivacyMode = 'privacy_mode';
   static const _keyDeveloperMode = 'developer_mode';
+  static const _keyFloatingAssistEnabled = 'floating_assist_enabled';
   static const _keyAgentIslandEnabled = 'agent_island_enabled';
   static const _keyAgentMaxIterations = 'agent_max_iterations';
   static const _keyMaxConcurrentAgents = 'max_concurrent_agents';
@@ -1182,6 +1183,11 @@ class PreferencesService {
   bool get developerMode =>
       _initialized ? (_prefs.getBool(_keyDeveloperMode) ?? false) : false;
   set developerMode(bool v) => _prefs.setBool(_keyDeveloperMode, v);
+
+  bool get floatingAssistEnabled =>
+      _initialized ? (_prefs.getBool(_keyFloatingAssistEnabled) ?? false) : false;
+  set floatingAssistEnabled(bool v) =>
+      _prefs.setBool(_keyFloatingAssistEnabled, v);
 
   /// I6: the Dynamic Island / floating overlay is opt-in developer tooling.
   /// Off by default so a normal install and the first agent run never ask for

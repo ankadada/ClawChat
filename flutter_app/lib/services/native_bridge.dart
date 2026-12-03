@@ -9,6 +9,7 @@ import '../constants.dart';
 import '../models/workspace_import_receipt.dart';
 import 'attachment_budget.dart';
 import 'bounded_file_reader.dart';
+import 'floating_assist_service.dart';
 import 'shared_content.dart';
 
 typedef HostFileImportBroker = Future<Map<String, dynamic>> Function(
@@ -52,6 +53,8 @@ class NativeBridge {
       MethodChannel('${AppConstants.channelName}/agent_callbacks');
   static const _shareCallbackChannel =
       MethodChannel('${AppConstants.channelName}/share_callbacks');
+  static const _floatingCallbackChannel =
+      MethodChannel('${AppConstants.channelName}/floating_callbacks');
   static void Function({String? sessionId})? _agentStopRequestedHandler;
   static Future<bool> Function({
     required String sessionId,
@@ -66,8 +69,17 @@ class NativeBridge {
   static void Function(String sessionId)? _navigateToSessionHandler;
   static void Function()? _scheduledTasksDueHandler;
   static Future<void> Function(SharedContent content)? _shareIntentHandler;
+  static Future<void> Function(FloatingAssistRequest request)?
+      _floatingRequestHandler;
+  static Future<void> Function(String requestId)? _floatingCancelHandler;
+  static Future<void> Function(FloatingAssistHandoff handoff)?
+      _floatingHandoffHandler;
+  static VoidCallback? _floatingStoppedByUserHandler;
+  static Future<void> Function(Map<String, dynamic> payload)?
+      _floatingPendingPayloadHandler;
   static bool _agentCallbackInitialized = false;
   static bool _nativeCallbackInitialized = false;
+  static bool _floatingCallbackInitialized = false;
   static Stream<List<int>> Function(String path)? _importReadStreamForTesting;
   static BoundedFileIdentityProbe? _importIdentityProbeForTesting;
   static HostFileImportBroker? _hostFileImportBrokerForTesting;
@@ -1621,6 +1633,198 @@ class NativeBridge {
     RootfsBoundedReadBroker broker,
   ) {
     _rootfsBoundedReadBrokerForTesting = broker;
+  }
+
+  static void setFloatingAssistHandlers({
+    Future<void> Function(FloatingAssistRequest request)? onRequest,
+    Future<void> Function(String requestId)? onCancel,
+    Future<void> Function(FloatingAssistHandoff handoff)? onHandoff,
+    VoidCallback? onStoppedByUser,
+    Future<void> Function(Map<String, dynamic> payload)? onPendingPayload,
+  }) {
+    _floatingRequestHandler = onRequest;
+    _floatingCancelHandler = onCancel;
+    _floatingHandoffHandler = onHandoff;
+    _floatingStoppedByUserHandler = onStoppedByUser;
+    _floatingPendingPayloadHandler = onPendingPayload;
+    final hasAny = onRequest != null ||
+        onCancel != null ||
+        onHandoff != null ||
+        onStoppedByUser != null ||
+        onPendingPayload != null;
+    if (!hasAny) return;
+    _ensureFloatingCallbackHandler();
+    if (onPendingPayload != null) {
+      consumePendingFloatingPayload().then((payload) {
+        if (payload != null && payload.isNotEmpty) {
+          _floatingPendingPayloadHandler?.call(payload);
+        }
+      }).catchError((_) => null);
+    }
+  }
+
+  static void _ensureFloatingCallbackHandler() {
+    if (_floatingCallbackInitialized) return;
+    _floatingCallbackInitialized = true;
+    _floatingCallbackChannel.setMethodCallHandler((call) async {
+      switch (call.method) {
+        case 'onFloatingRequest':
+          if (call.arguments is Map) {
+            final req = FloatingAssistRequest.fromNative(call.arguments as Map);
+            final handler = _floatingRequestHandler;
+            if (handler != null) {
+              handler(req).catchError((_) {});
+            }
+            return true;
+          }
+          return false;
+        case 'onFloatingCancel':
+          final reqId = call.arguments is Map
+              ? (call.arguments as Map)['requestId']?.toString() ?? ''
+              : '';
+          if (reqId.isNotEmpty) {
+            await _floatingCancelHandler?.call(reqId);
+          }
+          return true;
+        case 'onFloatingHandoff':
+          if (call.arguments is Map) {
+            final handoff =
+                FloatingAssistHandoff.fromNative(call.arguments as Map);
+            await _floatingHandoffHandler?.call(handoff);
+            return true;
+          }
+          return false;
+        case 'onFloatingStoppedByUser':
+          _floatingStoppedByUserHandler?.call();
+          return true;
+        case 'onFloatingPendingPayload':
+          if (call.arguments is Map) {
+            final map = Map<String, dynamic>.from(call.arguments as Map);
+            await _floatingPendingPayloadHandler?.call(map);
+            return true;
+          }
+          return false;
+        default:
+          return null;
+      }
+    });
+  }
+
+  @visibleForTesting
+  static void resetFloatingAssistHandlersForTesting() {
+    _floatingRequestHandler = null;
+    _floatingCancelHandler = null;
+    _floatingHandoffHandler = null;
+    _floatingStoppedByUserHandler = null;
+    _floatingPendingPayloadHandler = null;
+    if (_floatingCallbackInitialized) {
+      _floatingCallbackChannel.setMethodCallHandler(null);
+      _floatingCallbackInitialized = false;
+    }
+  }
+
+  // ── System Floating Assist Ball ────────────────────────────────
+
+  static Future<bool> hasOverlayPermission() async {
+    try {
+      return await _channel.invokeMethod<bool>('hasOverlayPermission') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> openOverlayPermissionSettings() async {
+    try {
+      return await _channel
+              .invokeMethod<bool>('openOverlayPermissionSettings') ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> startFloatingAssist({
+    required String themeMode,
+    required String themeAccent,
+    required String modelLabel,
+  }) async {
+    try {
+      return await _channel.invokeMethod<bool>('startFloatingAssist', {
+            'themeMode': themeMode,
+            'themeAccent': themeAccent,
+            'modelLabel': modelLabel,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> stopFloatingAssist() async {
+    try {
+      return await _channel.invokeMethod<bool>('stopFloatingAssist') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> isFloatingAssistRunning() async {
+    try {
+      return await _channel.invokeMethod<bool>('isFloatingAssistRunning') ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> updateFloatingAssistAppearance({
+    String? themeMode,
+    String? themeAccent,
+    String? modelLabel,
+  }) async {
+    try {
+      return await _channel
+              .invokeMethod<bool>('updateFloatingAssistAppearance', {
+            if (themeMode != null) 'themeMode': themeMode,
+            if (themeAccent != null) 'themeAccent': themeAccent,
+            if (modelLabel != null) 'modelLabel': modelLabel,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<bool> pushFloatingAssistEvent({
+    required String requestId,
+    required String type,
+    required String text,
+    String? modelLabel,
+  }) async {
+    try {
+      return await _channel.invokeMethod<bool>('pushFloatingAssistEvent', {
+            'requestId': requestId,
+            'type': type,
+            'text': text,
+            if (modelLabel != null) 'modelLabel': modelLabel,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<Map<String, dynamic>?> consumePendingFloatingPayload() async {
+    try {
+      final raw = await _channel
+          .invokeMethod<dynamic>('consumePendingFloatingPayload');
+      if (raw is Map) {
+        return Map<String, dynamic>.from(raw);
+      }
+      return null;
+    } catch (_) {
+      return null;
+    }
   }
 
   @visibleForTesting

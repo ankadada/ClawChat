@@ -1,0 +1,508 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:clawchat/constants.dart';
+import 'package:clawchat/models/provider_profile.dart';
+import 'package:clawchat/providers/chat_provider.dart';
+import 'package:clawchat/screens/chat_sessions_screen.dart';
+import 'package:clawchat/screens/settings_subpages.dart';
+import 'package:clawchat/services/browser_service.dart';
+import 'package:clawchat/services/codex_cli_service.dart';
+import 'package:clawchat/services/draft_store.dart';
+import 'package:clawchat/services/floating_assist_service.dart';
+import 'package:clawchat/services/llm_service.dart';
+import 'package:clawchat/services/native_bridge.dart';
+import 'package:clawchat/services/preferences_service.dart';
+import 'package:clawchat/services/skill_service.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _MemDraftStorage implements DraftProtectedStorage {
+  String? _val;
+
+  @override
+  Future<String?> read(String key) async => _val;
+
+  @override
+  Future<void> write(String key, String value) async => _val = value;
+
+  @override
+  Future<void> delete(String key) async => _val = null;
+}
+
+class _FakeStreamLlm extends LlmService {
+  _FakeStreamLlm(super.config, this.streamFactory);
+
+  final Stream<StreamEvent> Function() streamFactory;
+
+  @override
+  Stream<StreamEvent> chatStream({
+    required String system,
+    required List<Map<String, dynamic>> messages,
+    required List<ToolDefinition> tools,
+  }) =>
+      streamFactory();
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  const nativeChannel = MethodChannel(AppConstants.channelName);
+  const secureStorageChannel =
+      MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+  const pathProviderChannel = MethodChannel('plugins.flutter.io/path_provider');
+
+  late Directory tempDir;
+
+  setUp(() async {
+    SharedPreferences.setMockInitialValues({});
+    PreferencesService.resetForTesting();
+    NativeBridge.resetFloatingAssistHandlersForTesting();
+    tempDir = await Directory.systemTemp.createTemp('clawchat_floating_test_');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      pathProviderChannel,
+      (_) async => tempDir.path,
+    );
+    messenger.setMockMethodCallHandler(secureStorageChannel, (_) async => null);
+  });
+
+  tearDown(() {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(nativeChannel, null);
+    messenger.setMockMethodCallHandler(secureStorageChannel, null);
+    messenger.setMockMethodCallHandler(pathProviderChannel, null);
+    NativeBridge.resetFloatingAssistHandlersForTesting();
+    PreferencesService.resetForTesting();
+    if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+  });
+
+  group('FloatingAssistPromptBuilder', () {
+    test('wraps untrusted third-party screen text with boundaries and clips long text', () {
+      final huge = 'A' * 5000;
+      final req = FloatingAssistRequest(
+        requestId: 'r1',
+        mode: FloatingAssistMode.summarize,
+        prompt: '',
+        screenText: huge,
+        packageName: 'com.tencent.mm',
+        includeScreen: true,
+      );
+      final sys = FloatingAssistPromptBuilder.systemPrompt(req.mode);
+      expect(sys, contains('<screen_content>'));
+      expect(sys, contains('不可信原始素材'));
+
+      final msg = FloatingAssistPromptBuilder.buildUserMessage(req);
+      expect(msg, contains('<screen_content source="com.tencent.mm">'));
+      expect(msg, contains('</screen_content>'));
+      expect(
+        FloatingAssistPromptBuilder.clipScreenText(huge).length,
+        FloatingAssistPromptBuilder.maxScreenContextChars,
+      );
+    });
+
+    test('ask mode includes screen text only when includeScreen is true', () {
+      const reqWithout = FloatingAssistRequest(
+        requestId: 'r2',
+        mode: FloatingAssistMode.ask,
+        prompt: '明天北京天气如何',
+        screenText: '页面正文',
+        packageName: 'com.android.chrome',
+        includeScreen: false,
+      );
+      expect(
+        FloatingAssistPromptBuilder.buildUserMessage(reqWithout),
+        '明天北京天气如何',
+      );
+
+      const reqWith = FloatingAssistRequest(
+        requestId: 'r3',
+        mode: FloatingAssistMode.ask,
+        prompt: '解释一下这段话',
+        screenText: '页面正文',
+        packageName: 'com.android.chrome',
+        includeScreen: true,
+      );
+      final msg = FloatingAssistPromptBuilder.buildUserMessage(reqWith);
+      expect(msg, contains('解释一下这段话'));
+      expect(msg, contains('<screen_content source="com.android.chrome">'));
+      expect(msg, contains('页面正文'));
+    });
+
+    test('buildHandoffTitle and buildHandoffUserMessage format cleanly', () {
+      const handoff = FloatingAssistHandoff(
+        mode: FloatingAssistMode.translate,
+        prompt: '',
+        screenText: 'Hello world from browser',
+        packageName: 'com.android.chrome',
+        responseText: '来自浏览器的你好世界',
+      );
+      expect(FloatingAssistPromptBuilder.buildHandoffTitle(handoff), '悬浮屏幕翻译');
+      final userMsg = FloatingAssistPromptBuilder.buildHandoffUserMessage(handoff);
+      expect(userMsg, contains('【悬浮屏幕翻译】'));
+      expect(userMsg, contains('com.android.chrome'));
+      expect(userMsg, contains('Hello world from browser'));
+    });
+  });
+
+  group('FloatingAssistCoordinator', () {
+    ProviderProfile testProfile({String apiKey = 'sk-test'}) => ProviderProfile(
+          id: 'p1',
+          name: 'Test',
+          apiFormat: ProviderProfile.openaiFormat,
+          apiKey: apiKey,
+          baseUrl: 'https://api.example.com/v1',
+          model: 'gpt-5.4',
+          maxTokens: 4096,
+          thinkingBudget: 0,
+          temperature: 0.7,
+        );
+
+    test('streams first token immediately, handles StreamReset, and emits done', () async {
+      final events = <(String, String, String)>[];
+      final coordinator = FloatingAssistCoordinator(
+        profileProvider: testProfile,
+        baseUrlResolver: (p) => p.baseUrl,
+        modelResolver: (p) => p.model,
+        apiFormatResolver: (_) => ApiFormat.openai,
+        envVarsProvider: () => const {},
+        workspaceRootProvider: () => '/root/workspace',
+        llmFactory: (cfg) => _FakeStreamLlm(
+          cfg,
+          () => Stream<StreamEvent>.fromIterable([
+            TextDelta('临时草稿'),
+            const StreamReset(),
+            TextDelta('核心'),
+            TextDelta('总结：一切正常'),
+          ]),
+        ),
+        codexFactory: CodexCliRunner.new,
+        pushEvent: ({
+          required String requestId,
+          required String type,
+          required String text,
+          String? modelLabel,
+        }) async {
+          events.add((requestId, type, text));
+          return true;
+        },
+        flushInterval: const Duration(milliseconds: 5),
+      );
+
+      await coordinator.handleRequest(
+        const FloatingAssistRequest(
+          requestId: 'req-1',
+          mode: FloatingAssistMode.summarize,
+          prompt: '',
+          screenText: '测试页面正文',
+          packageName: 'com.example.app',
+          includeScreen: true,
+        ),
+      );
+
+      expect(events.any((e) => e.$2 == 'delta'), isTrue);
+      expect(events.last, ('req-1', 'done', '核心总结：一切正常'));
+      await coordinator.dispose();
+    });
+
+    test('emits actionable error when API key is missing', () async {
+      final events = <(String, String, String)>[];
+      final coordinator = FloatingAssistCoordinator(
+        profileProvider: () => testProfile(apiKey: ''),
+        baseUrlResolver: (p) => p.baseUrl,
+        modelResolver: (p) => p.model,
+        apiFormatResolver: (_) => ApiFormat.openai,
+        envVarsProvider: () => const {},
+        workspaceRootProvider: () => '/root/workspace',
+        llmFactory: (cfg) => _FakeStreamLlm(cfg, () => const Stream.empty()),
+        codexFactory: CodexCliRunner.new,
+        pushEvent: ({
+          required String requestId,
+          required String type,
+          required String text,
+          String? modelLabel,
+        }) async {
+          events.add((requestId, type, text));
+          return true;
+        },
+      );
+
+      await coordinator.handleRequest(
+        const FloatingAssistRequest(
+          requestId: 'req-no-key',
+          mode: FloatingAssistMode.ask,
+          prompt: '你好',
+          screenText: '',
+          packageName: '',
+          includeScreen: false,
+        ),
+      );
+
+      expect(events, hasLength(1));
+      expect(events.single.$2, 'error');
+      expect(events.single.$3, contains('API Key'));
+      await coordinator.dispose();
+    });
+
+    test('cancelRequest stops active stream and suppresses subsequent chunks', () async {
+      final controller = StreamController<StreamEvent>();
+      final events = <(String, String, String)>[];
+      final coordinator = FloatingAssistCoordinator(
+        profileProvider: testProfile,
+        baseUrlResolver: (p) => p.baseUrl,
+        modelResolver: (p) => p.model,
+        apiFormatResolver: (_) => ApiFormat.openai,
+        envVarsProvider: () => const {},
+        workspaceRootProvider: () => '/root/workspace',
+        llmFactory: (cfg) => _FakeStreamLlm(cfg, () => controller.stream),
+        codexFactory: CodexCliRunner.new,
+        pushEvent: ({
+          required String requestId,
+          required String type,
+          required String text,
+          String? modelLabel,
+        }) async {
+          events.add((requestId, type, text));
+          return true;
+        },
+      );
+
+      final future = coordinator.handleRequest(
+        const FloatingAssistRequest(
+          requestId: 'req-cancel',
+          mode: FloatingAssistMode.ask,
+          prompt: '长回答',
+          screenText: '',
+          packageName: '',
+          includeScreen: false,
+        ),
+      );
+
+      controller.add(TextDelta('前半段'));
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+      await coordinator.cancelRequest('req-cancel');
+      expect(coordinator.activeRequestId, isNull);
+
+      // Adding more chunks after cancel must not emit events.
+      final countAfterCancel = events.length;
+      if (!controller.isClosed) {
+        controller.add(TextDelta('后半段不应该出现'));
+        await controller.close();
+      }
+      await future.timeout(const Duration(seconds: 1), onTimeout: () {});
+      expect(events.length, countAfterCancel);
+      await coordinator.dispose();
+    });
+  });
+
+  group('ChatProvider & UI integration', () {
+    Future<ChatProvider> buildProvider() async {
+      final provider = ChatProvider(
+        draftStore: DraftStore(storage: _MemDraftStorage()),
+        browserService: BrowserService(),
+        skillService: SkillService(
+          userSkillsDirProvider: () async =>
+              Directory('${tempDir.path}/skills')..createSync(recursive: true),
+          extraScanDirsProvider: () async => const [],
+          assetLoader: (_) async => throw StateError('skip'),
+        ),
+      );
+      await provider.init();
+      return provider;
+    }
+
+    test('handleFloatingAssistHandoff creates and selects a saved session with screen context and reply', () async {
+      final provider = await buildProvider();
+      addTearDown(provider.dispose);
+
+      final session = await provider.handleFloatingAssistHandoff(
+        const FloatingAssistHandoff(
+          mode: FloatingAssistMode.summarize,
+          prompt: '',
+          screenText: '这是一段来自微信文章的会议纪要',
+          packageName: 'com.tencent.mm',
+          responseText: '要点：1) 下周上线 2) 保持低延迟',
+        ),
+      );
+
+      expect(provider.currentSessionId, session.id);
+      expect(session.title, '悬浮识屏总结');
+      expect(session.messages, hasLength(2));
+      expect(session.messages[0].textContent, contains('会议纪要'));
+      expect(session.messages[1].textContent, '要点：1) 下周上线 2) 保持低延迟');
+    });
+
+    testWidgets(
+      'PermissionsSettingsScreen floating ball switch toggles cleanly and opens overlay settings when ungranted at 353dp @ 1.3x',
+      (tester) async {
+        tester.view.physicalSize = const Size(353.3, 820);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        var overlayGranted = false;
+        var floatingRunning = false;
+        var openedOverlaySettings = false;
+
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(nativeChannel, (call) async {
+          switch (call.method) {
+            case 'hasOverlayPermission':
+              return overlayGranted;
+            case 'isFloatingAssistRunning':
+              return floatingRunning;
+            case 'openOverlayPermissionSettings':
+              openedOverlaySettings = true;
+              return true;
+            case 'startFloatingAssist':
+              if (!overlayGranted) return false;
+              floatingRunning = true;
+              return true;
+            case 'stopFloatingAssist':
+              floatingRunning = false;
+              return true;
+            case 'updateFloatingAssistAppearance':
+              return true;
+            case 'isAccessibilityServiceEnabled':
+            case 'isBatteryOptimized':
+              return false;
+            default:
+              return null;
+          }
+        });
+
+        final provider = (await tester.runAsync(buildProvider))!;
+        addTearDown(provider.dispose);
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<ChatProvider>.value(value: provider),
+              ChangeNotifierProvider<BrowserService>.value(
+                value: provider.browserService,
+              ),
+            ],
+            child: MaterialApp(
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context).copyWith(
+                  textScaler: const TextScaler.linear(1.3),
+                ),
+                child: child ?? const SizedBox.shrink(),
+              ),
+              home: const PermissionsSettingsScreen(),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final toggle = find.byKey(const ValueKey('settings-floating-assist-switch'));
+        await tester.scrollUntilVisible(toggle, 250);
+        await tester.ensureVisible(toggle);
+        await tester.pumpAndSettle();
+        expect(toggle, findsOneWidget);
+
+        // 1) Without overlay permission -> opens system overlay settings.
+        await tester.tap(toggle);
+        await tester.pumpAndSettle();
+        expect(openedOverlaySettings, isTrue);
+        expect(provider.isFloatingAssistEnabled, isFalse);
+
+        // 2) Grant overlay permission -> toggling ON starts floating service.
+        overlayGranted = true;
+        await tester.tap(toggle);
+        await tester.pumpAndSettle();
+        expect(floatingRunning, isTrue);
+        expect(provider.isFloatingAssistEnabled, isTrue);
+
+        // 3) Toggling OFF stops floating service cleanly.
+        await tester.tap(toggle);
+        await tester.pumpAndSettle();
+        expect(floatingRunning, isFalse);
+        expect(provider.isFloatingAssistEnabled, isFalse);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'ChatSessionsScreen header renders floating ball quick button cleanly without overflow at 248dp @ 1.3x',
+      (tester) async {
+        tester.view.physicalSize = const Size(353.3, 800);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        var running = false;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(nativeChannel, (call) async {
+          switch (call.method) {
+            case 'hasOverlayPermission':
+              return true;
+            case 'isFloatingAssistRunning':
+              return running;
+            case 'startFloatingAssist':
+              running = true;
+              return true;
+            case 'stopFloatingAssist':
+              running = false;
+              return true;
+            case 'updateFloatingAssistAppearance':
+              return true;
+            default:
+              return null;
+          }
+        });
+
+        final provider = (await tester.runAsync(buildProvider))!;
+        addTearDown(provider.dispose);
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<ChatProvider>.value(value: provider),
+              ChangeNotifierProvider<BrowserService>.value(
+                value: provider.browserService,
+              ),
+            ],
+            child: MaterialApp(
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context).copyWith(
+                  textScaler: const TextScaler.linear(1.3),
+                ),
+                child: child ?? const SizedBox.shrink(),
+              ),
+              home: const Scaffold(
+                body: SizedBox(
+                  width: 248,
+                  child: ChatSessionsScreen(embedded: true),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final btn = find.byKey(const ValueKey('sessions-floating-assist-button'));
+        expect(btn, findsOneWidget);
+        await tester.tap(btn);
+        await tester.pumpAndSettle();
+        expect(running, isTrue);
+        expect(provider.isFloatingAssistEnabled, isTrue);
+
+        await tester.tap(btn);
+        await tester.pumpAndSettle();
+        expect(running, isFalse);
+        expect(provider.isFloatingAssistEnabled, isFalse);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  });
+}

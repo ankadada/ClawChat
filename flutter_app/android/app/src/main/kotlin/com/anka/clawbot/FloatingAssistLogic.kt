@@ -1,0 +1,234 @@
+package com.anka.clawbot
+
+import kotlin.math.roundToInt
+
+/**
+ * Pure geometry, display-change repositioning, and privacy-filtering helpers
+ * for ClawChat's system floating assist ball. Kept free of Android framework
+ * types so every rule can be verified directly by fast JVM unit tests.
+ */
+internal object FloatingAssistLogic {
+    const val PEEK_DELAY_MS = 2000L
+    const val MAX_SCREEN_TEXT_CHARS = 4000
+    const val MAX_PANEL_WIDTH_DP = 420f
+
+    private val SENSITIVE_PACKAGE_EXACT = setOf(
+        "com.eg.android.alipaygphone",
+        "com.unionpay",
+        "com.icbc",
+        "com.chinamworld.main",
+        "com.android.bankabc",
+        "com.chinamworld.bocmbci",
+        "cmb.pb",
+        "com.yitong.mbank.psbc",
+        "com.ecitic.bank.mobile",
+        "com.spdbccc.app",
+        "com.cebbank.mobile.cemb",
+        "com.pingan.paces.ccms",
+        "com.paypal.android.p2pmobile",
+        "com.venmo",
+    )
+
+    private val SENSITIVE_PACKAGE_KEYWORDS = listOf(
+        "bank",
+        "wallet",
+        "alipay",
+        "unionpay",
+        "creditcard",
+        "tenpay",
+        "wechatpay",
+        "payment",
+    )
+
+    data class ScreenTextItem(
+        val text: String,
+        val top: Int,
+        val visible: Boolean = true,
+        val isPassword: Boolean = false,
+    )
+
+    /**
+     * Returns true for banking, wallet, and payment apps where on-demand
+     * screen capture must be blocked to protect financial credentials.
+     */
+    fun isSensitivePackage(packageName: String?): Boolean {
+        val pkg = packageName?.trim()?.lowercase().orEmpty()
+        if (pkg.isEmpty()) return false
+        if (pkg in SENSITIVE_PACKAGE_EXACT) return true
+        return SENSITIVE_PACKAGE_KEYWORDS.any { pkg.contains(it) }
+    }
+
+    /**
+     * Extracts clean, deduplicated, top-to-bottom visible text from screen
+     * nodes while strictly omitting password fields and bounding length.
+     */
+    fun extractVisibleScreenText(
+        items: List<ScreenTextItem>,
+        maxChars: Int = MAX_SCREEN_TEXT_CHARS,
+    ): String {
+        if (items.isEmpty() || maxChars <= 0) return ""
+        val sorted = items
+            .asSequence()
+            .filter { it.visible && !it.isPassword }
+            .map { it.top to normalizeLine(it.text) }
+            .filter { it.second.isNotEmpty() }
+            .sortedBy { it.first }
+            .toList()
+
+        val seen = HashSet<String>(sorted.size)
+        val sb = StringBuilder()
+        for ((_, line) in sorted) {
+            if (!seen.add(line)) continue
+            if (sb.isNotEmpty()) {
+                if (sb.length + 1 >= maxChars) break
+                sb.append('\n')
+            }
+            val remaining = maxChars - sb.length
+            if (remaining <= 0) break
+            if (line.length <= remaining) {
+                sb.append(line)
+            } else {
+                sb.append(line.substring(0, remaining))
+                break
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun normalizeLine(raw: String): String =
+        raw.replace(Regex("[\\r\\t]+"), " ")
+            .replace(Regex("\\s*\\n\\s*"), " ")
+            .replace(Regex(" {2,}"), " ")
+            .trim()
+
+    /** True when the ball's horizontal center is closer to the left edge. */
+    fun dockLeft(x: Int, ballSize: Int, screenW: Int): Boolean =
+        x + ballSize / 2 < screenW / 2
+
+    /** Horizontal resting X coordinate (full margin or half-hidden edge peek). */
+    fun edgeX(
+        left: Boolean,
+        ballSize: Int,
+        screenW: Int,
+        margin: Int,
+        peek: Boolean,
+    ): Int = if (left) {
+        if (peek) -(ballSize / 2) else margin
+    } else {
+        if (peek) screenW - (ballSize / 2) else (screenW - ballSize - margin).coerceAtLeast(0)
+    }
+
+    /** Clamps vertical Y coordinate inside safe top/bottom insets. */
+    fun clampY(
+        y: Int,
+        ballSize: Int,
+        screenH: Int,
+        topInset: Int,
+        bottomInset: Int,
+    ): Int {
+        val minY = topInset.coerceAtLeast(0)
+        val maxY = (screenH - ballSize - bottomInset).coerceAtLeast(minY)
+        return y.coerceIn(minY, maxY)
+    }
+
+    /**
+     * Repositions the floating ball cleanly across foldable outer/inner screen
+     * switches and orientation changes while preserving edge side and relative
+     * vertical position.
+     */
+    fun repositionForDisplayChange(
+        oldY: Int,
+        oldScreenH: Int,
+        newScreenW: Int,
+        newScreenH: Int,
+        dockedLeft: Boolean,
+        ballSize: Int,
+        margin: Int,
+        topInset: Int,
+        bottomInset: Int,
+        peek: Boolean,
+    ): Pair<Int, Int> {
+        val safeOldH = oldScreenH.coerceAtLeast(1)
+        val ratio = (oldY.toFloat() / safeOldH.toFloat()).coerceIn(0f, 1f)
+        val targetX = edgeX(
+            left = dockedLeft,
+            ballSize = ballSize,
+            screenW = newScreenW,
+            margin = margin,
+            peek = peek,
+        )
+        val targetY = clampY(
+            y = (ratio * newScreenH).roundToInt(),
+            ballSize = ballSize,
+            screenH = newScreenH,
+            topInset = topInset,
+            bottomInset = bottomInset,
+        )
+        return targetX to targetY
+    }
+
+    /** True when the dragged ball center is inside the bottom dismiss circle. */
+    fun isInDismissZone(
+        ballCenterX: Float,
+        ballCenterY: Float,
+        dismissCenterX: Float,
+        dismissCenterY: Float,
+        radius: Float,
+    ): Boolean {
+        val dx = ballCenterX - dismissCenterX
+        val dy = ballCenterY - dismissCenterY
+        return dx * dx + dy * dy <= radius * radius
+    }
+
+    /**
+     * Places the compact quick-action menu right beside the floating ball and
+     * clamps it cleanly inside screen safe bounds.
+     */
+    fun computeMenuPosition(
+        ballX: Int,
+        ballY: Int,
+        ballSize: Int,
+        menuW: Int,
+        menuH: Int,
+        screenW: Int,
+        screenH: Int,
+        gap: Int,
+        topInset: Int,
+        bottomInset: Int,
+        dockedLeft: Boolean,
+    ): Pair<Int, Int> {
+        val rawX = if (dockedLeft) {
+            ballX.coerceAtLeast(gap) + ballSize + gap
+        } else {
+            ballX.coerceAtMost(screenW - ballSize - gap) - gap - menuW
+        }
+        val maxX = (screenW - menuW - gap).coerceAtLeast(gap)
+        val x = rawX.coerceIn(gap, maxX)
+
+        val minY = (topInset + gap).coerceAtLeast(gap)
+        val maxY = (screenH - menuH - bottomInset - gap).coerceAtLeast(minY)
+        val y = ballY.coerceIn(minY, maxY)
+        return x to y
+    }
+
+    /**
+     * Responsive floating answer panel width: fills narrow phone screens with
+     * balanced margins and caps at 420dp on unfolded foldables / tablets.
+     */
+    fun computePanelWidth(screenW: Int, density: Float): Int {
+        val safeDensity = density.coerceAtLeast(1f)
+        val marginPx = (14f * safeDensity).roundToInt()
+        val maxWidthPx = (MAX_PANEL_WIDTH_DP * safeDensity).roundToInt()
+        val available = (screenW - marginPx * 2).coerceAtLeast(240)
+        return available.coerceAtMost(maxWidthPx)
+    }
+
+    /**
+     * Hide the floating ball while ClawChat itself is in the foreground so it
+     * never obscures ChatScreen controls, unless an overlay panel/menu is active.
+     */
+    fun shouldHideBall(
+        hostAppForeground: Boolean,
+        hasOverlayCardOpen: Boolean,
+    ): Boolean = hostAppForeground && !hasOverlayCardOpen
+}

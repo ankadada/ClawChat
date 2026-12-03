@@ -199,6 +199,12 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
     final injected = widget.chatProviderForTesting;
     _ownsProvider = injected == null;
     _chatProvider = injected ?? ChatProvider();
+    themeNotifier.addListener(_onThemeAppearanceChanged);
+    themeAccentNotifier.addListener(_onThemeAppearanceChanged);
+  }
+
+  void _onThemeAppearanceChanged() {
+    _chatProvider.syncFloatingAssistAppearance();
   }
 
   @override
@@ -206,6 +212,7 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
     switch (state) {
       case AppLifecycleState.resumed:
         _chatProvider.setAppInBackground(false);
+        _chatProvider.refreshFloatingAssistStatus();
         break;
       case AppLifecycleState.paused:
       case AppLifecycleState.hidden:
@@ -219,6 +226,8 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    themeNotifier.removeListener(_onThemeAppearanceChanged);
+    themeAccentNotifier.removeListener(_onThemeAppearanceChanged);
     WidgetsBinding.instance.removeObserver(this);
     if (_ownsProvider) {
       _chatProvider.dispose();
