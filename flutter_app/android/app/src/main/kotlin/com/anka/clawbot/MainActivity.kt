@@ -4,6 +4,7 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Intent
 import android.content.IntentFilter
@@ -2264,12 +2265,54 @@ class MainActivity : FlutterActivity() {
                                 intentPlan.authority,
                                 file
                             )
+                            // Verify the registered UpdateFileProvider can actually resolve and open
+                            // the URI via ContentResolver before handing off to PackageInstaller.
+                            contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                                val afdLength = afd.length
+                                if (afdLength >= 0L && afdLength != expectedSize) {
+                                    throw IllegalStateException(
+                                        "update provider size mismatch ($afdLength != $expectedSize)"
+                                    )
+                                }
+                            } ?: throw IllegalStateException(
+                                "update provider returned null descriptor"
+                            )
                             val installIntent = Intent(Intent.ACTION_VIEW).apply {
                                 setDataAndType(uri, intentPlan.mimeType)
+                                clipData = ClipData.newRawUri("apk", uri)
                                 if (intentPlan.grantReadPermission) {
                                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                 }
                                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            if (intentPlan.grantReadPermission) {
+                                val handlers = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    packageManager.queryIntentActivities(
+                                        installIntent,
+                                        PackageManager.ResolveInfoFlags.of(
+                                            PackageManager.MATCH_DEFAULT_ONLY.toLong()
+                                        )
+                                    )
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    packageManager.queryIntentActivities(
+                                        installIntent,
+                                        PackageManager.MATCH_DEFAULT_ONLY
+                                    )
+                                }
+                                for (info in handlers) {
+                                    val targetPkg = info.activityInfo?.packageName ?: continue
+                                    if (targetPkg == applicationContext.packageName) continue
+                                    try {
+                                        grantUriPermission(
+                                            targetPkg,
+                                            uri,
+                                            Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                        )
+                                    } catch (_: Throwable) {
+                                        // Best-effort; FLAG_GRANT_READ_URI_PERMISSION + ClipData remain active.
+                                    }
+                                }
                             }
                             startActivity(installIntent)
                             result.success(true)

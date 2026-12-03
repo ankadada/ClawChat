@@ -1,10 +1,16 @@
 package com.anka.clawbot
 
+import androidx.core.content.FileProvider
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.w3c.dom.Element
+import java.io.File
+import java.lang.reflect.Modifier
 import java.nio.file.Files
 import java.security.MessageDigest
+import javax.xml.parsers.DocumentBuilderFactory
 
 class VerifiedApkUpdateTest {
     @Test
@@ -59,6 +65,71 @@ class VerifiedApkUpdateTest {
                 sha256(byteArrayOf(1))
             )
         }
+    }
+
+    @Test
+    fun updateFileProviderIsDistinctPublicFileProviderSubclass() {
+        val providerClass = UpdateFileProvider::class.java
+        assertTrue(FileProvider::class.java.isAssignableFrom(providerClass))
+        assertNotEquals(FileProvider::class.java.name, providerClass.name)
+        assertTrue(Modifier.isPublic(providerClass.modifiers))
+        assertTrue(!Modifier.isAbstract(providerClass.modifiers))
+        val ctor = providerClass.getDeclaredConstructor()
+        assertTrue(Modifier.isPublic(ctor.modifiers))
+    }
+
+    @Test
+    fun androidManifestDeclaresUniqueProviderClassesAndValidUpdateProvider() {
+        val manifest = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml"),
+            File("flutter_app/android/app/src/main/AndroidManifest.xml")
+        ).firstOrNull { it.isFile }
+            ?: throw AssertionError("Unable to locate AndroidManifest.xml from ${File(".").absolutePath}")
+
+        val doc = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = true
+        }.newDocumentBuilder().parse(manifest)
+
+        val androidNs = "http://schemas.android.com/apk/res/android"
+        val providers = doc.getElementsByTagName("provider")
+        assertTrue("Expected at least two providers in AndroidManifest.xml", providers.length >= 2)
+
+        val seenClassNames = mutableSetOf<String>()
+        var foundUpdateProvider = false
+
+        for (i in 0 until providers.length) {
+            val el = providers.item(i) as Element
+            val rawName = el.getAttributeNS(androidNs, "name").trim()
+            val normalizedName = if (rawName.startsWith(".")) {
+                "com.anka.clawbot$rawName"
+            } else {
+                rawName
+            }
+            assertTrue(
+                "Duplicate <provider android:name=\"$normalizedName\"> collides in AOSP ProviderMap",
+                seenClassNames.add(normalizedName)
+            )
+
+            val authorities = el.getAttributeNS(androidNs, "authorities").trim()
+            if (authorities == "\${applicationId}.updates") {
+                foundUpdateProvider = true
+                assertEquals(UpdateFileProvider::class.java.name, normalizedName)
+                assertEquals("false", el.getAttributeNS(androidNs, "exported").trim())
+                assertEquals("true", el.getAttributeNS(androidNs, "grantUriPermissions").trim())
+                val metaNodes = el.getElementsByTagName("meta-data")
+                var foundPaths = false
+                for (m in 0 until metaNodes.length) {
+                    val meta = metaNodes.item(m) as Element
+                    if (meta.getAttributeNS(androidNs, "name") == "android.support.FILE_PROVIDER_PATHS") {
+                        assertEquals("@xml/update_paths", meta.getAttributeNS(androidNs, "resource"))
+                        foundPaths = true
+                    }
+                }
+                assertTrue("UpdateFileProvider must declare @xml/update_paths meta-data", foundPaths)
+            }
+        }
+        assertTrue("Expected \${applicationId}.updates provider in AndroidManifest.xml", foundUpdateProvider)
     }
 
     private fun sha256(bytes: ByteArray): String = MessageDigest
