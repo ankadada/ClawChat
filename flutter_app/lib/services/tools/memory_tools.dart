@@ -90,6 +90,9 @@ class MemoryWriteTool extends Tool {
   String get name => 'memory_write';
 
   @override
+  bool get isMutating => true;
+
+  @override
   String get description =>
       'Request adding a durable user memory; writes an audit entry when executed. The app may ask for confirmation depending on the tool approval policy.';
 
@@ -201,6 +204,9 @@ class MemoryWriteTool extends Tool {
 class MemoryDeleteTool extends Tool {
   @override
   String get name => 'memory_delete';
+
+  @override
+  bool get isMutating => true;
 
   @override
   String get description =>

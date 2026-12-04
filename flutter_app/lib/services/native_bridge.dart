@@ -47,7 +47,6 @@ typedef AccessibilityActionBroker = Future<Map<String, dynamic>> Function(
 );
 
 class NativeBridge {
-  static const _backgroundTaskOwnerKind = 'backgroundTask';
   static const _channel = MethodChannel(AppConstants.channelName);
   static const _agentCallbackChannel =
       MethodChannel('${AppConstants.channelName}/agent_callbacks');
@@ -61,11 +60,6 @@ class NativeBridge {
     required String approvalId,
     required bool approved,
   })? _toolApprovalDecisionHandler;
-  static Future<bool> Function({
-    required String taskId,
-    required String sessionId,
-    required String reasonCode,
-  })? _backgroundTaskLeaseInterruptedHandler;
   static void Function(String sessionId)? _navigateToSessionHandler;
   static void Function()? _scheduledTasksDueHandler;
   static Future<void> Function(SharedContent content)? _shareIntentHandler;
@@ -149,17 +143,6 @@ class NativeBridge {
     _ensureAgentCallbackHandler();
   }
 
-  static void setBackgroundTaskLeaseInterruptedHandler(
-    Future<bool> Function({
-      required String taskId,
-      required String sessionId,
-      required String reasonCode,
-    })? handler,
-  ) {
-    _backgroundTaskLeaseInterruptedHandler = handler;
-    _ensureAgentCallbackHandler();
-  }
-
   static void setNavigateToSessionHandler(
     void Function(String sessionId)? handler,
   ) {
@@ -214,27 +197,6 @@ class NativeBridge {
           approvalId: approvalId,
           approved: approved,
         );
-      } else if (call.method == 'onBackgroundTaskLeaseInterrupted') {
-        final args = call.arguments;
-        if (args is! Map) return false;
-        final taskId = args['taskId'] as String?;
-        final sessionId = args['sessionId'] as String?;
-        final reasonCode = args['reasonCode'] as String?;
-        final handler = _backgroundTaskLeaseInterruptedHandler;
-        if (taskId == null ||
-            taskId.isEmpty ||
-            sessionId == null ||
-            sessionId.isEmpty ||
-            reasonCode == null ||
-            reasonCode.isEmpty ||
-            handler == null) {
-          return false;
-        }
-        return handler(
-          taskId: taskId,
-          sessionId: sessionId,
-          reasonCode: reasonCode,
-        );
       } else if (call.method == 'navigateToSession') {
         final args = call.arguments;
         final sessionId = args is Map ? args['sessionId'] as String? : null;
@@ -245,10 +207,6 @@ class NativeBridge {
         _scheduledTasksDueHandler?.call();
       }
     });
-  }
-
-  static Future<String> getProotPath() async {
-    return (await _channel.invokeMethod<String>('getProotPath'))!;
   }
 
   static Future<String> getArch() async {
@@ -522,207 +480,6 @@ class NativeBridge {
     return (await _channel.invokeMethod<bool>('writeResolv'))!;
   }
 
-  static Future<Map<String, Object?>> replaceTerminalSession({
-    required String operationId,
-    required String sessionId,
-    required String candidateId,
-    required Duration timeout,
-  }) async {
-    final value =
-        await _channel.invokeMethod<Object?>('replaceTerminalSession', {
-      'operationId': operationId,
-      'sessionId': sessionId,
-      'candidateId': candidateId,
-      'timeoutSeconds': timeout.inSeconds,
-    });
-    if (value is String) {
-      return <String, Object?>{'outcome': value, 'reason': null};
-    }
-    if (value is Map) {
-      return <String, Object?>{
-        'outcome': value['outcome'] as String? ?? 'CONFLICT',
-        'reason': value['reason'] as String?,
-      };
-    }
-    return <String, Object?>{'outcome': 'CONFLICT', 'reason': null};
-  }
-
-  static Future<String> attachTerminalProcess({
-    required String operationId,
-    required String sessionId,
-    required String candidateId,
-    required String attemptId,
-    required String launchToken,
-    required int processId,
-  }) async {
-    return await _channel.invokeMethod<String>('attachTerminalProcess', {
-          'operationId': operationId,
-          'sessionId': sessionId,
-          'candidateId': candidateId,
-          'attemptId': attemptId,
-          'launchToken': launchToken,
-          'processId': processId,
-        }) ??
-        'UNKNOWN';
-  }
-
-  static Future<Map<String, Object?>> prepareTerminalLaunch({
-    required String operationId,
-    required String sessionId,
-    required String candidateId,
-  }) async {
-    final value = await _channel.invokeMapMethod<String, dynamic>(
-      'prepareTerminalLaunch',
-      {
-        'operationId': operationId,
-        'sessionId': sessionId,
-        'candidateId': candidateId,
-      },
-    );
-    return <String, Object?>{
-      'outcome': value?['outcome'] as String?,
-      'failureReason': value?['failureReason'] as String?,
-      'wrapperPath': value?['wrapperPath'] as String?,
-      'attemptDirectoryPath': value?['attemptDirectoryPath'] as String?,
-      'stagingPath': value?['stagingPath'] as String?,
-      'goPath': value?['goPath'] as String?,
-      'parentProcessId': value?['parentProcessId'] as int?,
-      'appUid': value?['appUid'] as int?,
-      'attemptId': value?['attemptId'] as String?,
-      'launchToken': value?['launchToken'] as String?,
-    };
-  }
-
-  static Future<bool> validateTerminalLaunchCapability({
-    required String operationId,
-    required String sessionId,
-    required String candidateId,
-    required String attemptId,
-    required String launchToken,
-  }) async {
-    return await _channel.invokeMethod<bool>(
-          'validateTerminalLaunchCapability',
-          {
-            'operationId': operationId,
-            'sessionId': sessionId,
-            'candidateId': candidateId,
-            'attemptId': attemptId,
-            'launchToken': launchToken,
-          },
-        ) ??
-        false;
-  }
-
-  static Future<bool> acknowledgeTerminalLaunchAbandoned({
-    required String operationId,
-    required String sessionId,
-    required String candidateId,
-    required String attemptId,
-    required String launchToken,
-  }) async {
-    return await _channel.invokeMethod<bool>(
-          'acknowledgeTerminalLaunchAbandoned',
-          {
-            'operationId': operationId,
-            'sessionId': sessionId,
-            'candidateId': candidateId,
-            'attemptId': attemptId,
-            'launchToken': launchToken,
-          },
-        ) ??
-        false;
-  }
-
-  static Future<bool> isTerminalOperationCurrent({
-    required String operationId,
-    required String sessionId,
-    required String candidateId,
-  }) async {
-    return await _channel.invokeMethod<bool>('isTerminalOperationCurrent', {
-          'operationId': operationId,
-          'sessionId': sessionId,
-          'candidateId': candidateId,
-        }) ??
-        false;
-  }
-
-  static Future<String> terminalCandidateReceipt({
-    required String operationId,
-    required String sessionId,
-    required String candidateId,
-    required int processId,
-  }) async {
-    return await _channel.invokeMethod<String>('terminalCandidateReceipt', {
-          'operationId': operationId,
-          'sessionId': sessionId,
-          'candidateId': candidateId,
-          'processId': processId,
-        }) ??
-        'UNKNOWN';
-  }
-
-  static Future<String> disposeTerminalProcessCandidate({
-    required String operationId,
-    required String sessionId,
-    required String candidateId,
-    required int processId,
-  }) async {
-    return await _channel.invokeMethod<String>(
-          'disposeTerminalProcessCandidate',
-          {
-            'operationId': operationId,
-            'sessionId': sessionId,
-            'candidateId': candidateId,
-            'processId': processId,
-          },
-        ) ??
-        'UNKNOWN';
-  }
-
-  static Future<String> finishTerminalService({
-    required String operationId,
-    required String sessionId,
-    required String candidateId,
-  }) async {
-    return await _channel.invokeMethod<String>('finishTerminalService', {
-          'operationId': operationId,
-          'sessionId': sessionId,
-          'candidateId': candidateId,
-        }) ??
-        'UNKNOWN';
-  }
-
-  static Future<String> cancelTerminalService({
-    required String operationId,
-    required String sessionId,
-    required String candidateId,
-  }) async {
-    return await _channel.invokeMethod<String>('cancelTerminalService', {
-          'operationId': operationId,
-          'sessionId': sessionId,
-          'candidateId': candidateId,
-        }) ??
-        'UNKNOWN';
-  }
-
-  static Future<String> acknowledgeTerminalFinalReceipt({
-    required String operationId,
-    required String sessionId,
-    required String candidateId,
-    required String expectedReceipt,
-  }) async {
-    return await _channel.invokeMethod<String>(
-          'acknowledgeTerminalFinalReceipt',
-          {
-            'operationId': operationId,
-            'sessionId': sessionId,
-            'candidateId': candidateId,
-            'expectedReceipt': expectedReceipt,
-          },
-        ) ??
-        'UNKNOWN';
-  }
-
   static Future<bool> startTerminalService() async {
     return (await _channel.invokeMethod<bool>('startTerminalService'))!;
   }
@@ -731,10 +488,6 @@ class NativeBridge {
     return (await _channel.invokeMethod<bool>('stopTerminalService', {
       if (sessionId != null) 'sessionId': sessionId,
     }))!;
-  }
-
-  static Future<bool> isTerminalServiceRunning() async {
-    return (await _channel.invokeMethod<bool>('isTerminalServiceRunning'))!;
   }
 
   static Future<bool> startAgentService({
@@ -769,7 +522,6 @@ class NativeBridge {
     required String status,
     String previewText = '',
     String? toolName,
-    bool overlayVisible = false,
   }) async {
     return await _channel.invokeMethod<bool>('updateAgentNotification', {
           'sessionId': sessionId,
@@ -777,51 +529,6 @@ class NativeBridge {
           'status': status,
           'previewText': previewText,
           if (toolName != null) 'toolName': toolName,
-          'overlayVisible': overlayVisible,
-        }) ??
-        false;
-  }
-
-  /// Starts a native foreground-service lease for an already-authorized Dart
-  /// task. The bridge intentionally carries no preview, payload, target,
-  /// receipt, or execution command.
-  static Future<bool> startBackgroundTaskLease({
-    required String taskId,
-    required String sessionId,
-  }) async {
-    return await _channel.invokeMethod<bool>('startBackgroundTaskLease', {
-          'taskId': taskId,
-          'executionOwnerId': taskId,
-          'sessionId': sessionId,
-          'ownerKind': _backgroundTaskOwnerKind,
-        }) ??
-        false;
-  }
-
-  static Future<bool> updateBackgroundTaskLease({
-    required String taskId,
-    required String sessionId,
-    required String status,
-  }) async {
-    return await _channel.invokeMethod<bool>('updateBackgroundTaskLease', {
-          'taskId': taskId,
-          'executionOwnerId': taskId,
-          'sessionId': sessionId,
-          'status': status,
-          'ownerKind': _backgroundTaskOwnerKind,
-        }) ??
-        false;
-  }
-
-  static Future<bool> stopBackgroundTaskLease({
-    required String taskId,
-    required String sessionId,
-  }) async {
-    return await _channel.invokeMethod<bool>('stopBackgroundTaskLease', {
-          'taskId': taskId,
-          'executionOwnerId': taskId,
-          'sessionId': sessionId,
-          'ownerKind': _backgroundTaskOwnerKind,
         }) ??
         false;
   }
@@ -856,11 +563,6 @@ class NativeBridge {
         false;
   }
 
-  static Future<bool> hasAgentOverlayPermission() async {
-    return await _channel.invokeMethod<bool>('hasAgentOverlayPermission') ??
-        false;
-  }
-
   /// Opens the OS App details screen for this package so the user can grant a
   /// denied runtime permission. Returns false (never throws) when no handler
   /// exists, so the call site can fall back to the text path.
@@ -871,20 +573,6 @@ class NativeBridge {
     } catch (_) {
       return false;
     }
-  }
-
-  static Future<bool> requestAgentOverlayPermissionIfNeeded() async {
-    return await _channel
-            .invokeMethod<bool>('requestAgentOverlayPermissionIfNeeded') ??
-        false;
-  }
-
-  static Future<bool> setAgentOverlayVisible(bool visible) async {
-    return await _channel.invokeMethod<bool>(
-          'setAgentOverlayVisible',
-          {'visible': visible},
-        ) ??
-        false;
   }
 
   static Future<Map<String, dynamic>> getBatteryStatus() async {
@@ -908,14 +596,6 @@ class NativeBridge {
       {int progress = -1}) async {
     return (await _channel.invokeMethod<bool>(
         'updateSetupNotification', {'text': text, 'progress': progress}))!;
-  }
-
-  static Future<bool> showToolAutoApprovedNotification(String toolName) async {
-    return await _channel.invokeMethod<bool>(
-          'showToolAutoApprovedNotification',
-          {'toolName': toolName},
-        ) ??
-        false;
   }
 
   @visibleForTesting
@@ -1026,10 +706,6 @@ class NativeBridge {
 
   static Future<bool> hasStoragePermission() async {
     return (await _channel.invokeMethod<bool>('hasStoragePermission'))!;
-  }
-
-  static Future<String> getExternalStoragePath() async {
-    return (await _channel.invokeMethod<String>('getExternalStoragePath'))!;
   }
 
   /// Writes a redacted diagnostic line to Android `Log.w("ClawChatDiag", ...)`
@@ -1273,10 +949,6 @@ class NativeBridge {
   static Future<bool> openHtmlFile(String path) async {
     return await _channel.invokeMethod<bool>('openHtmlFile', {'path': path}) ??
         false;
-  }
-
-  static Future<bool> bringToForeground() async {
-    return (await _channel.invokeMethod<bool>('bringToForeground'))!;
   }
 
   /// Copy a host file into the proot workspace.

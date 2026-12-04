@@ -4,7 +4,6 @@ import 'dart:io';
 
 import 'package:clawchat/constants.dart';
 import 'package:clawchat/services/preferences_service.dart';
-import 'package:clawchat/services/terminal_runtime_session.dart';
 import 'package:clawchat/services/tools/bash_tool.dart';
 import 'package:clawchat/services/tools/tool_registry.dart';
 import 'package:flutter/services.dart';
@@ -868,117 +867,6 @@ void main() {
       'env_names': ['CLAWCHAT_MCP_TOKEN'],
     });
     expect(protectedOut, contains('protected environment variable'));
-  });
-
-  test('fresh Android Terminal replacement does not return generic retry',
-      () async {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(channel, (call) async {
-      expect(call.method, 'replaceTerminalSession');
-      return <String, Object?>{'outcome': 'NEW', 'reason': null};
-    });
-
-    final result = await const NativeTerminalContinuationBackend().replace(
-      operationId: 'fresh-operation',
-      sessionId: TerminalRuntimeSession.sessionId,
-      candidateId: 'fresh-candidate',
-      timeout: const Duration(seconds: 30),
-    );
-
-    expect(result.outcome, TerminalContinuationStartOutcome.newOperation);
-    expect(result.reason, isNull);
-  });
-
-  test('Terminal replacement propagates exact non-secret admission reasons',
-      () async {
-    const cases = <String,
-        (String, TerminalContinuationStartOutcome, TerminalContinuationReason)>{
-      'ACTIVE_SESSION_RECORD': (
-        'RETRYABLE_UNKNOWN',
-        TerminalContinuationStartOutcome.cleanupPending,
-        TerminalContinuationReason.activeSessionRecord,
-      ),
-      'LEDGER_CORRUPT': (
-        'RETRYABLE_UNKNOWN',
-        TerminalContinuationStartOutcome.cleanupPending,
-        TerminalContinuationReason.ledgerCorrupt,
-      ),
-      'COORDINATOR_UNAVAILABLE': (
-        'RETRYABLE_UNKNOWN',
-        TerminalContinuationStartOutcome.cleanupPending,
-        TerminalContinuationReason.coordinatorUnavailable,
-      ),
-      'REGISTRY_RETRY': (
-        'RETRYABLE_UNKNOWN',
-        TerminalContinuationStartOutcome.cleanupPending,
-        TerminalContinuationReason.registryRetry,
-      ),
-      'REGISTRY_CONFLICT': (
-        'CONFLICT',
-        TerminalContinuationStartOutcome.conflict,
-        TerminalContinuationReason.registryConflict,
-      ),
-    };
-
-    for (final entry in cases.entries) {
-      final value = entry.value;
-      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .setMockMethodCallHandler(
-              channel,
-              (_) async =>
-                  <String, Object?>{'outcome': value.$1, 'reason': entry.key});
-      final result = await const NativeTerminalContinuationBackend().replace(
-        operationId: 'operation',
-        sessionId: TerminalRuntimeSession.sessionId,
-        candidateId: 'candidate',
-        timeout: const Duration(seconds: 30),
-      );
-      expect(result.outcome, value.$2);
-      expect(result.reason, value.$3);
-    }
-  });
-
-  test('Terminal replacement accepts legacy outcome-only channel response',
-      () async {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(channel, (_) async => 'NEW');
-
-    final result = await const NativeTerminalContinuationBackend().replace(
-      operationId: 'legacy-operation',
-      sessionId: TerminalRuntimeSession.sessionId,
-      candidateId: 'legacy-candidate',
-      timeout: const Duration(seconds: 30),
-    );
-
-    expect(result.outcome, TerminalContinuationStartOutcome.newOperation);
-    expect(result.reason, isNull);
-  });
-
-  test('Terminal launch scheduler failure exposes exact typed reason',
-      () async {
-    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-        .setMockMethodCallHandler(channel, (call) async {
-      expect(call.method, 'prepareTerminalLaunch');
-      return <String, Object?>{
-        'outcome': 'DURABLY_REGISTERED_BACKSTOP_PENDING',
-        'failureReason': 'BACKSTOP_SCHEDULE_REJECTED',
-      };
-    });
-
-    await expectLater(
-      const NativeTerminalContinuationBackend().prepareLaunch(
-        operationId: 'operation',
-        sessionId: TerminalRuntimeSession.sessionId,
-        candidateId: 'candidate',
-      ),
-      throwsA(
-        isA<StateError>().having(
-          (error) => error.message,
-          'message',
-          contains('BACKSTOP_SCHEDULE_REJECTED'),
-        ),
-      ),
-    );
   });
 
   test('agent Bash CLI-like loopback callback commits once while backgrounded',

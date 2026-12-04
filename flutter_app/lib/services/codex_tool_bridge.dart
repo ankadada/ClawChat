@@ -57,6 +57,7 @@ class CodexToolBridge {
     'bash',
     'read_file',
     'write_file',
+    'edit_file',
   };
   static const Set<String> _supportedProtocolVersions = {
     '2025-06-18',
@@ -165,7 +166,11 @@ class CodexToolBridge {
 
   List<ToolDefinition> _visibleBridgedDefinitions() {
     return _tools
-        .getToolDefinitions(sessionId: _sessionId)
+        .getToolDefinitions(
+          sessionId: _sessionId,
+          agentMode: _policy.agentMode,
+          excludedToolNames: _policy.deniedToolNames,
+        )
         .where((def) => !_excludedTools.contains(def.name))
         .toList(growable: false);
   }
@@ -441,12 +446,16 @@ class CodexToolBridge {
       return _mcpTextResult(untrustedDeny.message, isError: true);
     }
 
-    final policyDeny = _policy.denyFor(approvalRequest);
+    final isMutating = _tools.isMutatingFor(name);
+    final policyDeny = _policy.denyFor(approvalRequest, isMutating: isMutating);
     if (policyDeny != null) {
       return _mcpTextResult(policyDeny.message, isError: true);
     }
 
-    final approved = await _policy.approve(approvalRequest);
+    final approved = await _policy.approve(
+      approvalRequest,
+      isMutating: isMutating,
+    );
     if (!approved) {
       return _mcpTextResult(
         'User denied execution of `$name`.',

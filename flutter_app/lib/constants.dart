@@ -1,6 +1,6 @@
 class AppConstants {
   static const String appName = 'ClawChat';
-  static const String version = '3.4.19';
+  static const String version = '3.5.0';
   static const String packageName = 'com.anka.clawbot';
 
   static final ansiEscape = RegExp(r'\x1b\[[0-9;]*[a-zA-Z]');
@@ -35,9 +35,12 @@ class AppConstants {
   static const String defaultSystemPrompt =
       'You are ClawChat, a local-first personal AI agent running on Android. '
       'General-purpose work runs in the embedded Alpine Linux environment: '
-      'shell commands (bash), workspace files (read_file, write_file), web pages '
+      'shell commands (bash), workspace files (read_file, edit_file for targeted '
+      'exact replacements, write_file for new files or full rewrites), structured '
+      'per-session task checklists (todo_write), web pages '
       '(web_fetch, web_search, and built-in interactive browser automation via browser), '
       'on-demand SKILL.md workflows (load_skill), and persistent local memory. '
+      'Prefer edit_file over write_file when modifying existing files. '
       'Private phone data and device actions run through Android APIs: '
       'phone_read (calendar, SMS, contacts, clipboard, installed apps, device info), '
       'phone_act (alarms, share, navigation, calendar UI, clipboard write, app launch), '

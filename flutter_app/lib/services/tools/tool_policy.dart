@@ -6,12 +6,30 @@ enum ToolRisk {
   dangerous,
 }
 
+enum AgentMode {
+  action,
+  plan,
+}
+
+class ToolApprovalPreview {
+  final String title;
+  final String detail;
+  final String? diff;
+
+  const ToolApprovalPreview({
+    required this.title,
+    required this.detail,
+    this.diff,
+  });
+}
+
 class ToolApprovalRequest {
   final String toolName;
   final Map<String, dynamic> arguments;
   final ToolRisk risk;
   final String? runAttemptId;
   final String operationId;
+  final ToolApprovalPreview? preview;
 
   const ToolApprovalRequest({
     required this.toolName,
@@ -19,7 +37,21 @@ class ToolApprovalRequest {
     required this.risk,
     required this.operationId,
     this.runAttemptId,
+    this.preview,
   });
+
+  ToolApprovalRequest copyWith({
+    ToolApprovalPreview? preview,
+  }) {
+    return ToolApprovalRequest(
+      toolName: toolName,
+      arguments: arguments,
+      risk: risk,
+      operationId: operationId,
+      runAttemptId: runAttemptId,
+      preview: preview ?? this.preview,
+    );
+  }
 }
 
 typedef ToolApprovalCallback = FutureOr<bool> Function(
@@ -101,6 +133,7 @@ class ToolPolicy {
   final List<String> bashCommandDenyPatterns;
   final List<String> bashCommandAllowPrefixes;
   final ToolAdditionalDenyCheck? additionalDenyCheck;
+  final AgentMode agentMode;
 
   const ToolPolicy({
     this.approvalRequiredFor = const {ToolRisk.moderate, ToolRisk.dangerous},
@@ -109,7 +142,12 @@ class ToolPolicy {
     this.bashCommandDenyPatterns = const [],
     this.bashCommandAllowPrefixes = const [],
     this.additionalDenyCheck,
+    this.agentMode = AgentMode.action,
   });
+
+  bool isBlockedByMode({required bool isMutating}) {
+    return agentMode == AgentMode.plan && isMutating;
+  }
 
   /// Extracts the leading executable token for a *single simple shell command*
   /// so users can safely allowlist routine prefixes (e.g. `git`, `ls`, `pytest`)
@@ -333,7 +371,18 @@ class ToolPolicy {
 
   bool requiresApproval(ToolRisk risk) => approvalRequiredFor.contains(risk);
 
-  ToolDenyDecision? denyFor(ToolApprovalRequest request) {
+  ToolDenyDecision? denyFor(
+    ToolApprovalRequest request, {
+    bool isMutating = false,
+  }) {
+    if (isBlockedByMode(isMutating: isMutating)) {
+      return ToolDenyDecision(
+        ruleType: 'agent_mode',
+        ruleId: 'plan_mode_read_only',
+        message:
+            'Plan 模式为只读规划模式，已拦截写操作/执行工具 "${request.toolName}"。如需执行请切换回 Action 模式。',
+      );
+    }
     if (deniedToolNames.contains(request.toolName)) {
       return ToolDenyDecision(
         ruleType: 'tool',
@@ -356,9 +405,12 @@ class ToolPolicy {
     return additionalDenyCheck?.call(request);
   }
 
-  Future<bool> approve(ToolApprovalRequest request) async {
+  Future<bool> approve(
+    ToolApprovalRequest request, {
+    bool isMutating = false,
+  }) async {
     // Deny rules and untrusted-data policy always beat any allowlist.
-    if (denyFor(request) != null) return false;
+    if (denyFor(request, isMutating: isMutating) != null) return false;
     if (!requiresApproval(request.risk)) return true;
 
     final command = _shellLikeCommand(request);

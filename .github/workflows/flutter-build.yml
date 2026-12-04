@@ -7,6 +7,9 @@ on:
     paths:
       - 'flutter_app/**'
       - 'release/**'
+      - 'scripts/check_file_sizes.py'
+      - 'scripts/file_size_baseline.json'
+      - 'scripts/test_check_file_sizes.py'
       - 'scripts/fetch-proot-binaries.sh'
       - 'scripts/build-apk.sh'
       - 'scripts/test_verify_proot_packaging.py'
@@ -19,6 +22,9 @@ on:
     paths:
       - 'flutter_app/**'
       - 'release/**'
+      - 'scripts/check_file_sizes.py'
+      - 'scripts/file_size_baseline.json'
+      - 'scripts/test_check_file_sizes.py'
       - 'scripts/fetch-proot-binaries.sh'
       - 'scripts/build-apk.sh'
       - 'scripts/test_verify_proot_packaging.py'
@@ -92,6 +98,11 @@ jobs:
         run: |
           python3 scripts/test_verify_proot_packaging.py
           python3 scripts/test_verify_release_signer.py
+
+      - name: Check file-size guardrails
+        run: |
+          python3 scripts/test_check_file_sizes.py
+          python3 scripts/check_file_sizes.py
 
       - name: Fetch PRoot binaries
         run: bash scripts/fetch-proot-binaries.sh

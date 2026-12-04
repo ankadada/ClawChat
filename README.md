@@ -8,25 +8,27 @@
   <img src="assets/ic_launcher.png" alt="ClawChat" width="128"/>
 </p>
 
-> **ClawChat v3** — 轻量、本地优先的 Android 口袋 AI Agent 客户端（对标 OpenMinis 思路）：内置 Alpine Linux（PRoot）沙箱、内置可交互 WebView 浏览器自动化、Android 原生与无障碍 UI 自动化、按需加载 `SKILL.md` 与本地持久记忆。
+> **ClawChat v3.5** — 轻量、本地优先的 Android 口袋 AI Agent 客户端：内置 Alpine Linux（PRoot）沙箱与 Codex CLI、精确文件编辑与差异审批、`Plan / Action` 只读规划硬闸门、工作区规则自动加载、内置可交互 WebView 浏览器、系统悬浮球、定时任务、Android 原生与无障碍自动化、按需加载 `SKILL.md` 与本地持久记忆。
 
 ---
 
 ## Features
 
-### AI 对话（BYOM）
-- **多模型支持** — Anthropic Claude、OpenAI、DeepSeek、OpenRouter 及任意 OpenAI/Anthropic 兼容端点，API Key 仅加密存储于本机
-- **流式输出与思考过程** — 实时流式响应、可折叠 Extended Thinking、代码块与表格渲染、友好网络错误分类
-- **极简交互** — 单手友好底部输入栏、附件上传、跨会话加密草稿自动保存、折叠屏与平板双栏适配
+### AI 对话（BYOM）与执行模式
+- **多模型与双引擎** — Anthropic Claude、OpenAI、DeepSeek、OpenRouter 及任意 OpenAI/Anthropic 兼容端点，支持辅助/回退模型以及 Alpine PRoot 内置 **OpenAI Codex CLI**（通过回环 MCP 桥接本机工具）；API Key 仅加密存储于本机
+- **`Plan / Action` 双闸门模式** — 聊天输入区与设置页一键切换只读规划模式（Plan）：在工具 Schema 层自动隐藏并在执行层硬拦截所有写入、命令与设备动作工具，仅保留只读检查与 `todo_write` 任务清单
+- **流式输出与富媒体呈现** — 实时流式响应、可折叠 Extended Thinking、代码块/表格/LaTeX 数学公式、内联 Chart 图表与 Mermaid 流程图渲染、友好网络错误分类
+- **极简交互与系统协同** — 单手友好胶囊输入栏、跨会话加密草稿自动保存、折叠屏与平板双栏适配、可选全局系统悬浮球速问与基于 `AlarmManager` 的本地定时任务
 
 ### 工具能力
-- **Alpine Linux 沙箱（`bash` / `read_file` / `write_file`）** — 嵌入式 PRoot Alpine 工作区（`/root/workspace`）与原生终端视图
+- **Alpine Linux 沙箱（`bash` / `read_file` / `edit_file` / `write_file`）** — 嵌入式 PRoot Alpine 多工作区（`/root/workspace`）、文件浏览器与 Git diff 预览、原生终端视图；`edit_file` 支持精确查找替换并在审批横幅中展示红绿高亮上下文 unified diff
+- **工作区项目规则与任务清单（`AGENTS.md` / `todo_write`）** — 自动加载当前工作区 `AGENTS.md` / `CLAUDE.md` / `CLAWCHAT.md` 项目约定，并支持会话级 `todo_write` 结构化任务追踪
 - **内置 WebView 浏览器自动化（`browser` + `BrowserScreen`）** — 打开网页、提取正文与 `[1..60]` 编号可交互元素、点击、输入、滚动、执行 JS 与截图；用户可随时点开「浏览器」实时观看或手动接管登录/验证
-- **Web Fetch / Web Search** — 轻量网页抓取与搜索
+- **Web Fetch / Web Search 与多模态生成** — 轻量网页抓取与搜索；配置后支持文生图（`generate_image`）、语音合成（`text_to_speech`）、语音转写（`transcribe_audio`）与视频生成（`generate_video`）
 - **扩展手机原生能力（`phone_read` / `phone_act` / `phone_send`）** — 读取日历、短信、联系人、剪贴板、已安装应用与设备状态；执行闹钟、分享、导航、写入剪贴板、启动应用、日历操作；直接拨号/发短信默认关闭且需显式确认
 - **Android 无障碍 UI 自动化（`android_ui`，默认关闭）** — 需用户同时开启应用内开关与 Android 系统无障碍服务；支持导出当前前台 App 紧凑 UI 节点树，执行点击、长按、输入、滑动与系统返回/主页操作
 - **轻量本地 Skills（`SKILL.md`）** — 兼容 OpenMinis / Claude Code 风格的 `SKILL.md`（YAML frontmatter），支持内置与工作区 `.skills/` 自动发现、按需 `load_skill` 注入与一键开关/导入
-- **不可信数据隔离与显式审批** — 来自外部网页、短信、日历、联系人和其他 App 的文本默认标记为不可信数据；敏感操作严格经过用户审批策略
+- **不可信数据隔离与分级审批** — 来自外部网页、短信、日历、联系人和其他 App 的文本默认标记为不可信数据；支持 4 档审批策略（每次询问 / 会话首次 / 仅高危 / 沙盒自动）及安全 bash 命令前缀一键放行
 
 ### 会话与工作区
 - **统一抽屉导航** — 左侧抽屉聚合多会话管理（新建、搜索、重命名、删除）与四大本机工具入口（工作区、Linux 终端、内置浏览器、设置）

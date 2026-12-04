@@ -8,6 +8,9 @@ import '../constants.dart';
 import '../models/provider_profile.dart';
 import '../models/workspace.dart';
 import 'prompt_cache_settings.dart';
+import 'tools/tool_policy.dart';
+
+part 'preferences_agent_mode.dart';
 
 enum ConflictResolution { merge, replace, skip }
 
@@ -95,7 +98,6 @@ class PreferencesService {
   static const _keyPrivacyMode = 'privacy_mode';
   static const _keyDeveloperMode = 'developer_mode';
   static const _keyFloatingAssistEnabled = 'floating_assist_enabled';
-  static const _keyAgentIslandEnabled = 'agent_island_enabled';
   static const _keyAgentMaxIterations = 'agent_max_iterations';
   static const _keyMaxConcurrentAgents = 'max_concurrent_agents';
   static const _keyAllowPhoneCall = 'allow_phone_call';
@@ -1188,13 +1190,6 @@ class PreferencesService {
       _initialized ? (_prefs.getBool(_keyFloatingAssistEnabled) ?? false) : false;
   set floatingAssistEnabled(bool v) =>
       _prefs.setBool(_keyFloatingAssistEnabled, v);
-
-  /// I6: the Dynamic Island / floating overlay is opt-in developer tooling.
-  /// Off by default so a normal install and the first agent run never ask for
-  /// SYSTEM_ALERT_WINDOW.
-  bool get agentIslandEnabled =>
-      _initialized ? (_prefs.getBool(_keyAgentIslandEnabled) ?? false) : false;
-  set agentIslandEnabled(bool v) => _prefs.setBool(_keyAgentIslandEnabled, v);
 
   int get agentMaxIterations =>
       (_prefs.getInt(_keyAgentMaxIterations) ?? defaultAgentMaxIterations)

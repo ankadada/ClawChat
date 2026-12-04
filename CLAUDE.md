@@ -25,15 +25,28 @@ This rule exists because a `.timeout(60s)` on a stream passed code review but wo
 ## Build & Test
 
 ```bash
-# Analyze (should have 0 errors/warnings; info-level lints are pre-existing)
-cd flutter_app && flutter analyze
+# Anti-bloat file-size guardrail (850-line ceiling + ratchet baseline)
+python3 scripts/test_check_file_sizes.py
+python3 scripts/check_file_sizes.py
 
-# Unit tests
-cd flutter_app && flutter test test/services/llm_service_test.dart
+# Analyze (should have 0 errors/warnings)
+cd flutter_app && flutter analyze --no-fatal-infos
+
+# Unit & source-guard tests (includes MethodChannel 1:1 liveness check)
+cd flutter_app && flutter test
+
+# Kotlin JVM unit tests
+cd flutter_app/android && ./gradlew :app:testDebugUnitTest
 
 # Build release APK (verify only — do NOT install)
 bash scripts/build-apk.sh
 ```
+
+## Anti-Bloat & Maintenance Rules
+
+- **File-size ceiling & ratchet (`scripts/check_file_sizes.py`)**: All new and modularized Dart (`flutter_app/lib/**/*.dart`) and Kotlin (`flutter_app/android/app/src/main/kotlin/**/*.kt`) source files must stay **≤ 850 lines**. Legacy grandfathered files listed in `scripts/file_size_baseline.json` may only shrink or hold steady — never grow. Run `python3 scripts/check_file_sizes.py --update-baseline` only after genuinely shrinking a grandfathered file.
+- **MethodChannel 1:1 liveness (`test/services/method_channel_liveness_source_test.dart`)**: Every Kotlin `MethodChannel` handler case in `MainActivity.kt` / `handlers/*.kt` must have a live Dart caller in `lib/`, and every Dart `invokeMethod` must map to a Kotlin handler. When removing a Dart feature, remove its native handler in the same change.
+- **Doc & version sync checklist**: Whenever bumping a release version or shipping user-visible features, keep `flutter_app/pubspec.yaml`, `flutter_app/lib/constants.dart` (`AppConstants.version`), `CHANGELOG.md`, `README.md`, `PRODUCT.md`, and `ARCHITECTURE.md` synchronized.
 
 ## Architecture Notes
 
@@ -41,3 +54,4 @@ bash scripts/build-apk.sh
 - API keys and provider profiles are stored in FlutterSecureStorage (encrypted, excluded from Android backup, irrecoverable after uninstall)
 - LLM streaming uses SSE over HTTP (`http` package), with `_resilientSseDataStream()` providing unified retry/reconnect
 - Background persistence: Android ForegroundService + PARTIAL_WAKE_LOCK via AgentTaskService
+- Plan / Action dual-gate mode: mutating tools (`Tool.isMutating == true`) are both pruned from LLM tool schemas and hard-blocked in `ToolPolicy.denyFor` / `CodexToolBridge` when `AgentMode.plan` is active

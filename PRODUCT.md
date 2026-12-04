@@ -22,24 +22,30 @@ One-line filter for every feature:
 
 | Surface | Job | Status |
 | --- | --- | --- |
-| Chat | Drive tools, show progress, ask for consent, recover interrupted work | current |
-| Alpine / proot | Workspace, scripts, packages, imported skills, optional MCP hosts | current |
-| Android APIs | Read calendar / SMS / contacts; local actions; gated outbound send | current |
-| Terminal | First-class view of the Linux machine | current |
-| Remote Agent | The bigger machine for long / always-on work | current |
+| Chat | Drive tools, show diff approvals & Plan/Action mode, ask for consent, recover interrupted work | current |
+| Alpine / proot | Workspace (`read_file`/`edit_file`/`write_file`/`bash`), packages, `AGENTS.md` rules, `SKILL.md`, optional Codex CLI | current |
+| Built-in Browser | Live interactive WebView (`browser` + `BrowserScreen`) with user handoff | current |
+| Android APIs | Read calendar/SMS/contacts/clipboard; local actions; gated outbound send; opt-in Accessibility UI & floating ball | current |
+| Terminal & Schedules | First-class view of Alpine Linux + local `AlarmManager` scheduled tasks | current |
 
 ## Tool surface
 
-- `phone_read` — `listCalendarEvents`, `listSms`, `getSms`, `listContacts`.
+- `edit_file` / `write_file` / `read_file` — workspace-scoped Alpine file tools
+  under `/root/workspace`; `edit_file` performs exact search-and-replace and
+  generates contextual unified diffs in the approval banner.
+- `todo_write` — read-only per-session structured task checklist injected across
+  agent iterations; remains available in Plan mode.
+- `phone_read` — `listCalendarEvents`, `listSms`, `getSms`, `listContacts`,
+  `readClipboard`, `listInstalledApps`, `getDeviceInfo`.
   Read access is requested from Android at first use of that data. Results are
   bounded (window, limit caps, redacted calendar descriptions) and treated as
   untrusted input.
 - `phone_act` — alarm, open URL, dialer, share, maps, compose email, camera,
-  calendar UI. `insertCalendarEvent` still asks before writing.
+  calendar UI, clipboard write, app launch. `insertCalendarEvent` still asks before writing.
 - `phone_send` — `callPhone`, `sendSms`. Registered but **disabled** until the
   matching outbound setting is on; read access never implies send access.
-- `phone_intent` — legacy mega-tool kept for one version as a hidden
-  compatibility alias. It is not advertised to the model.
+- `android_ui` — opt-in Android Accessibility UI inspection and actions; requires
+  both the in-app toggle and the system Accessibility Service.
 
 ## Non-goals
 
@@ -91,10 +97,10 @@ background recovery compose with them in this order:
 
 1. Fresh `operationId`, never recycled.
 2. Canonicalize and bounds-check without executing.
-3. Global hard deny.
-4. Skill capability deny.
+3. `Plan / Action` mode gate (in `AgentMode.plan`, mutating tools are pruned from schemas and hard-blocked before approval).
+4. Global hard deny (`deniedToolNames` & `bashCommandDenyPatterns`).
 5. Untrusted-data deny (tainted destinations).
-6. Approval: Ask / Auto Allow only where shared policy permits.
+6. Approval: build fail-safe `ToolApprovalPreview` (e.g. unified diff) and prompt / auto-allow only where shared policy permits.
 7. Execute; persist a terminal receipt before any terminal UI claim.
 
 **Untrusted data.** SMS, calendar, contact, fetched web, and MCP text is tagged

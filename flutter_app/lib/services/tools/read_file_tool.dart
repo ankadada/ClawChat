@@ -1,16 +1,19 @@
-import '../../models/workspace.dart';
 import '../native_bridge.dart';
 import 'tool_registry.dart';
+import 'workspace_path_utils.dart';
 
 class ReadFileTool extends Tool {
   ReadFileTool({String? workspaceRoot})
-      : _workspaceRoot = WorkspaceMetadata.validateRootPath(workspaceRoot) ??
-            kDefaultWorkspaceRoot;
+      : _workspaceRoot =
+            WorkspacePathUtils.normalizeWorkspaceRoot(workspaceRoot);
 
   final String _workspaceRoot;
 
   @override
   String get name => 'read_file';
+
+  @override
+  bool get isMutating => false;
 
   @override
   String get description =>
@@ -41,8 +44,17 @@ class ReadFileTool extends Tool {
       };
 
   @override
+  String summarize(Map<String, dynamic> input) {
+    final path = input['path']?.toString().trim() ?? '';
+    return path.isEmpty ? '读取文件' : '读取 $path';
+  }
+
+  @override
   Future<String> execute(Map<String, dynamic> input) async {
-    return executeWithAllowedScopes(input, const {_allowedRoot});
+    return executeWithAllowedScopes(
+      input,
+      const {WorkspacePathUtils.allowedRoot},
+    );
   }
 
   Future<String> executeWithAllowedScopes(
@@ -53,14 +65,17 @@ class ReadFileTool extends Tool {
     final offset = input['offset'] as int? ?? 1;
     final limit = input['limit'] as int? ?? 2000;
 
-    final resolved = _resolvePath(path);
+    final resolved = WorkspacePathUtils.resolvePath(
+      path,
+      workspaceRoot: _workspaceRoot,
+      allowRootItself: true,
+    );
     if (resolved == null) {
       return 'Error: Path traversal detected. Paths must stay within /root/workspace.';
     }
 
     try {
-      final rootfsPath =
-          resolved.startsWith('/') ? resolved.substring(1) : resolved;
+      final rootfsPath = WorkspacePathUtils.toRootfsRelativePath(resolved);
       final content = await NativeBridge.readRootfsFile(
         rootfsPath,
         allowedRoots: allowedScopes,
@@ -86,31 +101,5 @@ class ReadFileTool extends Tool {
     } catch (e) {
       return 'Error reading file: $e';
     }
-  }
-
-  static const _allowedRoot = '/root/workspace';
-
-  String? _resolvePath(String path) {
-    final trimmed = path.trim();
-    if (trimmed.isEmpty) return null;
-    final candidate =
-        trimmed.startsWith('/') ? trimmed : '$_workspaceRoot/$trimmed';
-    final segments = candidate.split('/').where((s) => s.isNotEmpty).toList();
-    final resolved = <String>[];
-    for (final seg in segments) {
-      if (seg == '.') continue;
-      if (seg == '..') {
-        if (resolved.isEmpty) return null;
-        resolved.removeLast();
-      } else {
-        resolved.add(seg);
-      }
-    }
-    final normalized = '/${resolved.join('/')}';
-    if (normalized != _allowedRoot &&
-        !normalized.startsWith('$_allowedRoot/')) {
-      return null;
-    }
-    return normalized;
   }
 }

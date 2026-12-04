@@ -14,6 +14,9 @@ void main() {
   final mainActivity = File(
     'android/app/src/main/kotlin/com/anka/clawbot/MainActivity.kt',
   );
+  final notificationHandler = File(
+    'android/app/src/main/kotlin/com/anka/clawbot/handlers/NotificationScheduleChannelHandler.kt',
+  );
   final notificationPrivacy = File(
     'android/app/src/main/kotlin/com/anka/clawbot/NotificationPrivacy.kt',
   );
@@ -22,7 +25,7 @@ void main() {
   );
 
   test('every agent notification keeps the lock screen generic', () {
-    for (final file in [agentTaskService, mainActivity]) {
+    for (final file in [agentTaskService, notificationHandler]) {
       // The pre-Android-O fallback opens a second builder inside the `else`
       // branch; fold it so one notification is one logical chunk.
       final source = file
@@ -90,7 +93,12 @@ void main() {
   });
 
   test('notifications never request a do-not-disturb bypass', () {
-    for (final file in [agentTaskService, mainActivity, terminalService]) {
+    for (final file in [
+      agentTaskService,
+      mainActivity,
+      notificationHandler,
+      terminalService,
+    ]) {
       final source = file.readAsStringSync();
       expect(source, isNot(contains('setBypassDnd(true)')));
       expect(source, isNot(contains('setSound(')));

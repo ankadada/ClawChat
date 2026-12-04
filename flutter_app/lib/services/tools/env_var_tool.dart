@@ -12,6 +12,9 @@ class EnvVarTool extends Tool {
   String get name => 'set_env_var';
 
   @override
+  bool get isMutating => true;
+
+  @override
   String get description =>
       'Set or delete an environment variable in ClawChat settings. '
       'Values are stored for purpose-specific integrations; general shell '

@@ -414,6 +414,9 @@ class PhoneActTool extends PhoneToolBase {
   String get name => 'phone_act';
 
   @override
+  bool get isMutating => true;
+
+  @override
   Set<String> get actions => {
         'setAlarm',
         'openWeb',
@@ -485,6 +488,9 @@ class PhoneSendTool extends PhoneToolBase {
 
   @override
   String get name => 'phone_send';
+
+  @override
+  bool get isMutating => true;
 
   @override
   Set<String> get actions => {'callPhone', 'sendSms'};

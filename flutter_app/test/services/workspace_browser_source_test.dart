@@ -16,13 +16,19 @@ void main() {
   final bootstrap = read(
     'android/app/src/main/kotlin/com/anka/clawbot/BootstrapManager.kt',
   );
-  final activity = read(
-    'android/app/src/main/kotlin/com/anka/clawbot/MainActivity.kt',
-  );
+  final activity = [
+    read('android/app/src/main/kotlin/com/anka/clawbot/MainActivity.kt'),
+    read(
+      'android/app/src/main/kotlin/com/anka/clawbot/handlers/RootfsImportChannelHandler.kt',
+    ),
+  ].join('\n');
   final bridge = read('lib/services/native_bridge.dart');
   final service = read('lib/services/workspace_file_service.dart');
   final screen = read('lib/screens/workspace_browser_screen.dart');
-  final chat = read('lib/screens/chat_screen.dart');
+  final chat = [
+    read('lib/screens/chat_screen.dart'),
+    read('lib/widgets/chat/chat_body_sections.dart'),
+  ].join('\n');
 
   test('the lister keeps the scope policy and delegates the walk', () {
     expect(lister, contains('normalizeRootfsVirtualPath'));

@@ -21,6 +21,9 @@ class BrowserTool extends Tool {
   String get name => 'browser';
 
   @override
+  bool get isMutating => true;
+
+  @override
   String get description =>
       'Control the built-in interactive Android WebView browser. '
       'Workflow: open a URL -> snapshot to see page text and numbered interactive '

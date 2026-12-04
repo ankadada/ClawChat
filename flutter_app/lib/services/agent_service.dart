@@ -10,11 +10,13 @@ import 'llm_service.dart';
 import 'memory_service.dart';
 import 'privacy_filter.dart';
 import 'skill_service.dart';
+import 'tools/todo_write_tool.dart';
 import 'tools/tool_argument_preflight.dart';
 import 'tools/tool_policy.dart';
 import 'tools/tool_registry.dart';
 import 'tools/tool_result_formatter.dart';
 import 'tools/untrusted_data_policy.dart';
+import 'workspace_rules_loader.dart';
 
 sealed class AgentEvent {
   const AgentEvent();
@@ -144,6 +146,8 @@ class AgentService {
   final ToolRegistry _tools;
   final ToolPolicy _policy;
   final SkillService? _skillService;
+  final WorkspaceRulesLoader _workspaceRulesLoader;
+  final SessionTodoStore _todoStore;
   final ToolAttemptObserver? onToolAttemptUpdated;
   final AgentMessagesUpdatedCallback? onMessagesUpdated;
 
@@ -155,12 +159,17 @@ class AgentService {
     required ToolRegistry tools,
     ToolPolicy? policy,
     SkillService? skillService,
+    WorkspaceRulesLoader? workspaceRulesLoader,
+    SessionTodoStore? todoStore,
     this.onToolAttemptUpdated,
     this.onMessagesUpdated,
   })  : _llm = llm,
         _tools = tools,
         _policy = policy ?? const ToolPolicy(),
-        _skillService = skillService;
+        _skillService = skillService,
+        _workspaceRulesLoader =
+            workspaceRulesLoader ?? const WorkspaceRulesLoader(),
+        _todoStore = todoStore ?? SessionTodoStore.instance;
 
   bool get isCancelled => _cancelled;
 
@@ -258,7 +267,11 @@ class AgentService {
     );
 
     final toolDefinitions = enableTools
-        ? _tools.getToolDefinitions(sessionId: sessionId)
+        ? _tools.getToolDefinitions(
+            sessionId: sessionId,
+            agentMode: _policy.agentMode,
+            excludedToolNames: _policy.deniedToolNames,
+          )
         : const <ToolDefinition>[];
 
     var totalInputTokens = 0;
@@ -303,8 +316,14 @@ class AgentService {
       Object? turnCause;
 
       try {
+        final todoSection = _todoStore.formatPromptSection(sessionId);
+        final turnSystemPrompt = todoSection == null
+            ? fullSystemPrompt
+            : (fullSystemPrompt.isEmpty
+                ? todoSection
+                : '$fullSystemPrompt\n\n$todoSection');
         await for (final event in _llm.chatStream(
-          system: fullSystemPrompt,
+          system: turnSystemPrompt,
           messages: workingMessages,
           tools: toolDefinitions,
         )) {
@@ -503,7 +522,8 @@ class AgentService {
       );
     }
 
-    final request = ToolApprovalRequest(
+    final isMutating = _tools.isMutatingFor(toolName);
+    var request = ToolApprovalRequest(
       toolName: toolName,
       arguments: arguments,
       risk: risk,
@@ -511,7 +531,7 @@ class AgentService {
       runAttemptId: runId,
     );
 
-    final deny = _policy.denyFor(request);
+    final deny = _policy.denyFor(request, isMutating: isMutating);
     if (deny != null) {
       return (
         payload: ToolResultPayload(
@@ -533,6 +553,37 @@ class AgentService {
       );
     }
 
+    if (_policy.requiresApproval(risk)) {
+      try {
+        final preview = await _tools
+            .getTool(toolName)
+            ?.buildApprovalPreview(arguments)
+            .timeout(const Duration(seconds: 2));
+        if (preview != null) {
+          request = request.copyWith(
+            preview: ToolApprovalPreview(
+              title: preview.title,
+              detail: PrivacyFilter.maskEnvVarValues(preview.detail, envVars),
+              diff: preview.diff == null
+                  ? null
+                  : PrivacyFilter.maskEnvVarValues(preview.diff!, envVars),
+            ),
+          );
+        }
+      } catch (_) {
+        // Preview failures or timeouts never block tool approval or execution.
+      }
+      if (_cancelled) {
+        return (
+          payload: const ToolResultPayload(
+            forUser: 'Cancelled by user.',
+            forLlm: 'Cancelled by user.',
+          ),
+          isError: true,
+        );
+      }
+    }
+
     await _emitLifecycle(
       runId: runId,
       operationId: operationId,
@@ -542,7 +593,7 @@ class AgentService {
       outcomeKnown: false,
     );
 
-    final approved = await _policy.approve(request);
+    final approved = await _policy.approve(request, isMutating: isMutating);
     if (_cancelled) {
       return (
         payload: const ToolResultPayload(
@@ -665,6 +716,25 @@ class AgentService {
         '\n\nActive session workspace directory: `$normalizedWorkspace`. '
         'Prefer reading, writing, and running commands inside `$normalizedWorkspace`.',
       );
+    }
+
+    if (_policy.agentMode == AgentMode.plan) {
+      buf.write(
+        '\n\n## Plan Mode (Read-Only)\n'
+        'You are currently running in Plan mode. Mutating tools (file writes, '
+        'edits, bash execution, browser/UI/phone actions) are disabled and hard-'
+        'blocked. Focus on inspecting files, analyzing requirements, breaking '
+        'down a clear step-by-step plan (you may use `todo_write`), and '
+        'inviting the user to switch to Action mode when ready to execute.',
+      );
+    }
+
+    final rulesSection = await _workspaceRulesLoader.loadPromptSection(
+      workspaceRoot: workspaceRoot,
+    );
+    if (rulesSection != null && rulesSection.isNotEmpty) {
+      if (buf.isNotEmpty) buf.write('\n\n');
+      buf.write(rulesSection);
     }
 
     if (_skillService != null) {

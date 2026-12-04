@@ -1,5 +1,30 @@
 # Changelog
 
+## v3.5.0 — 零功能损失瘦身、模块化重构与 Agent 核心能力升级
+
+本版完成三件事：在不删减任何有效功能的前提下彻底清理 v2.x 遗留死代码并拆分 8 个 Dart/Kotlin 巨石文件；建立 CI 级文件体积棘轮与 MethodChannel 活性守卫防止再次回涨；吸收 DroidAgent 思路落地 `edit_file` + 差异审批、`Plan / Action` 只读硬闸门、工作区规则自动注入与会话级 `todo_write`。
+
+- **零功能损失死代码清理**
+  - 移除无调用方的原生 MCP stdio 残留（`McpStdioRegistry.kt`、`mcp_launch_io.cpp` 及关联 JNI 桥接与 `ProcessManager.kt` 死代码）、已弃用的 `BackgroundTaskLease` / `AgentIslandOverlay` 原生代码与 20+ 无调用 MethodChannel 分支，以及 10 个零引用 Dart 孤立文件与 5 个孤立测试。
+  - 完整保留 `SecureImportNative` / `secure_import.cpp` / `rootfs_browser_io.cpp` 安全边界、`CommandCleanupCoordinator` 清理链路与 `CodexToolBridge`。
+- **8 个巨石文件结构化拆分（拆分产出全部 ≤ 850 行）**
+  - Dart 侧拆分：`settings_subpages.dart`（→ `screens/settings/`）、`inline_chart_view.dart`（→ `widgets/charts/`）、`media_tools.dart`（→ `services/tools/media/`）、`model_api_settings_screen.dart`（→ `screens/settings/model_api/`）、`chat_screen.dart`（→ `widgets/chat/`）、`chat_provider.dart`（→ 7 个职责清晰的 `part` 模块）。
+  - Kotlin 侧拆分：`MainActivity.kt`（3,315 → 355 行，拆分 7 个 handler 至 `handlers/`）、`FloatingAssistService.kt`（2,300 → 732 行，拆分主题/悬浮球/快捷菜单/面板至 `floating/`）。
+- **防回涨 CI 守卫**
+  - 新增 `scripts/check_file_sizes.py` + `scripts/file_size_baseline.json`（单测 `scripts/test_check_file_sizes.py`），接入 `.github/workflows/flutter-build.yml`：新建/已拆分 Dart/Kotlin 源文件硬上限 850 行，历史遗留大文件仅允许缩小、禁止增长。
+  - 新增 `test/services/method_channel_liveness_source_test.dart`：强制校验 Kotlin MethodChannel 分支与 Dart `invokeMethod` 调用 1:1 对齐，杜绝孤立原生接口。
+- **Agent 核心能力升级（借鉴 DroidAgent）**
+  - **精确编辑 `edit_file` 与审批 Diff 视图**：新增 `EditFileTool`（支持单处精确替换与 `replace_all`、共享 `WorkspacePathUtils` 路径校验）和 `Tool.buildApprovalPreview()`；`ToolApprovalBanner` 在审批 `edit_file` / `write_file` 时默认渲染红绿高亮上下文 unified diff，并支持一键切换查看原始 JSON 参数。
+  - **`Plan / Action` 硬双闸门运行模式**：全量工具标注 `isMutating`；切换至 `Plan` 只读规划模式时，同时在 Schema 暴露层裁剪所有写操作/执行工具（并同步裁剪 `deniedToolNames`）并在执行层由 `ToolPolicy` + `CodexToolBridge` 硬拦截；聊天输入框上方与「权限、审批与保活」设置页均提供一键切换。
+  - **工作区项目规则自动注入**：新增 `WorkspaceRulesLoader`，自动读取当前 `/root/workspace` 下的 `AGENTS.md` / `CLAUDE.md` / `CLAWCHAT.md`（最多 2 个文件、单文件 6,000 字符上限，不可覆盖安全与审批策略）并注入系统提示词。
+  - **轻量会话级 `todo_write` 工具**：新增 `SessionTodoStore` 与只读规划工具 `todo_write`（Action / Plan 双模式均可用），每轮迭代动态回注当前会话任务清单，删除/清空会话时自动释放内存。
+
+## v3.0.1 – v3.4.19 — Codex CLI、悬浮球、定时任务与体验演进（汇总）
+
+- **多引擎与多模态**：新增 Alpine PRoot 内置 OpenAI Codex CLI 引擎及本地回环 Streamable HTTP MCP 桥（`CodexToolBridge`）；新增多模型聚合配置、辅助/回退模型、文生图 / TTS / STT / 视频生成工具与内联 Chart / Mermaid / 数学公式渲染。
+- **系统集成与自动化**：新增全局系统悬浮球助手（`FloatingAssistService`，支持截屏/文字/语音速问）、基于 `AlarmManager` 的本地定时任务（`ScheduleService` / `ScheduleAlarmReceiver`）、应用内 GitHub Release 检查与 SHA-256 + 签名校验更新流程，以及工具审批策略升级（沙盒自动 / 仅高危 / 会话首次 / 每次询问 + 安全 bash 命令前缀一键放行）。
+- **流式性能与工作区体验**：引入 `streamingRevision` 节流刷新与粘性自动滚动、工作区文件浏览器与 Git diff 预览、多工作区切换与会话分支（fork）。
+
 ## v3.0.0 — 精简重构：口袋本地 Agent（对标 OpenMinis）
 
 本版聚焦「在 Android 手机本地运行的轻量个人 Agent 客户端」，移除非核心与过度工程化模块，并新增内置 WebView 浏览器自动化、Android 无障碍 UI 自动化、扩展手机原生能力与全面简化的现代 UI。此前未提交的 v2.19/v2.20 重型治理改动已保存在本地归档分支 `archive/v2.20-heavy`。

@@ -79,6 +79,17 @@ class BashTool extends Tool {
   String get name => 'bash';
 
   @override
+  bool get isMutating => true;
+
+  @override
+  String summarize(Map<String, dynamic> input) {
+    final cmd = input['command']?.toString().trim() ?? '';
+    if (cmd.isEmpty) return '执行命令';
+    final firstLine = cmd.split('\n').first.trim();
+    return firstLine.length > 60 ? '${firstLine.substring(0, 60)}...' : firstLine;
+  }
+
+  @override
   String get description =>
       'Execute a shell command in the Alpine Linux environment. '
       'Commands run inside a proot container with $_workingDir as the default directory. '

@@ -5,6 +5,14 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  String readMainActivitySources() {
+    return [
+      'android/app/src/main/kotlin/com/anka/clawbot/MainActivity.kt',
+      'android/app/src/main/kotlin/com/anka/clawbot/handlers/ProotChannelHandler.kt',
+      'android/app/src/main/kotlin/com/anka/clawbot/handlers/RootfsImportChannelHandler.kt',
+    ].map((path) => File(path).readAsStringSync()).join('\n');
+  }
+
   test('native normal file broker rejects symlinks and hard-link aliases', () {
     final source = File(
       'android/app/src/main/kotlin/com/anka/clawbot/BootstrapManager.kt',
@@ -63,9 +71,7 @@ void main() {
   });
 
   test('native import cancellation owns copy and extraction processes', () {
-    final activity = File(
-      'android/app/src/main/kotlin/com/anka/clawbot/MainActivity.kt',
-    ).readAsStringSync();
+    final activity = readMainActivitySources();
     final process = File(
       'android/app/src/main/kotlin/com/anka/clawbot/ProcessManager.kt',
     ).readAsStringSync();
@@ -112,17 +118,13 @@ void main() {
     ).readAsStringSync();
     final manifest =
         File('android/app/src/main/AndroidManifest.xml').readAsStringSync();
-    final activity = File(
-      'android/app/src/main/kotlin/com/anka/clawbot/MainActivity.kt',
-    ).readAsStringSync();
+    final activity = readMainActivitySources();
     final processManager = File(
       'android/app/src/main/kotlin/com/anka/clawbot/ProcessManager.kt',
     ).readAsStringSync();
     final agent = File(
       'android/app/src/main/kotlin/com/anka/clawbot/AgentTaskService.kt',
     ).readAsStringSync();
-    final terminalRuntime =
-        File('lib/services/terminal_runtime_session.dart').readAsStringSync();
     final terminalScreen =
         File('lib/screens/terminal_screen.dart').readAsStringSync();
 
@@ -276,8 +278,6 @@ void main() {
     expect(manifest, contains('.CommandCleanupJobService'));
     expect(manifest, contains('android.permission.BIND_JOB_SERVICE'));
     expect(activity, contains('CommandCleanupCoordinatorProvider.get'));
-    expect(activity, contains('"prepareTerminalLaunch"'));
-    expect(activity, contains('"validateTerminalLaunchCapability"'));
     expect(processManager, contains('coordinator.prepareLaunch('));
     expect(
         processManager, contains('startDirectCommand(cmd, env, operationId,'));
@@ -305,16 +305,6 @@ void main() {
       continuationPath.indexOf('coordinator.acknowledgeLaunchAbandoned('),
       lessThan(continuationPath.indexOf('val process = try')),
     );
-    expect(terminalRuntime, contains("Pty.start(\n      '/system/bin/sh'"));
-    expect(terminalRuntime, contains('launchGate.parentProcessId.toString()'));
-    expect(
-      terminalRuntime.indexOf('.prepareLaunch('),
-      lessThan(terminalRuntime.indexOf('final process = _processLauncher(')),
-    );
-    expect(
-      terminalRuntime.indexOf('.validateLaunchCapability('),
-      lessThan(terminalRuntime.indexOf('final process = _processLauncher(')),
-    );
     expect(
         terminalScreen, contains("Pty.start(\n        config['executable']!"));
     expect(terminalScreen, contains('_pty?.kill();'));
@@ -327,9 +317,7 @@ void main() {
   test('lark credentials are explicit, approved, and ephemeral', () {
     final bash = File('lib/services/tools/bash_tool.dart').readAsStringSync();
     final bridge = File('lib/services/native_bridge.dart').readAsStringSync();
-    final activity = File(
-      'android/app/src/main/kotlin/com/anka/clawbot/MainActivity.kt',
-    ).readAsStringSync();
+    final activity = readMainActivitySources();
     final process = File(
       'android/app/src/main/kotlin/com/anka/clawbot/ProcessManager.kt',
     ).readAsStringSync();
@@ -641,9 +629,7 @@ void main() {
       () {
     final source =
         File('android/app/src/main/cpp/secure_import.cpp').readAsStringSync();
-    final activity = File(
-      'android/app/src/main/kotlin/com/anka/clawbot/MainActivity.kt',
-    ).readAsStringSync();
+    final activity = readMainActivitySources();
 
     expect(source, contains('GetStringChars'));
     expect(source, contains('ReleaseStringChars'));
@@ -680,9 +666,7 @@ void main() {
     final kotlin = File(
       'android/app/src/main/kotlin/com/anka/clawbot/SecureImportNative.kt',
     ).readAsStringSync();
-    final activity = File(
-      'android/app/src/main/kotlin/com/anka/clawbot/MainActivity.kt',
-    ).readAsStringSync();
+    final activity = readMainActivitySources();
 
     expect(gradle, contains('externalNativeBuild'));
     expect(gradle, contains('src/main/cpp/CMakeLists.txt'));

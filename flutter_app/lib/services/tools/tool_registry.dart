@@ -10,12 +10,14 @@ import '../skill_service.dart';
 import 'android_ui_tool.dart';
 import 'bash_tool.dart';
 import 'browser_tool.dart';
+import 'edit_file_tool.dart';
 import 'env_var_tool.dart';
 import 'load_skill_tool.dart';
 import 'media_tools.dart';
 import 'memory_tools.dart';
 import 'phone_tools.dart';
 import 'read_file_tool.dart';
+import 'todo_write_tool.dart';
 import 'tool_policy.dart';
 import 'tool_result_formatter.dart';
 import 'untrusted_data_policy.dart';
@@ -58,6 +60,23 @@ abstract class Tool {
   String get name;
   String get description;
   Map<String, dynamic> get inputSchema;
+
+  /// Whether executing this tool can mutate workspace files, run arbitrary
+  /// commands, trigger side effects, or modify persistent state.
+  ///
+  /// Tools with `isMutating == true` are pruned from LLM tool schemas and
+  /// hard-blocked at execution time when [AgentMode.plan] is active.
+  bool get isMutating => false;
+
+  /// Short human-readable summary shown in tool cards and approval UIs.
+  String summarize(Map<String, dynamic> input) => name;
+
+  /// Optional rich preview (such as a contextual unified diff) built just
+  /// before prompting the user for approval.
+  Future<ToolApprovalPreview?> buildApprovalPreview(
+    Map<String, dynamic> input,
+  ) async =>
+      null;
 
   Future<String> execute(Map<String, dynamic> input);
 
@@ -149,6 +168,14 @@ class ToolRegistry {
       risk: ToolRisk.moderate,
     );
     registry.register(
+      EditFileTool(workspaceRoot: workspaceRoot),
+      risk: ToolRisk.moderate,
+    );
+    registry.register(
+      TodoWriteTool(),
+      risk: ToolRisk.safe,
+    );
+    registry.register(
       BrowserTool(browser: browserService),
       risk: ToolRisk.safe,
     );
@@ -237,12 +264,18 @@ class ToolRegistry {
     }
   }
 
-  List<ToolDefinition> getToolDefinitions({String? sessionId}) {
+  List<ToolDefinition> getToolDefinitions({
+    String? sessionId,
+    AgentMode agentMode = AgentMode.action,
+    Set<String> excludedToolNames = const {},
+  }) {
     final defs = _tools.values
         .where(
           (tool) =>
               _isVisible(tool.name) &&
-              _isToolAvailableForSession(tool, sessionId),
+              _isToolAvailableForSession(tool, sessionId) &&
+              !excludedToolNames.contains(tool.name) &&
+              !(agentMode == AgentMode.plan && tool.isMutating),
         )
         .map((t) => t.toDefinition())
         .toList();
@@ -317,16 +350,27 @@ class ToolRegistry {
 
   bool hasTool(String name) => _tools.containsKey(name);
 
+  Tool? getTool(String name) => _tools[name];
+
+  bool isMutatingFor(String name) => _tools[name]?.isMutating ?? true;
+
   ToolRisk riskFor(String name) => _risks[name] ?? ToolRisk.dangerous;
 
   List<String> get availableTools => availableToolsForSession();
 
-  List<String> availableToolsForSession({String? sessionId}) => _tools.values
-      .where((tool) =>
-          _isVisible(tool.name) &&
-          _isToolAvailableForSession(tool, sessionId))
-      .map((tool) => tool.name)
-      .toList();
+  List<String> availableToolsForSession({
+    String? sessionId,
+    AgentMode agentMode = AgentMode.action,
+    Set<String> excludedToolNames = const {},
+  }) =>
+      _tools.values
+          .where((tool) =>
+              _isVisible(tool.name) &&
+              _isToolAvailableForSession(tool, sessionId) &&
+              !excludedToolNames.contains(tool.name) &&
+              !(agentMode == AgentMode.plan && tool.isMutating))
+          .map((tool) => tool.name)
+          .toList();
 
   bool _isToolAvailableForSession(Tool tool, String? sessionId) {
     if (tool.name.startsWith('memory_')) {

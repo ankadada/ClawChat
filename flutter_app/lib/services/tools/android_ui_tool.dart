@@ -21,6 +21,9 @@ class AndroidUiTool extends Tool {
   String get name => 'android_ui';
 
   @override
+  bool get isMutating => true;
+
+  @override
   String get description =>
       'Inspect and interact with the current Android screen via the user-enabled '
       'Accessibility Service. Workflow: dump -> inspect numbered UI nodes -> '
