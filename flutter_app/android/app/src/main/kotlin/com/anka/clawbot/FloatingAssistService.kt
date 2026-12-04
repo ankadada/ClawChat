@@ -228,12 +228,15 @@ class FloatingAssistService : Service() {
     )
 
     // Active floating session state
-    internal var activeMode: String = "ask" // summarize | translate | ask
+    internal var activeMode: String = "ask" // summarize | translate | vision | ask
     internal var activeRequestId: String? = null
     internal var isStreaming: Boolean = false
+    internal var captureGeneration: Int = 0
     internal var currentPrompt: String = ""
     internal var currentTurnUserLabel: String = ""
     internal var currentScreenText: String = ""
+    internal var currentScreenImageBase64: String = ""
+    internal var currentScreenImageMime: String = ""
     internal var currentSourcePackage: String = ""
     internal var includeScreenInAsk: Boolean = false
     internal var currentResponseText: String = ""
@@ -347,6 +350,9 @@ class FloatingAssistService : Service() {
     }
 
     override fun onDestroy() {
+        captureGeneration++
+        currentScreenImageBase64 = ""
+        currentScreenImageMime = ""
         cancelActiveRequest(notifyDart = true)
         mainHandler.removeCallbacksAndMessages(null)
         snapAnimator?.cancel()
@@ -432,60 +438,16 @@ class FloatingAssistService : Service() {
         }
     }
 
-    // ── Action Dispatch (Summarize / Translate / Ask) ─────────────
-
-    internal fun launchScreenAction(mode: String) {
-        activeMode = mode
-        currentPrompt = ""
-        currentTurnUserLabel = if (mode == "summarize") "请总结当前屏幕内容" else "请翻译当前屏幕内容"
-        currentResponseText = ""
-        currentScreenText = ""
-        currentSourcePackage = ""
-        includeScreenInAsk = true
-        userScrolledOutputUp = false
-        conversationTurns.clear()
-        lastTurnCommitted = false
-
-        val capture = ClawAccessibilityService.captureScreenTextForFloating(
-            excludePackage = packageName,
-            maxChars = FloatingAssistLogic.MAX_SCREEN_TEXT_CHARS,
-        )
-        openOrResetPanel(mode = mode, showInput = false)
-
-        if (capture["ok"] != true) {
-            val errorMsg = capture["error"]?.toString() ?: "无法读取当前屏幕内容"
-            val needsA11y = capture["needsAccessibility"] == true
-            showPanelNotice(
-                message = errorMsg,
-                actionLabel = if (needsA11y) "去开启无障碍" else null,
-                onAction = if (needsA11y) {
-                    {
-                        closePanel(cancelRequest = true)
-                        openAccessibilitySettings()
-                    }
-                } else null,
-            )
-            setPanelLoading(false)
-            return
-        }
-
-        currentScreenText = capture["text"]?.toString().orEmpty()
-        currentSourcePackage = capture["packageName"]?.toString().orEmpty()
-        startStreamingRequest(
-            mode = mode,
-            prompt = "",
-            screenText = currentScreenText,
-            packageName = currentSourcePackage,
-            includeScreen = true,
-            history = emptyList(),
-        )
-    }
+    // ── Action Dispatch (Summarize / Translate / Vision / Ask) ────
 
     internal fun launchAskAction() {
+        captureGeneration++
         activeMode = "ask"
         currentPrompt = ""
         currentTurnUserLabel = ""
         currentResponseText = ""
+        currentScreenImageBase64 = ""
+        currentScreenImageMime = ""
         userScrolledOutputUp = false
         conversationTurns.clear()
         lastTurnCommitted = false
@@ -517,6 +479,8 @@ class FloatingAssistService : Service() {
         packageName: String,
         includeScreen: Boolean,
         history: List<Map<String, String>> = emptyList(),
+        screenImageBase64: String = "",
+        screenImageMime: String = "",
     ) {
         cancelActiveRequest(notifyDart = true)
         val reqId = UUID.randomUUID().toString()
@@ -532,13 +496,15 @@ class FloatingAssistService : Service() {
         panelRetryBtn?.visibility = View.GONE
         panelFollowUpBtn?.visibility = View.GONE
         panelHandoffBtn?.visibility = View.GONE
-        setPanelLoading(true, loadingHintForMode(mode))
+        setPanelLoading(true, loadingHintForMode(mode, hasImage = screenImageBase64.isNotBlank()))
 
         val payload = hashMapOf<String, Any?>(
             "requestId" to reqId,
             "mode" to mode,
             "prompt" to prompt,
             "screenText" to screenText,
+            "screenImageBase64" to screenImageBase64,
+            "screenImageMime" to screenImageMime,
             "packageName" to packageName,
             "includeScreen" to includeScreen,
             "history" to ArrayList(history),
@@ -677,6 +643,20 @@ class FloatingAssistService : Service() {
             val wrapped = HashMap<String, Any?>(payload).apply {
                 put("kind", kind)
             }
+            // Spill screenshot base64 into private cache file so Intent extra
+            // never approaches Android's 1 MB Binder TransactionTooLarge limit.
+            val imageB64 = wrapped["screenImageBase64"] as? String
+            if (!imageB64.isNullOrBlank()) {
+                try {
+                    val bytes = android.util.Base64.decode(imageB64, android.util.Base64.DEFAULT)
+                    val tmpFile = java.io.File(cacheDir, "floating_pending_screen.jpg")
+                    tmpFile.writeBytes(bytes)
+                    wrapped.remove("screenImageBase64")
+                    wrapped["screenImagePath"] = tmpFile.absolutePath
+                } catch (_: Exception) {
+                    wrapped.remove("screenImageBase64")
+                }
+            }
             val intent = Intent(applicationContext, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                 putExtra(EXTRA_FLOATING_PENDING_PAYLOAD, wrapped)
@@ -699,12 +679,14 @@ class FloatingAssistService : Service() {
     internal fun modeDisplayTitle(mode: String): String = when (mode) {
         "summarize" -> "✦ 识屏总结"
         "translate" -> "文 屏幕翻译"
+        "vision" -> "👁 视觉识屏"
         else -> "💬 随时问 AI"
     }
 
-    internal fun loadingHintForMode(mode: String): String = when (mode) {
-        "summarize" -> "正在识屏并提炼要点..."
-        "translate" -> "正在翻译当前屏幕..."
+    internal fun loadingHintForMode(mode: String, hasImage: Boolean = false): String = when (mode) {
+        "summarize" -> if (hasImage) "正在视觉识别并提炼要点..." else "正在识屏并提炼要点..."
+        "translate" -> if (hasImage) "正在视觉识别并翻译画面..." else "正在翻译当前屏幕..."
+        "vision" -> "正在视觉识别当前屏幕画面..."
         else -> "正在思考..."
     }
 

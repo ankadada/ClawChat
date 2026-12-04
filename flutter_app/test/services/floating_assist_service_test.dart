@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:clawchat/constants.dart';
+import 'package:clawchat/models/chat_models.dart';
 import 'package:clawchat/models/provider_profile.dart';
 import 'package:clawchat/providers/chat_provider.dart';
 import 'package:clawchat/screens/chat_sessions_screen.dart';
@@ -773,5 +774,236 @@ void main() {
         expect(tester.takeException(), isNull);
       },
     );
+  });
+
+  group('Two-layer visual screenshot fallback', () {
+    test('buildMessages attaches screenshot image block once on initial user turn only', () {
+      const req = FloatingAssistRequest(
+        requestId: 'vis-1',
+        mode: FloatingAssistMode.vision,
+        prompt: '这里面的价格是多少？',
+        screenText: '',
+        screenImageBase64: 'ZmFrZV9qcGVnX2J5dGVz',
+        screenImageMime: 'image/jpeg',
+        packageName: 'com.tencent.mm',
+        includeScreen: true,
+        history: [
+          FloatingAssistTurn(role: 'user', text: '请结合画面识别并总结当前屏幕内容'),
+          FloatingAssistTurn(role: 'assistant', text: '这是一张微信聊天截图。'),
+        ],
+      );
+
+      final messages = FloatingAssistPromptBuilder.buildMessages(req);
+      expect(messages.length, 3);
+      final firstContent = messages.first['content'];
+      expect(firstContent, isA<List>());
+      final blocks = firstContent as List;
+      expect(blocks.length, 2);
+      expect(blocks[1]['type'], 'image');
+      expect(blocks[1]['source']['media_type'], 'image/jpeg');
+      expect(blocks[1]['source']['data'], 'ZmFrZV9qcGVnX2J5dGVz');
+
+      // Follow-up user turn stays plain text (no duplicate image upload).
+      expect(messages.last['content'], isA<String>());
+      expect(messages.last['content'], '这里面的价格是多少？');
+    });
+
+    test('coordinator streams multimodal image payload to vision-capable models', () async {
+      _FakeStreamLlm? createdLlm;
+      final events = <({String type, String text})>[];
+      final coordinator = FloatingAssistCoordinator(
+        profileProvider: () => ProviderProfile(
+          id: 'p1',
+          name: 'Claude',
+          apiFormat: ProviderProfile.anthropicFormat,
+          baseUrl: 'https://api.anthropic.com',
+          apiKey: 'sk-test',
+          model: 'claude-sonnet-4-20250514',
+          maxTokens: 4096,
+          thinkingBudget: 0,
+          temperature: 0.7,
+        ),
+        baseUrlResolver: (p) => p.baseUrl,
+        modelResolver: (p) => p.effectiveModel,
+        apiFormatResolver: (_) => ApiFormat.anthropic,
+        envVarsProvider: () => const {},
+        workspaceRootProvider: () => '/root/workspace',
+        llmFactory: (cfg) {
+          createdLlm = _FakeStreamLlm(cfg, () async* {
+            yield TextDelta('微信截图显示一条会议提醒。');
+            yield StreamDone(const LlmResponse(
+              content: [ContentBlock(type: 'text', text: '微信截图显示一条会议提醒。')],
+              stopReason: 'end_turn',
+            ));
+          });
+          return createdLlm!;
+        },
+        codexFactory: () => _FakeCodexRunner(() => const Stream.empty()),
+        pushEvent: ({
+          required String requestId,
+          required String type,
+          required String text,
+          String? modelLabel,
+        }) async {
+          events.add((type: type, text: text));
+          return true;
+        },
+      );
+
+      await coordinator.handleRequest(const FloatingAssistRequest(
+        requestId: 'vis-run-1',
+        mode: FloatingAssistMode.summarize,
+        prompt: '',
+        screenText: '',
+        screenImageBase64: 'ZmFrZV9qcGVn',
+        packageName: 'com.tencent.mm',
+        includeScreen: true,
+      ));
+
+      expect(createdLlm, isNotNull);
+      final firstContent = createdLlm!.lastMessages!.first['content'];
+      expect(firstContent, isA<List>());
+      expect((firstContent as List).any((b) => b['type'] == 'image'), isTrue);
+      expect(events.any((e) => e.type == 'done' && e.text.contains('会议提醒')), isTrue);
+    });
+
+    test('coordinator returns actionable notice for text-only model and Codex CLI on image-only capture', () async {
+      final events = <({String type, String text})>[];
+      final textOnlyCoord = FloatingAssistCoordinator(
+        profileProvider: () => ProviderProfile(
+          id: 'p2',
+          name: 'DeepSeek',
+          apiFormat: ProviderProfile.openaiFormat,
+          baseUrl: 'https://api.deepseek.com',
+          apiKey: 'sk-ds',
+          model: 'deepseek-reasoner',
+          maxTokens: 4096,
+          thinkingBudget: 0,
+          temperature: 0.7,
+        ),
+        baseUrlResolver: (p) => p.baseUrl,
+        modelResolver: (p) => p.effectiveModel,
+        apiFormatResolver: (_) => ApiFormat.openai,
+        envVarsProvider: () => const {},
+        workspaceRootProvider: () => '/root/workspace',
+        llmFactory: (cfg) => _FakeStreamLlm(cfg, () => const Stream.empty()),
+        codexFactory: () => _FakeCodexRunner(() => const Stream.empty()),
+        pushEvent: ({
+          required String requestId,
+          required String type,
+          required String text,
+          String? modelLabel,
+        }) async {
+          events.add((type: type, text: text));
+          return true;
+        },
+      );
+
+      await textOnlyCoord.handleRequest(const FloatingAssistRequest(
+        requestId: 'vis-textonly',
+        mode: FloatingAssistMode.vision,
+        prompt: '',
+        screenText: '',
+        screenImageBase64: 'ZmFrZV9qcGVn',
+        packageName: 'com.tencent.mm',
+        includeScreen: true,
+      ));
+
+      expect(events.length, 1);
+      expect(events.first.type, 'error');
+      expect(events.first.text, contains('不支持视觉识图'));
+
+      // Also guard sparse WeChat chrome (< 40 chars) + screenshot fallback on text-only model.
+      events.clear();
+      await textOnlyCoord.handleRequest(const FloatingAssistRequest(
+        requestId: 'vis-textonly-sparse',
+        mode: FloatingAssistMode.summarize,
+        prompt: '',
+        screenText: '微信\n按住 说话',
+        screenImageBase64: 'ZmFrZV9qcGVn',
+        packageName: 'com.tencent.mm',
+        includeScreen: true,
+      ));
+      expect(events.length, 1);
+      expect(events.first.type, 'error');
+      expect(events.first.text, contains('不支持视觉识图'));
+
+      events.clear();
+      final codexCoord = FloatingAssistCoordinator(
+        profileProvider: () => ProviderProfile(
+          id: 'p3',
+          name: 'Codex',
+          apiFormat: ProviderProfile.codexCliFormat,
+          baseUrl: '',
+          apiKey: '',
+          model: 'gpt-5-codex',
+          maxTokens: 4096,
+          thinkingBudget: 0,
+          temperature: 0.7,
+        ),
+        baseUrlResolver: (p) => p.baseUrl,
+        modelResolver: (p) => p.effectiveModel,
+        apiFormatResolver: (_) => ApiFormat.openai,
+        envVarsProvider: () => const {},
+        workspaceRootProvider: () => '/root/workspace',
+        llmFactory: (cfg) => _FakeStreamLlm(cfg, () => const Stream.empty()),
+        codexFactory: () => _FakeCodexRunner(() => const Stream.empty()),
+        pushEvent: ({
+          required String requestId,
+          required String type,
+          required String text,
+          String? modelLabel,
+        }) async {
+          events.add((type: type, text: text));
+          return true;
+        },
+      );
+
+      await codexCoord.handleRequest(const FloatingAssistRequest(
+        requestId: 'vis-codex',
+        mode: FloatingAssistMode.vision,
+        prompt: '',
+        screenText: '',
+        screenImageBase64: 'ZmFrZV9qcGVn',
+        packageName: 'com.tencent.mm',
+        includeScreen: true,
+      ));
+
+      expect(events.length, 1);
+      expect(events.first.type, 'error');
+      expect(events.first.text, contains('Codex CLI'));
+    });
+
+    test('handleFloatingAssistHandoff preserves captured screenshot as ImageContent', () async {
+      final prefs = PreferencesService();
+      await prefs.init();
+      final provider = ChatProvider(
+        prefs: prefs,
+        draftStore: DraftStore(storage: _MemDraftStorage()),
+        skillService: SkillService(
+          assetLoader: (_) async => throw StateError('skip'),
+        ),
+        browserService: BrowserService(),
+      );
+      addTearDown(provider.dispose);
+
+      final session = await provider.handleFloatingAssistHandoff(
+        const FloatingAssistHandoff(
+          mode: FloatingAssistMode.vision,
+          prompt: '',
+          screenText: '',
+          screenImageBase64: 'ZmFrZV9qcGVn',
+          screenImageMime: 'image/jpeg',
+          packageName: 'com.tencent.mm',
+          responseText: '画面显示一条微信聊天记录。',
+        ),
+      );
+
+      expect(session.title, '悬浮视觉识屏');
+      expect(session.messages.length, 2);
+      final userBlocks = session.messages.first.content;
+      expect(userBlocks.whereType<ImageContent>(), hasLength(1));
+      expect(userBlocks.whereType<ImageContent>().single.data, 'ZmFrZV9qcGVn');
+    });
   });
 }

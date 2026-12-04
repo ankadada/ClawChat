@@ -457,11 +457,15 @@ internal fun FloatingAssistService.refreshAttachChipUi() {
     val chip = panelAttachChip ?: return
     val p = currentPalette()
     val hasText = currentScreenText.isNotBlank()
-    val active = includeScreenInAsk && hasText
+    val hasImage = currentScreenImageBase64.isNotBlank()
+    val hasAny = hasText || hasImage
+    val active = includeScreenInAsk && hasAny
     chip.text = when {
+        active && hasImage -> "✓ 已附带屏幕截图"
         active -> "✓ 已附带屏幕 (${currentScreenText.length}字)"
+        hasImage -> "+ 附带屏幕截图"
         hasText -> "+ 附带当前屏幕"
-        else -> "+ 附带屏幕（需无障碍）"
+        else -> "+ 附带当前屏幕"
     }
     chip.setTextColor(if (active) p.accent else p.mutedText)
     chip.background = GradientDrawable().apply {
@@ -477,30 +481,15 @@ internal fun FloatingAssistService.toggleAttachScreenChip() {
         refreshAttachChipUi()
         return
     }
-    if (currentScreenText.isBlank()) {
-        val capture = ClawAccessibilityService.captureScreenTextForFloating(
-            excludePackage = packageName,
-            maxChars = FloatingAssistLogic.MAX_SCREEN_TEXT_CHARS,
+    val needsVisualUpgrade = currentScreenImageBase64.isBlank() &&
+        FloatingAssistLogic.shouldFallbackToScreenshot(
+            extractedText = currentScreenText,
+            blocked = false,
+            needsAccessibility = false,
         )
-        if (capture["ok"] == true) {
-            currentScreenText = capture["text"]?.toString().orEmpty()
-            currentSourcePackage = capture["packageName"]?.toString().orEmpty()
-            hidePanelNotice()
-        } else {
-            val msg = capture["error"]?.toString() ?: "无法读取当前屏幕内容"
-            val needsA11y = capture["needsAccessibility"] == true
-            showPanelNotice(
-                message = msg,
-                actionLabel = if (needsA11y) "去开启无障碍" else null,
-                onAction = if (needsA11y) {
-                    {
-                        closePanel(cancelRequest = true)
-                        openAccessibilitySettings()
-                    }
-                } else null,
-            )
-            return
-        }
+    if (!hasCapturedScreenContext() || needsVisualUpgrade) {
+        captureScreenForAskAttach()
+        return
     }
     includeScreenInAsk = true
     refreshAttachChipUi()
@@ -548,15 +537,17 @@ internal fun FloatingAssistService.submitAskInput() {
         mode = "ask",
         prompt = text,
         screenText = if (includeScreenInAsk) currentScreenText else "",
+        screenImageBase64 = if (includeScreenInAsk) currentScreenImageBase64 else "",
+        screenImageMime = if (includeScreenInAsk) currentScreenImageMime else "",
         packageName = currentSourcePackage,
-        includeScreen = includeScreenInAsk && currentScreenText.isNotBlank(),
+        includeScreen = includeScreenInAsk && hasCapturedScreenContext(),
         history = snapshotConversationTurns(),
     )
 }
 
 internal fun FloatingAssistService.revealFollowUpInput() {
     panelInputContainer?.visibility = View.VISIBLE
-    if (currentScreenText.isNotBlank()) {
+    if (hasCapturedScreenContext()) {
         includeScreenInAsk = true
         refreshAttachChipUi()
     }
@@ -567,7 +558,7 @@ internal fun FloatingAssistService.revealFollowUpInput() {
     )
     panelScrollView?.requestLayout()
     panelInputEdit?.setText("")
-    panelInputEdit?.hint = if (currentScreenText.isNotBlank()) {
+    panelInputEdit?.hint = if (hasCapturedScreenContext()) {
         "继续追问上一轮回答或屏幕内容..."
     } else {
         "继续追问上一轮回答..."
@@ -582,18 +573,24 @@ internal fun FloatingAssistService.retryCurrentRequest() {
         conversationTurns.removeAt(conversationTurns.lastIndex)
         lastTurnCommitted = false
     }
-    if (activeMode == "summarize" || activeMode == "translate") {
-        if (currentScreenText.isBlank()) {
-            launchScreenAction(activeMode)
+    if (activeMode == "summarize" || activeMode == "translate" || activeMode == "vision") {
+        if (!hasCapturedScreenContext()) {
+            launchScreenAction(activeMode, forceVision = activeMode == "vision")
             return
         }
-        currentTurnUserLabel = if (activeMode == "summarize") "请总结当前屏幕内容" else "请翻译当前屏幕内容"
+        currentTurnUserLabel = when (activeMode) {
+            "summarize" -> "请总结当前屏幕内容"
+            "translate" -> "请翻译当前屏幕内容"
+            else -> "请结合画面识别并总结当前屏幕内容"
+        }
         currentResponseText = ""
         userScrolledOutputUp = false
         startStreamingRequest(
             mode = activeMode,
             prompt = "",
             screenText = currentScreenText,
+            screenImageBase64 = currentScreenImageBase64,
+            screenImageMime = currentScreenImageMime,
             packageName = currentSourcePackage,
             includeScreen = true,
             history = snapshotConversationTurns(),
@@ -613,8 +610,10 @@ internal fun FloatingAssistService.retryCurrentRequest() {
         mode = "ask",
         prompt = prompt,
         screenText = if (includeScreenInAsk) currentScreenText else "",
+        screenImageBase64 = if (includeScreenInAsk) currentScreenImageBase64 else "",
+        screenImageMime = if (includeScreenInAsk) currentScreenImageMime else "",
         packageName = currentSourcePackage,
-        includeScreen = includeScreenInAsk && currentScreenText.isNotBlank(),
+        includeScreen = includeScreenInAsk && hasCapturedScreenContext(),
         history = snapshotConversationTurns(),
     )
 }
@@ -649,10 +648,13 @@ internal fun FloatingAssistService.handoffToFullChat() {
         handoffHistory.add(hashMapOf("role" to "user", "text" to pendingUser))
         handoffHistory.add(hashMapOf("role" to "assistant", "text" to currentResponseText))
     }
+    val attachScreen = activeMode != "ask" || includeScreenInAsk
     val payload = hashMapOf<String, Any?>(
         "mode" to activeMode,
         "prompt" to currentPrompt,
-        "screenText" to (if (activeMode == "ask" && !includeScreenInAsk) "" else currentScreenText),
+        "screenText" to (if (attachScreen) currentScreenText else ""),
+        "screenImageBase64" to (if (attachScreen) currentScreenImageBase64 else ""),
+        "screenImageMime" to (if (attachScreen) currentScreenImageMime else ""),
         "packageName" to currentSourcePackage,
         "responseText" to currentResponseText,
         "history" to handoffHistory,
@@ -716,12 +718,15 @@ internal fun FloatingAssistService.updateFooterForSettledState() {
 
 internal fun FloatingAssistService.closePanel(cancelRequest: Boolean, clearHistory: Boolean = true) {
     if (cancelRequest) {
+        captureGeneration++
         cancelActiveRequest(notifyDart = true)
     }
     if (clearHistory) {
         conversationTurns.clear()
         lastTurnCommitted = false
         currentTurnUserLabel = ""
+        currentScreenImageBase64 = ""
+        currentScreenImageMime = ""
     }
     copyFeedbackRunnable?.let { mainHandler.removeCallbacks(it) }
     copyFeedbackRunnable = null

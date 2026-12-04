@@ -1,5 +1,18 @@
 # Changelog
 
+## v3.5.1 — 微信及复杂界面双层识屏升级（增强无障碍 + Android 11+ 视觉截屏兜底）
+
+针对微信（自绘气泡、小程序、公众号 XWeb、多窗口与图片消息）等第三方应用无障碍读字受限的场景，落地「增强无障碍遍历 + Android 11+ 视觉截屏多模态兜底」双层识屏架构：
+
+- **Layer 1：增强无障碍多窗口与可见视口遍历**
+  - `accessibility_service_config.xml` 新增 `flagIncludeNotImportantViews` 与 `android:canTakeScreenshot="true"`。
+  - `ClawAccessibilityService.kt` 升级为多 `TYPE_APPLICATION` 窗口优先级遍历（先校验全部可见窗口敏感包名黑名单再提取文本，保障支付/银行拦截不可绕过）、放宽遍历深度与节点上限，并在父容器误报 `isVisibleToUser=false` 时不提前剪断子树，结合屏幕视口交集过滤离屏 Tab/列表项。
+- **Layer 2：Android 11+ `takeScreenshot` 视觉识屏兜底与「视觉识屏」入口**
+  - 新增 `ScreenCaptureHelper.kt` 与 `FloatingScreenCaptureController.kt`：当「识屏总结 / 屏幕翻译 / 附带当前屏幕」提取文字为空或仅剩少量导航壳文字（< 40 字）时，自动隐藏悬浮球/面板、静默截取并等比缩放压缩当前画面（最长边 ≤ 1280px，JPEG ≤ 350KB），直接交由多模态视觉模型解读；仍严格遵循系统 `FLAG_SECURE` 与金融包名黑名单。
+  - 悬浮球快捷菜单新增「视觉识屏」入口，可直接强制视觉读图；「转入完整对话」与冷启动 Intent（经私有缓存文件避免 Binder 1MB 超限）均保留屏幕截图作为内联图片消息。
+  - 当当前配置为纯文本模型或 Codex CLI 且仅捕获到画面时，返回清晰的切换多模态模型引导，避免无效调用。
+- **`android_ui` 工具视觉能力**：新增 `action="screenshot"`，支持 Agent 在 `dump` 节点稀疏时截取当前屏幕并返回不可信多模态图像块。
+
 ## v3.5.0 — 零功能损失瘦身、模块化重构与 Agent 核心能力升级
 
 本版完成三件事：在不删减任何有效功能的前提下彻底清理 v2.x 遗留死代码并拆分 8 个 Dart/Kotlin 巨石文件；建立 CI 级文件体积棘轮与 MethodChannel 活性守卫防止再次回涨；吸收 DroidAgent 思路落地 `edit_file` + 差异审批、`Plan / Action` 只读硬闸门、工作区规则自动注入与会话级 `todo_write`。

@@ -209,6 +209,22 @@ class MainActivity : FlutterActivity() {
         for ((k, v) in raw) {
             if (k is String) payload[k] = v
         }
+        val imagePath = payload.remove("screenImagePath")?.toString()?.trim().orEmpty()
+        if (imagePath.isNotEmpty() && (payload["screenImageBase64"] as? String).isNullOrBlank()) {
+            try {
+                val cacheRoot = cacheDir.canonicalFile
+                val file = java.io.File(imagePath).canonicalFile
+                if (file.path.startsWith(cacheRoot.path + java.io.File.separator) && file.isFile) {
+                    val bytes = file.readBytes()
+                    file.delete()
+                    if (bytes.isNotEmpty() && bytes.size <= 1024 * 1024) {
+                        payload["screenImageBase64"] =
+                            android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
         pendingFloatingPayload = payload
         val channel = floatingCallbackOwners.values.firstOrNull()?.first ?: return
         safeRunOnUiThread {

@@ -22,6 +22,10 @@ class ClawAccessibilityServiceTest {
         val result = ClawAccessibilityService.dispatch("dump", emptyMap())
         assertEquals(false, result["ok"])
         assertTrue((result["error"] as String).contains("not enabled"))
+
+        val shotResult = ClawAccessibilityService.dispatch("screenshot", emptyMap())
+        assertEquals(false, shotResult["ok"])
+        assertTrue((shotResult["error"] as String).contains("not enabled"))
     }
 
     @Test

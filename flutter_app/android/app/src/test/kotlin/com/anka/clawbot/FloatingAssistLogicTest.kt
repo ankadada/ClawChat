@@ -185,4 +185,33 @@ class FloatingAssistLogicTest {
         assertEquals(false, result["ok"])
         assertEquals(true, result["needsAccessibility"])
     }
+
+    @Test
+    fun shouldFallbackToScreenshotHandlesWeChatSparseChromeRichTextAndBlocks() {
+        // Empty or sparse WeChat chrome (< 40 chars / <= 2 short lines) triggers visual fallback
+        assertTrue(FloatingAssistLogic.shouldFallbackToScreenshot("", blocked = false, needsAccessibility = false))
+        assertTrue(FloatingAssistLogic.shouldFallbackToScreenshot("微信\n按住 说话", blocked = false, needsAccessibility = false))
+        assertTrue(FloatingAssistLogic.shouldFallbackToScreenshot("张三\n更多功能按钮", blocked = false, needsAccessibility = false))
+
+        // Rich extracted text does not need screenshot fallback
+        val rich = "第一条消息内容足够长，包含完整的上下文信息。\n第二条消息补充了关键时间地点。\n第三条消息确认最终安排。"
+        assertFalse(FloatingAssistLogic.shouldFallbackToScreenshot(rich, blocked = false, needsAccessibility = false))
+
+        // Blocked sensitive apps and offline accessibility NEVER fall back to screenshot
+        assertFalse(FloatingAssistLogic.shouldFallbackToScreenshot("", blocked = true, needsAccessibility = false))
+        assertFalse(FloatingAssistLogic.shouldFallbackToScreenshot("", blocked = false, needsAccessibility = true))
+    }
+
+    @Test
+    fun computeScaledDimensionsPreservesAspectRatioWithoutUpscaling() {
+        // Portrait 1080x2400 -> longest edge 1280 => 576x1280
+        assertEquals(576 to 1280, FloatingAssistLogic.computeScaledDimensions(1080, 2400, 1280))
+        // Landscape 2400x1080 -> 1280x576
+        assertEquals(1280 to 576, FloatingAssistLogic.computeScaledDimensions(2400, 1080, 1280))
+        // Already smaller than maxDim -> unchanged (no upscaling)
+        assertEquals(720 to 1080, FloatingAssistLogic.computeScaledDimensions(720, 1080, 1280))
+        // Invalid zero/negative inputs fail safely
+        assertEquals(0 to 0, FloatingAssistLogic.computeScaledDimensions(0, 1080, 1280))
+        assertEquals(0 to 0, FloatingAssistLogic.computeScaledDimensions(1080, -1, 1280))
+    }
 }

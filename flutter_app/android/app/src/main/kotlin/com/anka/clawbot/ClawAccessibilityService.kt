@@ -92,6 +92,10 @@ class ClawAccessibilityService : AccessibilityService() {
                     maxChars = (params["maxChars"] as? Number)?.toInt()
                         ?: FloatingAssistLogic.MAX_SCREEN_TEXT_CHARS,
                 )
+                "screenshot" -> ScreenCaptureHelper.captureScreenshotSync(
+                    service = this,
+                    excludePackage = params["excludePackage"]?.toString() ?: packageName,
+                )
                 else -> mapOf("ok" to false, "error" to "Unknown android_ui action: $action")
             }
         } catch (e: Exception) {
@@ -109,78 +113,163 @@ class ClawAccessibilityService : AccessibilityService() {
     }
 
     private fun dumpUiTree(): Map<String, Any?> {
-        val root = rootInActiveWindow
-            ?: return mapOf("ok" to false, "error" to "No active window available.")
+        val roots = resolveTargetApplicationRoots(excludePackage = "")
+        if (roots.isEmpty()) {
+            return mapOf("ok" to false, "error" to "No active window available.")
+        }
         val metrics = resources.displayMetrics
+        val screenRect = Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
         val collected = mutableListOf<SnapshotNode>()
         try {
-            val pkg = root.packageName?.toString() ?: lastPackageName
-            if (pkg.isNotBlank()) lastPackageName = pkg
-            collectNodes(root, collected, depth = 0)
+            val primaryPkg = roots.first().packageName?.toString().orEmpty().ifBlank { lastPackageName }
+            if (primaryPkg.isNotBlank()) lastPackageName = primaryPkg
+            val samePkgRoots = roots.filter {
+                val p = it.packageName?.toString().orEmpty()
+                primaryPkg.isEmpty() || p == primaryPkg
+            }
+            for (root in samePkgRoots) {
+                if (collected.size >= MAX_SNAPSHOT_NODES) break
+                collectNodes(root, collected, screenRect, depth = 0)
+            }
+            if (collected.isEmpty()) {
+                for (root in roots) {
+                    if (root in samePkgRoots) continue
+                    if (collected.size >= MAX_SNAPSHOT_NODES) break
+                    collectNodes(root, collected, screenRect, depth = 0)
+                }
+            }
             lastSnapshot = collected.toList()
             return mapOf(
                 "ok" to true,
-                "packageName" to pkg,
+                "packageName" to primaryPkg,
                 "screenWidth" to metrics.widthPixels,
                 "screenHeight" to metrics.heightPixels,
                 "nodes" to collected.map { it.toMap() },
             )
         } finally {
-            root.recycle()
+            for (root in roots) {
+                try {
+                    root.recycle()
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    /**
+     * Inspects candidate foreground windows for sensitive banking/payment apps
+     * before triggering visual screenshot capture.
+     */
+    internal fun inspectForegroundPackageForCapture(excludePackage: String): Pair<String, Boolean> {
+        val roots = resolveTargetApplicationRoots(excludePackage)
+        try {
+            if (roots.isEmpty()) {
+                val fallbackPkg = if (lastPackageName != excludePackage) lastPackageName else ""
+                return fallbackPkg to FloatingAssistLogic.isSensitivePackage(fallbackPkg)
+            }
+            for (root in roots) {
+                val pkg = root.packageName?.toString().orEmpty()
+                if (FloatingAssistLogic.isSensitivePackage(pkg)) {
+                    return pkg to true
+                }
+            }
+            val topPkg = roots.first().packageName?.toString().orEmpty()
+            return topPkg to false
+        } finally {
+            for (root in roots) {
+                try {
+                    root.recycle()
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
     /**
      * On-demand read-only visible text capture for the Floating Assist Ball.
-     * Prefers the topmost non-ClawChat application window so reading still
-     * works while our own floating overlay panel is open, and strictly skips
-     * password fields and sensitive payment/banking apps.
+     * Traverses non-ClawChat application windows in priority order so multi-
+     * window apps (e.g. WeChat mini-programs, XWeb articles, floating sheets)
+     * still yield text, while strictly skipping password fields and blocking
+     * sensitive payment/banking apps across all visible windows.
      */
     fun captureVisibleScreenText(
         excludePackage: String = packageName,
         maxChars: Int = FloatingAssistLogic.MAX_SCREEN_TEXT_CHARS,
     ): Map<String, Any?> {
-        val targetRoot = resolveTargetApplicationRoot(excludePackage)
-            ?: return mapOf(
+        val roots = resolveTargetApplicationRoots(excludePackage)
+        if (roots.isEmpty()) {
+            return mapOf(
                 "ok" to false,
                 "error" to "当前屏幕没有可读取的应用内容",
             )
+        }
+        val metrics = resources.displayMetrics
+        val screenRect = Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
         try {
-            val pkg = targetRoot.packageName?.toString().orEmpty()
-            if (FloatingAssistLogic.isSensitivePackage(pkg)) {
-                return mapOf(
-                    "ok" to false,
-                    "blocked" to true,
-                    "packageName" to pkg,
-                    "error" to "为保护隐私，支付与银行类应用不支持识屏读取",
-                )
+            // Security invariant: block if ANY visible candidate app window is sensitive.
+            for (root in roots) {
+                val pkg = root.packageName?.toString().orEmpty()
+                if (FloatingAssistLogic.isSensitivePackage(pkg)) {
+                    return mapOf(
+                        "ok" to false,
+                        "blocked" to true,
+                        "packageName" to pkg,
+                        "error" to "为保护隐私，支付与银行类应用不支持识屏读取",
+                    )
+                }
             }
+
+            val topPkg = roots.first().packageName?.toString().orEmpty()
+            val primaryRoots = roots.filter { it.packageName?.toString().orEmpty() == topPkg }
+            val secondaryRoots = roots.filter { it.packageName?.toString().orEmpty() != topPkg }
+
             val collected = ArrayList<FloatingAssistLogic.ScreenTextItem>(64)
-            collectVisibleTextItems(targetRoot, collected, depth = 0)
+            val relaxedFallback = ArrayList<FloatingAssistLogic.ScreenTextItem>(64)
+            for (root in primaryRoots) {
+                collectVisibleTextItems(root, collected, relaxedFallback, screenRect, depth = 0)
+            }
+            var chosenPkg = topPkg
+            if (collected.isEmpty() && relaxedFallback.isEmpty()) {
+                for (root in secondaryRoots) {
+                    collectVisibleTextItems(root, collected, relaxedFallback, screenRect, depth = 0)
+                    if (collected.isNotEmpty() || relaxedFallback.isNotEmpty()) {
+                        chosenPkg = root.packageName?.toString().orEmpty().ifBlank { topPkg }
+                        break
+                    }
+                }
+            }
+
+            val sourceItems = if (collected.isNotEmpty()) collected else relaxedFallback
             val text = FloatingAssistLogic.extractVisibleScreenText(
-                collected,
+                sourceItems,
                 maxChars = maxChars.coerceIn(200, 8000),
             )
             if (text.isBlank()) {
                 return mapOf(
                     "ok" to false,
-                    "packageName" to pkg,
+                    "packageName" to chosenPkg,
                     "error" to "未在当前页面读取到文字内容（图片或画布类界面可能不支持无障碍读字）",
                 )
             }
             return mapOf(
                 "ok" to true,
-                "packageName" to pkg,
+                "packageName" to chosenPkg,
                 "text" to text,
                 "charCount" to text.length,
             )
         } finally {
-            targetRoot.recycle()
+            for (root in roots) {
+                try {
+                    root.recycle()
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
-    private fun resolveTargetApplicationRoot(excludePackage: String): AccessibilityNodeInfo? {
+    private fun resolveTargetApplicationRoots(excludePackage: String): List<AccessibilityNodeInfo> {
         val excluded = excludePackage.trim()
+        val roots = ArrayList<AccessibilityNodeInfo>(4)
         try {
             val allWindows = windows
             if (!allWindows.isNullOrEmpty()) {
@@ -194,56 +283,79 @@ class ClawAccessibilityService : AccessibilityService() {
                 for (win in appWindows) {
                     val root = win.root ?: continue
                     val pkg = root.packageName?.toString().orEmpty()
-                    if (pkg.isNotEmpty() && pkg != excluded) {
-                        return root
+                    if (pkg.isNotEmpty() && (excluded.isEmpty() || pkg != excluded)) {
+                        roots.add(root)
+                    } else {
+                        root.recycle()
                     }
-                    root.recycle()
                 }
             }
         } catch (_: Exception) {
             // Fall through to rootInActiveWindow if interactive windows are unavailable.
         }
-        val active = rootInActiveWindow ?: return null
+        if (roots.isNotEmpty()) return roots
+
+        val active = rootInActiveWindow ?: return emptyList()
         val activePkg = active.packageName?.toString().orEmpty()
-        if (activePkg == excluded) {
+        if (excluded.isNotEmpty() && activePkg == excluded) {
             active.recycle()
-            return null
+            return emptyList()
         }
-        return active
+        return listOf(active)
     }
 
     private fun collectVisibleTextItems(
         node: AccessibilityNodeInfo,
         out: MutableList<FloatingAssistLogic.ScreenTextItem>,
+        relaxedFallback: MutableList<FloatingAssistLogic.ScreenTextItem>,
+        screenRect: Rect,
         depth: Int,
     ) {
         if (depth > MAX_CAPTURE_DEPTH || out.size >= MAX_CAPTURE_ITEMS) return
-        if (!node.isVisibleToUser || node.isPassword) return
+        if (node.isPassword) return
 
+        val visible = node.isVisibleToUser
         val rawText = node.text?.toString()?.trim().orEmpty()
         val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
         val chosen = if (rawText.isNotEmpty()) rawText else rawDesc
         if (chosen.isNotEmpty()) {
             val bounds = Rect()
             node.getBoundsInScreen(bounds)
-            if (!bounds.isEmpty) {
-                out.add(
-                    FloatingAssistLogic.ScreenTextItem(
-                        text = chosen.take(600),
-                        top = bounds.top,
-                        visible = true,
-                        isPassword = false,
-                    ),
-                )
+            val onScreen = !bounds.isEmpty &&
+                (screenRect.isEmpty || Rect.intersects(screenRect, bounds))
+            if (onScreen) {
+                if (visible) {
+                    out.add(
+                        FloatingAssistLogic.ScreenTextItem(
+                            text = chosen.take(600),
+                            top = bounds.top,
+                            visible = true,
+                            isPassword = false,
+                        ),
+                    )
+                } else if (node.childCount == 0 && relaxedFallback.size < MAX_CAPTURE_ITEMS) {
+                    // WeChat / XWeb custom views sometimes misreport isVisibleToUser=false
+                    // even when bounds lie squarely inside the active viewport.
+                    relaxedFallback.add(
+                        FloatingAssistLogic.ScreenTextItem(
+                            text = chosen.take(600),
+                            top = bounds.top,
+                            visible = true,
+                            isPassword = false,
+                        ),
+                    )
+                }
             }
         }
 
+        // Do NOT early-return when `!visible`: custom containers (WeChat/XWeb)
+        // frequently report invisible parents around visible child text nodes.
         val count = node.childCount
         for (i in 0 until count) {
             if (out.size >= MAX_CAPTURE_ITEMS) break
             val child = node.getChild(i) ?: continue
             try {
-                collectVisibleTextItems(child, out, depth + 1)
+                collectVisibleTextItems(child, out, relaxedFallback, screenRect, depth + 1)
             } finally {
                 child.recycle()
             }
@@ -253,11 +365,13 @@ class ClawAccessibilityService : AccessibilityService() {
     private fun collectNodes(
         node: AccessibilityNodeInfo,
         out: MutableList<SnapshotNode>,
+        screenRect: Rect,
         depth: Int,
     ) {
         if (depth > MAX_TREE_DEPTH || out.size >= MAX_SNAPSHOT_NODES) return
-        if (!node.isVisibleToUser) return
+        if (node.isPassword) return
 
+        val visible = node.isVisibleToUser
         val text = (node.text?.toString() ?: "").trim().take(120)
         val desc = (node.contentDescription?.toString() ?: "").trim().take(120)
         val clickable = node.isClickable
@@ -267,7 +381,9 @@ class ClawAccessibilityService : AccessibilityService() {
         val bounds = Rect()
         node.getBoundsInScreen(bounds)
 
-        val meaningful = !bounds.isEmpty &&
+        val onScreen = !bounds.isEmpty &&
+            (screenRect.isEmpty || Rect.intersects(screenRect, bounds))
+        val meaningful = visible && onScreen &&
             (clickable || editable || scrollable || text.isNotEmpty() || desc.isNotEmpty())
         if (meaningful) {
             val simpleClass = (node.className?.toString() ?: "View").substringAfterLast('.')
@@ -291,7 +407,7 @@ class ClawAccessibilityService : AccessibilityService() {
             if (out.size >= MAX_SNAPSHOT_NODES) break
             val child = node.getChild(i) ?: continue
             try {
-                collectNodes(child, out, depth + 1)
+                collectNodes(child, out, screenRect, depth + 1)
             } finally {
                 child.recycle()
             }
@@ -533,14 +649,39 @@ class ClawAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        const val MAX_TREE_DEPTH = 24
-        const val MAX_SNAPSHOT_NODES = 120
-        const val MAX_CAPTURE_DEPTH = 28
-        const val MAX_CAPTURE_ITEMS = 280
+        const val MAX_TREE_DEPTH = 36
+        const val MAX_SNAPSHOT_NODES = 160
+        const val MAX_CAPTURE_DEPTH = 48
+        const val MAX_CAPTURE_ITEMS = 400
 
         private val instanceRef = AtomicReference<ClawAccessibilityService?>(null)
 
         fun isRunning(): Boolean = instanceRef.get() != null
+
+        fun captureScreenImageForFloating(
+            excludePackage: String = "com.anka.clawbot",
+            onResult: (Map<String, Any?>) -> Unit,
+        ) {
+            val svc = instanceRef.get()
+            if (svc == null) {
+                onResult(
+                    mapOf(
+                        "ok" to false,
+                        "needsAccessibility" to true,
+                        "error" to "请先在系统无障碍中开启「ClawChat」以使用识屏和视觉截图",
+                    ),
+                )
+                return
+            }
+            Thread {
+                val res = try {
+                    ScreenCaptureHelper.captureScreenshotSync(svc, excludePackage)
+                } catch (e: Exception) {
+                    mapOf("ok" to false, "error" to (e.message ?: "截屏识屏失败"))
+                }
+                onResult(res)
+            }.apply { isDaemon = true }.start()
+        }
 
         fun captureScreenTextForFloating(
             excludePackage: String = "com.anka.clawbot",

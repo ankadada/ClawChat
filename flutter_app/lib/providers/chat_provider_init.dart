@@ -185,7 +185,24 @@ mixin _ChatProviderInitMixin on _ChatProviderBase {
       if (userText.isEmpty) return;
       final session = await createNewSession(reuseEmpty: true, select: true);
       _navigateToChatRootHandler?.call();
-      await sendMessage(userText, sessionId: session.id);
+      final attachments = req.hasScreenImage
+          ? <PreparedAttachment>[
+              PreparedAttachment(
+                content: ImageContent(
+                  data: req.screenImageBase64,
+                  mediaType: req.screenImageMime,
+                  filename: 'floating_screen.jpg',
+                ),
+                inputText: '',
+                includeAsContentBlock: true,
+              ),
+            ]
+          : null;
+      await sendMessage(
+        userText,
+        sessionId: session.id,
+        attachments: attachments,
+      );
     }
   }
 
@@ -196,6 +213,14 @@ mixin _ChatProviderInitMixin on _ChatProviderBase {
     FloatingAssistHandoff handoff,
   ) async {
     final session = await createNewSession(reuseEmpty: true, select: true);
+    ImageContent? buildScreenImage() => handoff.hasScreenImage
+        ? ImageContent(
+            data: handoff.screenImageBase64,
+            mediaType: handoff.screenImageMime,
+            filename: 'floating_screen.jpg',
+          )
+        : null;
+
     if (handoff.history.length > 2) {
       final screen =
           FloatingAssistPromptBuilder.clipScreenText(handoff.screenText);
@@ -206,6 +231,7 @@ mixin _ChatProviderInitMixin on _ChatProviderBase {
           ? '（来源：${handoff.packageName}）'
           : '';
       var attachedPreview = false;
+      var attachedImage = false;
       for (final turn in handoff.history) {
         final text = turn.text.trim();
         if (text.isEmpty) continue;
@@ -220,13 +246,26 @@ mixin _ChatProviderInitMixin on _ChatProviderBase {
               ? '$text\n\n> 屏幕摘录$pkgSuffix：\n$preview'
               : text;
           attachedPreview = true;
-          session.messages.add(ChatMessage.user(content));
+          final img = !attachedImage ? buildScreenImage() : null;
+          if (img != null) {
+            attachedImage = true;
+            session.messages.add(
+              ChatMessage.userContent([TextContent(content), img]),
+            );
+          } else {
+            session.messages.add(ChatMessage.user(content));
+          }
         }
       }
     } else {
       final userText =
           FloatingAssistPromptBuilder.buildHandoffUserMessage(handoff);
-      session.messages.add(ChatMessage.user(userText));
+      final img = buildScreenImage();
+      session.messages.add(
+        img != null
+            ? ChatMessage.userContent([TextContent(userText), img])
+            : ChatMessage.user(userText),
+      );
       if (handoff.responseText.trim().isNotEmpty) {
         session.messages.add(
           ChatMessage.assistant([

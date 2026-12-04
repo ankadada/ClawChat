@@ -11,6 +11,10 @@ internal object FloatingAssistLogic {
     const val PEEK_DELAY_MS = 2000L
     const val MAX_SCREEN_TEXT_CHARS = 4000
     const val MAX_PANEL_WIDTH_DP = 420f
+    const val MIN_MEANINGFUL_TEXT_CHARS = 40
+    const val MIN_SPARSE_TEXT_CHARS = 60
+    const val MAX_SCREENSHOT_DIMENSION = 1280
+    const val MAX_SCREENSHOT_BYTES = 350 * 1024
 
     private val SENSITIVE_PACKAGE_EXACT = setOf(
         "com.eg.android.alipaygphone",
@@ -56,6 +60,45 @@ internal object FloatingAssistLogic {
         if (pkg.isEmpty()) return false
         if (pkg in SENSITIVE_PACKAGE_EXACT) return true
         return SENSITIVE_PACKAGE_KEYWORDS.any { pkg.contains(it) }
+    }
+
+    /**
+     * Decides whether on-demand screen recognition should automatically fall
+     * back to Android 11+ visual screenshot capture (e.g. WeChat chat bubbles,
+     * mini-programs, XWeb articles, or canvas/image screens where accessibility
+     * returns empty text or only sparse navigation chrome).
+     *
+     * Never falls back when the foreground app is a blocked sensitive app or
+     * when the Accessibility Service itself is disabled.
+     */
+    fun shouldFallbackToScreenshot(
+        extractedText: String,
+        blocked: Boolean,
+        needsAccessibility: Boolean,
+    ): Boolean {
+        if (blocked || needsAccessibility) return false
+        val trimmed = extractedText.trim()
+        if (trimmed.length < MIN_MEANINGFUL_TEXT_CHARS) return true
+        val nonEmptyLines = trimmed.lineSequence().count { it.isNotBlank() }
+        return nonEmptyLines <= 2 && trimmed.length < MIN_SPARSE_TEXT_CHARS
+    }
+
+    /**
+     * Scales screenshot dimensions proportionally so the longest edge stays
+     * within [maxDim] without upscaling small frames.
+     */
+    fun computeScaledDimensions(
+        width: Int,
+        height: Int,
+        maxDim: Int = MAX_SCREENSHOT_DIMENSION,
+    ): Pair<Int, Int> {
+        if (width <= 0 || height <= 0 || maxDim <= 0) return 0 to 0
+        val longest = maxOf(width, height)
+        if (longest <= maxDim) return width to height
+        val scale = maxDim.toFloat() / longest.toFloat()
+        val scaledW = (width * scale).roundToInt().coerceAtLeast(1)
+        val scaledH = (height * scale).roundToInt().coerceAtLeast(1)
+        return scaledW to scaledH
     }
 
     /**

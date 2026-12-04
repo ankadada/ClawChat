@@ -112,4 +112,28 @@ void main() {
     expect(s.forUser, 'Did scroll');
     expect(g.forUser, 'Did global');
   });
+
+  test('screenshot action returns untrusted multimodal image metadata', () async {
+    prefs.allowAccessibilityUi = true;
+    NativeBridge.setAccessibilityActionBrokerForTesting((action, params) async {
+      expect(action, 'screenshot');
+      return {
+        'ok': true,
+        'packageName': 'com.tencent.mm',
+        'imageBase64': 'ZmFrZV9qcGVn',
+        'mimeType': 'image/jpeg',
+        'width': 576,
+        'height': 1280,
+      };
+    });
+
+    final tool = AndroidUiTool(prefs: prefs);
+    final res = await tool.executeResult({'action': 'screenshot'});
+
+    expect(res.metadata['isError'], isNot(isTrue));
+    expect(res.metadata['trust'], ToolResultTrust.untrusted);
+    expect(res.metadata['imageBase64'], 'ZmFrZV9qcGVn');
+    expect(res.metadata['imageMediaType'], 'image/jpeg');
+    expect(res.forUser, contains('com.tencent.mm (576x1280)'));
+  });
 }
