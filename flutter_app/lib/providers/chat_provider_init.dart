@@ -62,6 +62,10 @@ mixin _ChatProviderInitMixin on _ChatProviderBase {
     try {
       NativeBridge.setAgentStopRequestedHandler(({String? sessionId}) {
         if (_disposed) return;
+        if (sessionId == AppUpdateService.updateKeepAliveSessionId) {
+          AppUpdateDownloadManager.instance.cancelActive();
+          return;
+        }
         if (sessionId != null && sessionId.isNotEmpty) {
           if (isSessionRunning(sessionId) ||
               pendingApprovalForSession(sessionId) != null) {
@@ -89,6 +93,7 @@ mixin _ChatProviderInitMixin on _ChatProviderBase {
       });
       NativeBridge.setNavigateToSessionHandler((sessionId) {
         if (_disposed) return;
+        if (sessionId == AppUpdateService.updateKeepAliveSessionId) return;
         selectSession(sessionId);
       });
       NativeBridge.setScheduledTasksDueHandler(() {

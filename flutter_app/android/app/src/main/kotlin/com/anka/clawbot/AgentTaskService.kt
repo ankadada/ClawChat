@@ -366,7 +366,7 @@ class AgentTaskService : Service() {
             )
             val text = summary.ifBlank { "点击查看回复" }
             val isError = text.startsWith("任务出错")
-            val titleSuffix = if (isError) "任务出错" else "回复已完成"
+            val titleSuffix = if (isError) "任务出错" else if (sessionId == "__clawchat_app_update__") "下载完成" else "回复已完成"
             val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Notification.Builder(context, MainActivity.AGENT_COMPLETE_CHANNEL_ID)
             } else {
@@ -884,6 +884,7 @@ class AgentTaskService : Service() {
 
     private fun statusFromText(text: String): String {
         return when {
+            text.contains("下载") -> "downloading"
             text.contains("思考") -> "thinking"
             text.contains("执行") -> "tooling"
             text.contains("生成") || text.contains("回复") -> "streaming"
@@ -895,11 +896,8 @@ class AgentTaskService : Service() {
         val statusText = when (state.status) {
             "thinking" -> "机器正在思考..."
             "streaming" -> "机器正在回复..."
-            "tooling" -> if (state.toolName.isNullOrBlank()) {
-                "机器正在执行工具..."
-            } else {
-                "机器正在执行工具: ${state.toolName}..."
-            }
+            "tooling" -> if (state.toolName.isNullOrBlank()) "机器正在执行工具..." else "机器正在执行工具: ${state.toolName}..."
+            "downloading" -> "正在后台下载更新..."
             "complete" -> "机器任务完成"
             "error" -> "机器任务出错"
             else -> "机器正在执行任务..."
@@ -992,7 +990,7 @@ class AgentTaskService : Service() {
         if (ongoing && approval == null) {
             builder
                 .addAction(R.mipmap.ic_launcher, "停止", stopPendingIntent)
-                .setProgress(0, 0, state.status == "thinking")
+                .setProgress(0, 0, state.status == "thinking" || state.status == "downloading")
         }
         if (approval != null && !approval.decisionInFlight &&
             approvePendingIntent != null && denyPendingIntent != null) {

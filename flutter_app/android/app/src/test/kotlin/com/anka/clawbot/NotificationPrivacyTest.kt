@@ -26,6 +26,7 @@ class NotificationPrivacyTest {
             "thinking",
             "streaming",
             "tooling",
+            "downloading",
             "complete",
             "error",
             "unknown-status",
@@ -41,6 +42,9 @@ class NotificationPrivacyTest {
                 )
             }
         }
+        assertTrue(
+            NotificationPrivacy.sessionStatus("downloading").text.contains("下载")
+        )
         assertTrue(
             NotificationPrivacy.sessionStatus("complete").text.contains("完成")
         )

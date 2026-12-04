@@ -27,6 +27,45 @@ class _MemDraftStorage implements DraftProtectedStorage {
   Future<void> delete(String key) async => _val = null;
 }
 
+class _RecordingUpdateKeepAlive implements AppUpdateKeepAlive {
+  int startCalls = 0;
+  int progressCalls = 0;
+  int stopCalls = 0;
+  int readyCalls = 0;
+  String? lastTitle;
+  String? lastReadyTitle;
+  String? lastReadyText;
+
+  @override
+  Future<void> start(String title, String statusText) async {
+    startCalls++;
+    lastTitle = title;
+  }
+
+  @override
+  Future<void> updateProgress(
+    String title,
+    int received,
+    int total, {
+    String? statusNote,
+  }) async {
+    progressCalls++;
+    lastTitle = title;
+  }
+
+  @override
+  Future<void> stop() async {
+    stopCalls++;
+  }
+
+  @override
+  Future<void> notifyReady(String title, String text) async {
+    readyCalls++;
+    lastReadyTitle = title;
+    lastReadyText = text;
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -37,6 +76,7 @@ void main() {
   late Directory tempDir;
 
   setUp(() {
+    AppUpdateDownloadManager.instance.resetForTesting();
     SharedPreferences.setMockInitialValues({});
     tempDir = Directory.systemTemp.createTempSync('clawchat_update_test_');
     final messenger =
@@ -49,6 +89,7 @@ void main() {
   });
 
   tearDown(() {
+    AppUpdateDownloadManager.instance.resetForTesting();
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(secureStorageChannel, null);
@@ -828,5 +869,395 @@ $apkSha256  ClawChat-v3.5.0-universal.apk
       expect(temp.existsSync(), isFalse);
       expect(newer.existsSync(), isTrue);
     });
+  });
+
+  group('Resumable background/lock-screen downloads & manager', () {
+    test('AppUpdateContentRange.parse validates strict and wildcard ranges', () {
+      final exact = AppUpdateContentRange.parse('bytes 100-199/200');
+      expect(exact, isNotNull);
+      expect(exact!.start, 100);
+      expect(exact.end, 199);
+      expect(exact.total, 200);
+
+      final open = AppUpdateContentRange.parse('bytes 0-511/*');
+      expect(open, isNotNull);
+      expect(open!.start, 0);
+      expect(open.end, 511);
+      expect(open.total, isNull);
+
+      expect(AppUpdateContentRange.parse(null), isNull);
+      expect(AppUpdateContentRange.parse('bytes 200-100/300'), isNull);
+      expect(AppUpdateContentRange.parse('bytes */100'), isNull);
+    });
+
+    test('downloadUpdate resumes via HTTP 206 Range after mid-stream SocketException and manages keep-alive', () async {
+      final fullBytes = List<int>.generate(1024, (i) => (i * 17 + 3) & 0xff);
+      final expectedHash = sha256.convert(fullBytes).toString();
+      final seenRanges = <String?>[];
+      final statuses = <String>[];
+      var attempt = 0;
+
+      final client = MockClient.streaming((request, _) async {
+        attempt++;
+        seenRanges.add(request.headers['range']);
+        if (attempt == 1) {
+          Stream<List<int>> brokenStream() async* {
+            yield fullBytes.sublist(0, 400);
+            throw const SocketException('Software caused connection abort');
+          }
+
+          return http.StreamedResponse(
+            brokenStream(),
+            200,
+            contentLength: fullBytes.length,
+          );
+        }
+        final range = request.headers['range'] ?? '';
+        expect(range, 'bytes=400-');
+        final tail = fullBytes.sublist(400);
+        return http.StreamedResponse(
+          Stream.value(tail),
+          206,
+          contentLength: tail.length,
+          headers: {
+            'content-range':
+                'bytes 400-${fullBytes.length - 1}/${fullBytes.length}',
+          },
+        );
+      });
+
+      final keepAlive = _RecordingUpdateKeepAlive();
+      final cacheDir = Directory('${tempDir.path}/updates_resume')..createSync();
+      final service = AppUpdateService(
+        client: client,
+        currentVersionProvider: () async => '3.5.1',
+        deviceAbiProvider: () async => 'arm64-v8a',
+        updateCacheDirProvider: () async => cacheDir,
+        keepAlive: keepAlive,
+        streamIdleTimeout: const Duration(milliseconds: 50),
+      );
+      final check = AppUpdateCheckResult(
+        currentVersion: '3.5.1',
+        latestVersion: '3.5.2',
+        tagName: 'v3.5.2',
+        releaseName: 'ClawChat v3.5.2',
+        releaseNotes: '',
+        releaseUrl: 'https://github.com/ankadada/ClawChat/releases/tag/v3.5.2',
+        hasUpdate: true,
+        deviceAbi: 'arm64-v8a',
+        asset: ReleaseApkAsset(
+          name: 'ClawChat-v3.5.2-universal.apk',
+          downloadUrl:
+              'https://github.com/ankadada/ClawChat/releases/download/v3.5.2/ClawChat-v3.5.2-universal.apk',
+          size: fullBytes.length,
+          sha256: expectedHash,
+        ),
+      );
+
+      final downloaded = await service.downloadUpdate(
+        check,
+        onStatus: statuses.add,
+      );
+
+      expect(attempt, 2);
+      expect(seenRanges, [null, 'bytes=400-']);
+      expect(downloaded.size, fullBytes.length);
+      expect(downloaded.sha256, expectedHash);
+      expect(downloaded.checksumVerified, isTrue);
+      expect(File(downloaded.path).readAsBytesSync(), fullBytes);
+      expect(statuses.any((s) => s.contains('断点续传')), isTrue);
+      expect(keepAlive.startCalls, 1);
+      expect(keepAlive.progressCalls, greaterThan(0));
+      expect(keepAlive.stopCalls, 1);
+    });
+
+    test('downloadUpdate recovers from lock-screen TimeoutException and falls back cleanly on 200 or 416', () async {
+      final fullBytes = List<int>.generate(600, (i) => (i * 31) & 0xff);
+      final expectedHash = sha256.convert(fullBytes).toString();
+      var attempt = 0;
+
+      final client = MockClient.streaming((request, _) async {
+        attempt++;
+        if (attempt == 1) {
+          final ctrl = StreamController<List<int>>();
+          ctrl.add(fullBytes.sublist(0, 200));
+          // Stall intentionally to trigger TimeoutException.
+          return http.StreamedResponse(
+            ctrl.stream,
+            200,
+            contentLength: fullBytes.length,
+          );
+        }
+        if (attempt == 2) {
+          // Server rejects Range with 416 -> downloader must clean .tmp and retry from 0.
+          expect(request.headers['range'], 'bytes=200-');
+          return http.StreamedResponse(const Stream.empty(), 416);
+        }
+        // Attempt 3: server sends full 200 OK without Range.
+        expect(request.headers['range'], isNull);
+        return http.StreamedResponse(
+          Stream.value(fullBytes),
+          200,
+          contentLength: fullBytes.length,
+        );
+      });
+
+      final keepAlive = _RecordingUpdateKeepAlive();
+      final cacheDir = Directory('${tempDir.path}/updates_416')..createSync();
+      final service = AppUpdateService(
+        client: client,
+        currentVersionProvider: () async => '3.5.1',
+        deviceAbiProvider: () async => 'arm64-v8a',
+        updateCacheDirProvider: () async => cacheDir,
+        keepAlive: keepAlive,
+        streamIdleTimeout: const Duration(milliseconds: 60),
+      );
+      final check = AppUpdateCheckResult(
+        currentVersion: '3.5.1',
+        latestVersion: '3.5.2',
+        tagName: 'v3.5.2',
+        releaseName: 'ClawChat v3.5.2',
+        releaseNotes: '',
+        releaseUrl: 'https://github.com/ankadada/ClawChat/releases/tag/v3.5.2',
+        hasUpdate: true,
+        deviceAbi: 'arm64-v8a',
+        asset: ReleaseApkAsset(
+          name: 'ClawChat-v3.5.2-universal.apk',
+          downloadUrl:
+              'https://github.com/ankadada/ClawChat/releases/download/v3.5.2/ClawChat-v3.5.2-universal.apk',
+          size: fullBytes.length,
+          sha256: expectedHash,
+        ),
+      );
+
+      final downloaded = await service.downloadUpdate(check);
+      expect(attempt, 3);
+      expect(downloaded.sha256, expectedHash);
+      expect(keepAlive.startCalls, 1);
+      expect(keepAlive.stopCalls, 1);
+    });
+
+    test('AppUpdateDownloadManager defers install and posts notification when finished in background', () async {
+      final apkBytes = utf8.encode('PK\x03\x04bg-apk-bytes');
+      final apkHash = sha256.convert(apkBytes).toString();
+      final keepAlive = _RecordingUpdateKeepAlive();
+      final client = MockClient.streaming((request, _) async {
+        return http.StreamedResponse(
+          Stream.value(apkBytes),
+          200,
+          contentLength: apkBytes.length,
+        );
+      });
+      final cacheDir = Directory('${tempDir.path}/updates_bg')..createSync();
+      final service = AppUpdateService(
+        client: client,
+        currentVersionProvider: () async => '3.5.1',
+        deviceAbiProvider: () async => 'arm64-v8a',
+        updateCacheDirProvider: () async => cacheDir,
+        keepAlive: keepAlive,
+      );
+      final check = AppUpdateCheckResult(
+        currentVersion: '3.5.1',
+        latestVersion: '3.5.2',
+        tagName: 'v3.5.2',
+        releaseName: 'ClawChat v3.5.2',
+        releaseNotes: '',
+        releaseUrl: 'https://github.com/ankadada/ClawChat/releases/tag/v3.5.2',
+        hasUpdate: true,
+        deviceAbi: 'arm64-v8a',
+        asset: ReleaseApkAsset(
+          name: 'ClawChat-v3.5.2-universal.apk',
+          downloadUrl:
+              'https://github.com/ankadada/ClawChat/releases/download/v3.5.2/ClawChat-v3.5.2-universal.apk',
+          size: apkBytes.length,
+          sha256: apkHash,
+        ),
+      );
+
+      final manager = AppUpdateDownloadManager();
+      final result = await manager.startDownload(
+        service,
+        check,
+        isAppResumed: () => false,
+      );
+
+      expect(result, isNotNull);
+      expect(manager.isDownloading, isFalse);
+      expect(manager.downloaded?.sha256, apkHash);
+      expect(manager.pendingInstallOnResume, isTrue);
+      expect(keepAlive.readyCalls, 1);
+      expect(keepAlive.stopCalls, 1);
+
+      manager.consumePendingInstallOnResume();
+      expect(manager.pendingInstallOnResume, isFalse);
+
+      // Even when app is resumed, finishing with no update sheet attached
+      // notifies the user and arms pendingInstallOnResume; when a sheet IS
+      // attached in foreground, it skips the background notification.
+      final fgDetached = AppUpdateDownloadManager();
+      await fgDetached.startDownload(service, check, isAppResumed: () => true);
+      expect(fgDetached.pendingInstallOnResume, isTrue);
+      expect(keepAlive.readyCalls, 2);
+      expect(keepAlive.lastReadyTitle, 'ClawChat v3.5.2');
+
+      final fgAttached = AppUpdateDownloadManager()..attachSheet();
+      await fgAttached.startDownload(service, check, isAppResumed: () => true);
+      expect(fgAttached.pendingInstallOnResume, isFalse);
+      expect(keepAlive.readyCalls, 2);
+      fgAttached.detachSheet();
+    });
+
+    testWidgets(
+      'AppUpdateSheet survives dismissal in background and defers install until app resumes',
+      (tester) async {
+        final apkBytes = utf8.encode('PK\x03\x04deferred-apk-payload');
+        final apkHash = sha256.convert(apkBytes).toString();
+        final releaseGate = Completer<void>();
+        DownloadedUpdateApk? handedOff;
+
+        final client = MockClient.streaming((request, _) async {
+          if (request.url.host == 'api.github.com') {
+            return http.StreamedResponse(
+              Stream.value(
+                utf8.encode(
+                  jsonEncode({
+                    'tag_name': 'v3.5.2',
+                    'name': 'ClawChat v3.5.2',
+                    'body': '- 支持后台与锁屏断点续传下载',
+                    'html_url':
+                        'https://github.com/ankadada/ClawChat/releases/tag/v3.5.2',
+                    'assets': [
+                      {
+                        'name': 'ClawChat-v3.5.2-universal.apk',
+                        'browser_download_url':
+                            'https://github.com/ankadada/ClawChat/releases/download/v3.5.2/ClawChat-v3.5.2-universal.apk',
+                        'size': apkBytes.length,
+                        'digest': 'sha256:$apkHash',
+                      },
+                    ],
+                  }),
+                ),
+              ),
+              200,
+            );
+          }
+          Stream<List<int>> gatedStream() async* {
+            yield apkBytes.sublist(0, 6);
+            await releaseGate.future;
+            yield apkBytes.sublist(6);
+          }
+
+          return http.StreamedResponse(
+            gatedStream(),
+            200,
+            contentLength: apkBytes.length,
+          );
+        });
+
+        final keepAlive = _RecordingUpdateKeepAlive();
+        final cacheDir = Directory('${tempDir.path}/updates_sheet_bg')
+          ..createSync();
+        final updateService = AppUpdateService(
+          client: client,
+          currentVersionProvider: () async => '3.5.1',
+          deviceAbiProvider: () async => 'arm64-v8a',
+          updateCacheDirProvider: () async => cacheDir,
+          keepAlive: keepAlive,
+          canInstallProvider: () async => true,
+          handoffInstaller: (apk) async {
+            handedOff = apk;
+            return true;
+          },
+        );
+        final downloadManager = AppUpdateDownloadManager();
+
+        final provider = (await tester.runAsync(() async {
+          final p = ChatProvider(
+            draftStore: DraftStore(storage: _MemDraftStorage()),
+            browserService: BrowserService(),
+            skillService: SkillService(
+              userSkillsDirProvider: () async => Directory(
+                '${tempDir.path}/skills_bg',
+              )..createSync(recursive: true),
+              extraScanDirsProvider: () async => const [],
+              assetLoader: (_) async => throw StateError('skip'),
+            ),
+          );
+          await p.init();
+          return p;
+        }))!;
+        addTearDown(provider.dispose);
+
+        await tester.pumpWidget(
+          MultiProvider(
+            providers: [
+              ChangeNotifierProvider<ChatProvider>.value(value: provider),
+              ChangeNotifierProvider<BrowserService>.value(
+                value: provider.browserService,
+              ),
+            ],
+            child: MaterialApp(
+              home: SettingsScreen(
+                updateService: updateService,
+                updateDownloadManager: downloadManager,
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final entry = find.byKey(const ValueKey('settings-check-update-entry'));
+        await tester.scrollUntilVisible(entry, 250);
+        await tester.ensureVisible(entry);
+        await tester.pumpAndSettle();
+        await tester.tap(entry);
+        await tester.pumpAndSettle();
+
+        // Start download and then put sheet in background via '后台下载'.
+        await tester.tap(find.byKey(const ValueKey('update-download-button')));
+        await tester.pump();
+        expect(downloadManager.isDownloading, isTrue);
+
+        await tester.tap(
+          find.byKey(const ValueKey('update-background-download-button')),
+        );
+        await tester.pumpAndSettle();
+
+        // Closing the sheet must NOT cancel the download, and Settings shows live status.
+        expect(downloadManager.isDownloading, isTrue);
+        expect(find.textContaining('正在后台下载 v3.5.2'), findsOneWidget);
+
+        // Simulate app going to background / lock screen before download finishes.
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        releaseGate.complete();
+        for (var i = 0; i < 40 && downloadManager.isDownloading; i++) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 25)),
+          );
+          await tester.pump();
+        }
+        await tester.pump();
+
+        expect(downloadManager.isDownloading, isFalse);
+        expect(downloadManager.downloaded?.sha256, apkHash);
+        expect(downloadManager.pendingInstallOnResume, isTrue);
+        expect(keepAlive.readyCalls, 1);
+        // Must NOT call PackageInstaller while backgrounded.
+        expect(handedOff, isNull);
+
+        // Return to foreground: Settings renders the ready-to-install subtitle,
+        // and tapping the update entry resumes straight to verified install!
+        tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await tester.pump();
+        expect(find.textContaining('v3.5.2 已下载就绪'), findsOneWidget);
+
+        await tester.tap(entry);
+        await tester.pumpAndSettle();
+
+        expect(handedOff, isNotNull);
+        expect(handedOff!.sha256, apkHash);
+        expect(downloadManager.pendingInstallOnResume, isFalse);
+      },
+    );
   });
 }

@@ -1,5 +1,17 @@
 # Changelog
 
+## v3.5.2 — 修复应用内更新切后台与锁屏下载失败（前台保活 + 断点续传）
+
+解决下载新版本 APK 时切到后台、息屏锁屏或收起弹窗导致连接中断、进度丢失或后台调起安装器失效的问题：
+
+- **Android 前台服务保活与下载进度通知**
+  - 应用内更新复用现有 `AgentTaskService` 前台服务与 `PARTIAL_WAKE_LOCK`（保留专用会话 ID `__clawchat_app_update__`，不新增 MethodChannel 接口），切后台与锁屏时避免系统冻结网络和 Dart Isolate，并在通知栏实时展示下载进度与「停止」操作；锁屏公开通知保持隐私脱敏（`NotificationPrivacy` 新增 `downloading` 文案）。
+- **HTTP Range 断点续传与瞬断自动重试**
+  - 新增 `app_update_downloader.dart`：下载遇到 `SocketException`、`TimeoutException`、代理 EOF 或 5xx 瞬断时保留 `.tmp` 临时文件，自动携带 `Range: bytes=<已下载>-` 请求 `206 Partial Content` 续传（完整校验 `Content-Range` 起始与总大小；若服务端返回 `200` 或 `416` 则自动回退从头下载；下载完成统一做整包体积与 SHA-256 校验后原子落盘）。
+- **后台下载解耦与回到前台安全拉起安装**
+  - 新增 `AppUpdateDownloadManager` 单例接管下载生命周期，并将 `AppUpdateSheet` 拆分为独立组件（`widgets/app_update_sheet.dart`，`settings_screen.dart` 顺带瘦身至 618 行并移出大文件基线）。
+  - 下载面板新增「后台下载」按钮，收起面板不再误取消下载，设置页「获取更新」副标题实时展示后台进度或就绪状态；若在后台/锁屏状态下载完成，则发送完成通知并挂起安装意图，待切回前台后自动安全调起系统安装器。
+
 ## v3.5.1 — 微信及复杂界面双层识屏升级（增强无障碍 + Android 11+ 视觉截屏兜底）
 
 针对微信（自绘气泡、小程序、公众号 XWeb、多窗口与图片消息）等第三方应用无障碍读字受限的场景，落地「增强无障碍遍历 + Android 11+ 视觉截屏多模态兜底」双层识屏架构：

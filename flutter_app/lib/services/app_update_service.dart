@@ -4,12 +4,15 @@ import 'dart:io';
 
 import 'package:convert/convert.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 
 import '../constants.dart';
 import 'app_http.dart';
 import 'native_bridge.dart';
+
+part 'app_update_downloader.dart';
 
 class AppUpdateException implements Exception {
   const AppUpdateException(this.message);
@@ -21,8 +24,18 @@ class AppUpdateException implements Exception {
 
 class AppUpdateCancellationToken {
   bool _cancelled = false;
+  final Completer<void> _cancelledCompleter = Completer<void>();
+
   bool get isCancelled => _cancelled;
-  void cancel() => _cancelled = true;
+  Future<void> get whenCancelled => _cancelledCompleter.future;
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    if (!_cancelledCompleter.isCompleted) {
+      _cancelledCompleter.complete();
+    }
+  }
 }
 
 class ReleaseApkAsset {
@@ -107,7 +120,10 @@ class AppUpdateService {
     Future<bool> Function()? canInstallProvider,
     Future<bool> Function()? openInstallSettingsProvider,
     Future<bool> Function(DownloadedUpdateApk apk)? handoffInstaller,
+    AppUpdateKeepAlive? keepAlive,
     Duration streamIdleTimeout = const Duration(seconds: 30),
+    int maxConsecutiveStalls = 4,
+    int maxTotalAttempts = 12,
   })  : _client = client,
         _latestReleaseApiUrl = latestReleaseApiUrl ?? defaultLatestReleaseApiUrl,
         _latestReleaseWebUrl = latestReleaseWebUrl ?? defaultLatestReleaseWebUrl,
@@ -118,8 +134,12 @@ class AppUpdateService {
         _canInstallProvider = canInstallProvider,
         _openInstallSettingsProvider = openInstallSettingsProvider,
         _handoffInstaller = handoffInstaller,
-        _streamIdleTimeout = streamIdleTimeout;
+        _keepAlive = keepAlive,
+        _streamIdleTimeout = streamIdleTimeout,
+        _maxConsecutiveStalls = maxConsecutiveStalls,
+        _maxTotalAttempts = maxTotalAttempts;
 
+  static const String updateKeepAliveSessionId = '__clawchat_app_update__';
   static const String releasesPageUrl = '${AppConstants.githubUrl}/releases';
   static const String defaultLatestReleaseApiUrl =
       'https://api.github.com/repos/ankadada/ClawChat/releases/latest';
@@ -139,7 +159,10 @@ class AppUpdateService {
   final Future<bool> Function()? _canInstallProvider;
   final Future<bool> Function()? _openInstallSettingsProvider;
   final Future<bool> Function(DownloadedUpdateApk apk)? _handoffInstaller;
+  final AppUpdateKeepAlive? _keepAlive;
   final Duration _streamIdleTimeout;
+  final int _maxConsecutiveStalls;
+  final int _maxTotalAttempts;
 
   http.Client get _httpClient => _client ?? AppHttpClientRegistry.instance.client;
 
@@ -791,6 +814,7 @@ class AppUpdateService {
   Future<http.StreamedResponse> _sendWithSafeRedirects(
     Uri initialUri, {
     String method = 'GET',
+    Map<String, String> headers = const {},
     required Duration timeout,
   }) async {
     var currentUri = initialUri;
@@ -798,7 +822,9 @@ class AppUpdateService {
       if (currentUri.scheme != 'https') {
         throw const AppUpdateException('拒绝不安全的非 HTTPS 下载地址');
       }
-      final request = http.Request(method, currentUri)..followRedirects = false;
+      final request = http.Request(method, currentUri)
+        ..followRedirects = false
+        ..headers.addAll(headers);
       final response = await _httpClient.send(request).timeout(timeout);
       final code = response.statusCode;
       if (code == 301 ||
@@ -839,170 +865,32 @@ class AppUpdateService {
     return sink.events.single.toString().toLowerCase();
   }
 
-  /// Downloads the release APK into `<cacheDir>/updates/`, verifies exact size
-  /// and SHA-256 (when available from GitHub asset digest or `SHA256SUMS.txt`),
-  /// and returns verified metadata ready for [installDownloadedApk].
+  Future<void> notifyBackgroundDownloadReady(
+    AppUpdateCheckResult update,
+  ) async {
+    final keepAlive = _keepAlive ?? _NativeAppUpdateKeepAlive();
+    await keepAlive.notifyReady(
+      'ClawChat v${update.latestVersion}',
+      '安装包已校验通过，点击返回应用即可立即安装',
+    );
+  }
+
+  /// Downloads the release APK into `<cacheDir>/updates/` with Android
+  /// foreground keep-alive and HTTP `Range` resumable reconnects, verifies
+  /// exact size and SHA-256 (when available from GitHub asset digest or
+  /// `SHA256SUMS.txt`), and returns verified metadata ready for
+  /// [installDownloadedApk].
   Future<DownloadedUpdateApk> downloadUpdate(
     AppUpdateCheckResult update, {
     void Function(int received, int total)? onProgress,
+    void Function(String status)? onStatus,
     AppUpdateCancellationToken? cancellationToken,
-  }) async {
-    final asset = update.asset;
-    if (asset == null) {
-      throw const AppUpdateException('当前 Release 未找到适配该机型的 APK 安装包');
-    }
-    final downloadUri = Uri.tryParse(asset.downloadUrl);
-    if (downloadUri == null || !isTrustedGitHubUrl(downloadUri)) {
-      throw const AppUpdateException('安装包下载地址不受信任，已取消下载');
-    }
-
-    final expectedSha256 = await _fetchExpectedSha256(update);
-    if (cancellationToken?.isCancelled ?? false) {
-      throw const AppUpdateException('已取消下载');
-    }
-
-    final cacheDir = await _resolveUpdateCacheDir();
-    final safeName = _sanitizeApkFileName(asset.name);
-    final finalFile = File('${cacheDir.path}/$safeName');
-
-    // Reuse an already-downloaded verified APK (e.g. after returning from
-    // Android's "Install unknown apps" permission settings).
-    if (finalFile.existsSync() &&
-        !FileSystemEntity.isLinkSync(finalFile.path)) {
-      final cachedSize = finalFile.lengthSync();
-      final sizeMatches =
-          asset.size <= 0 ? cachedSize > 0 : cachedSize == asset.size;
-      if (sizeMatches) {
-        final cachedHash = await _computeFileSha256(finalFile);
-        if (expectedSha256 == null || cachedHash == expectedSha256) {
-          onProgress?.call(cachedSize, cachedSize);
-          return DownloadedUpdateApk(
-            path: finalFile.path,
-            fileName: safeName,
-            size: cachedSize,
-            sha256: cachedHash,
-            checksumVerified: expectedSha256 != null,
-          );
-        }
-      }
-      try {
-        finalFile.deleteSync();
-      } catch (_) {}
-    }
-
-    // Remove stale previous APKs / temp files from the updates cache directory.
-    try {
-      for (final entity in cacheDir.listSync()) {
-        if (entity is File && entity.path != finalFile.path) {
-          try {
-            entity.deleteSync();
-          } catch (_) {}
-        }
-      }
-    } catch (_) {}
-
-    final tmpFile = File('${cacheDir.path}/$safeName.tmp');
-    if (tmpFile.existsSync()) {
-      try {
-        tmpFile.deleteSync();
-      } catch (_) {}
-    }
-
-    http.StreamedResponse response;
-    try {
-      response = await _sendWithSafeRedirects(
-        downloadUri,
-        timeout: const Duration(seconds: 30),
-      );
-    } on AppUpdateException {
-      rethrow;
-    } on TimeoutException {
-      throw const AppUpdateException('下载连接超时，请检查网络或使用浏览器下载');
-    } on SocketException {
-      throw const AppUpdateException('网络连接中断，请检查网络后重试');
-    } catch (e) {
-      throw AppUpdateException('下载失败：$e');
-    }
-
-    if (response.statusCode != 200) {
-      unawaited(response.stream.drain<void>().catchError((_) {}));
-      throw AppUpdateException('下载失败，服务器返回 ${response.statusCode}');
-    }
-
-    final totalBytes = asset.size > 0
-        ? asset.size
-        : (response.contentLength ?? 0);
-    if (totalBytes > _maxApkBytes) {
-      unawaited(response.stream.drain<void>().catchError((_) {}));
-      throw const AppUpdateException('安装包体积超出安全限制');
-    }
-
-    final digestSink = AccumulatorSink<Digest>();
-    final hashInput = sha256.startChunkedConversion(digestSink);
-    final fileSink = tmpFile.openWrite();
-    var received = 0;
-
-    try {
-      await for (final chunk in response.stream.timeout(_streamIdleTimeout)) {
-        if (cancellationToken?.isCancelled ?? false) {
-          throw const AppUpdateException('已取消下载');
-        }
-        received += chunk.length;
-        if (received > _maxApkBytes) {
-          throw const AppUpdateException('安装包体积超出安全限制');
-        }
-        fileSink.add(chunk);
-        hashInput.add(chunk);
-        onProgress?.call(received, totalBytes);
-      }
-      await fileSink.flush();
-      await fileSink.close();
-      hashInput.close();
-    } catch (e) {
-      try {
-        await fileSink.close();
-      } catch (_) {}
-      try {
-        if (tmpFile.existsSync()) tmpFile.deleteSync();
-      } catch (_) {}
-      if (e is AppUpdateException) rethrow;
-      if (e is TimeoutException) {
-        throw const AppUpdateException('下载连接超时，请检查网络或使用浏览器下载');
-      }
-      throw AppUpdateException('下载中断：$e');
-    }
-
-    if (received <= 0) {
-      try {
-        tmpFile.deleteSync();
-      } catch (_) {}
-      throw const AppUpdateException('下载的安装包为空');
-    }
-    if (asset.size > 0 && received != asset.size) {
-      try {
-        tmpFile.deleteSync();
-      } catch (_) {}
-      throw AppUpdateException(
-        '安装包大小校验失败（期望 ${formatBytes(asset.size)}，实际 ${formatBytes(received)}）',
-      );
-    }
-
-    final actualSha256 = digestSink.events.single.toString().toLowerCase();
-    if (expectedSha256 != null && actualSha256 != expectedSha256) {
-      try {
-        tmpFile.deleteSync();
-      } catch (_) {}
-      throw const AppUpdateException('安装包 SHA-256 校验未通过，已自动删除');
-    }
-
-    final saved = await tmpFile.rename(finalFile.path);
-    onProgress?.call(received, received);
-    return DownloadedUpdateApk(
-      path: saved.path,
-      fileName: safeName,
-      size: received,
-      sha256: actualSha256,
-      checksumVerified: expectedSha256 != null,
+  }) {
+    return _downloadApkResumable(
+      update,
+      onProgress: onProgress,
+      onStatus: onStatus,
+      cancellationToken: cancellationToken,
     );
   }
 

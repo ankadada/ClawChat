@@ -28,6 +28,7 @@ internal object NotificationPrivacy {
         "thinking" -> PublicNotificationCopy(APP_NAME, "机器正在执行任务")
         "streaming" -> PublicNotificationCopy(APP_NAME, "机器正在执行任务")
         "tooling" -> PublicNotificationCopy(APP_NAME, "机器正在执行任务")
+        "downloading" -> PublicNotificationCopy(APP_NAME, "正在后台下载应用更新")
         else -> PublicNotificationCopy(APP_NAME, "机器正在执行任务")
     }
 
