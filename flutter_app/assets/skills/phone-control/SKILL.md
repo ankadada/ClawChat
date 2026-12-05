@@ -21,16 +21,18 @@ tools: [phone_read, phone_act, android_ui]
      - `deep_link`：已直达搜索页。调用 `android_ui(action="wait", duration_ms=1500)` → `dump`（若节点稀疏则用 `screenshot`）→ 点击搜索结果中的目标歌曲开始播放。
      - `launch_fallback`：已拉起 App。调用 `android_ui(action="wait", duration_ms=2000)` 等待冷启动/广告 → 如有「跳过」「关闭」「暂不」弹窗先点击关闭 → 找到搜索栏点击 → `android_ui(action="type", text="晴天", submit=true)` → `wait(1200)` → 点击目标歌曲播放。
 
-### 2. 其他高频原生动作（优先 `phone_act`）
+### 2. 其他高频原生动作（优先 `phone_act` / `phone_read`）
 - 导航：`phone_act(action="mapsNavigate", params={"query": "..."})`
 - 闹钟：`phone_act(action="setAlarm", params={"hour": ..., "minutes": ..., "message": "..."})`
 - 日程：`phone_act(action="addCalendarEventIntent", ...)`
+- 查近期通知/快递取件码/提醒：`phone_read(action="listNotifications", params={"query": "..."})`（若返回 `notification_access_disabled`，可引导用户点 `phone_act(openNotificationAccessSettings)` 开启「通知使用权」；银行/支付通知已自动隔离）
 - 已知非支付类 Deep Link：`phone_act(action="openDeepLink", params={"uri": "..."})`
-- 查已安装 App：`phone_read(action="listInstalledApps", params={"query": "..."})`；打开 App：`phone_act(action="launchApp", params={"appName": "..."})`
+- 查已安装 App：`phone_read(action="listInstalledApps", params={"query": "..."})`；打开 App：`phone_act(action="launchApp", params={"appName": "..."})`（返回 `launchStatus="window_observed"` 表示目标窗口已落地，无需多余等待；`unconfirmed` 时再调用 `wait`）
 
 ### 3. 无障碍 + 视觉识屏闭环规范
-- 拉起 App 或跳转页面后，先 `android_ui(action="wait", duration_ms=1500~2000)` 再 `dump`，避免拿到空白过渡页或开屏广告。
-- 输入搜索词尽量传 `submit=true` 触发输入法回车/搜索键；若返回 `submitted=false`，再点击屏幕上的「搜索」按钮。
+- 若 `launchApp` / `playMusic` 返回 `launchStatus="unconfirmed"` 或页面仍在加载广告，先 `android_ui(action="wait", duration_ms=1500~2000)` 再 `dump`。
+- 若 `click(node_id)` 或 `type(node_id)` 返回 `stale_snapshot`（说明界面刚弹出广告或发生跳转），**必须重新 `dump` 或 `screenshot`** 再操作，绝不盲点旧编号。
+- 输入文本支持 `mode="replace"`（默认覆盖）、`mode="append"`（保留原内容追加）和 `mode="insert"`（按当前光标选区插入）；搜索栏尽量传 `submit=true` 触发输入法回车/搜索键，若 `submitted=false` 再点屏幕上的「搜索」按钮。
 - 遇到自绘界面、图片按钮或 `dump` 节点稀疏时，调用 `android_ui(action="screenshot")`（默认自带 `[N]` 编号框与真实屏幕像素标尺）：
   - 有 `[N]` 框优先 `click(node_id=N)`；
   - 无框元素按图片边沿真实像素标尺调用 `click(x=..., y=...)`。

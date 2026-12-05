@@ -101,6 +101,7 @@ class _SessionRunState {
   String? activeToolName;
   bool activeToolBackgrounded = false;
   bool phoneAutomationOverlayActive = false;
+  bool silentTaskMode = false;
   DateTime? activeToolStartedAt;
   Timer? longToolTimer;
 

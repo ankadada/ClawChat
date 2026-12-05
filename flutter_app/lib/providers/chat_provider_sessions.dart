@@ -146,6 +146,11 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
 
     for (final task in due) {
       if (_disposed) break;
+      if (task.isInQuietHours(current)) {
+        await _scheduleService.deferTaskPastQuietHours(task.id, current);
+        _syncScheduleTicker();
+        continue;
+      }
       if (_runningScheduledTaskIds.contains(task.id)) continue;
       if (runningSessionCount >= _prefs.maxConcurrentAgents) break;
       unawaited(_executeScheduledTask(
@@ -207,11 +212,21 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
       _safeNotify();
       onSessionCreated?.call(session.id);
 
-      await sendMessage(task.prompt, sessionId: session.id);
+      final effectivePrompt = task.silentWhenUnchanged
+          ? '${task.prompt}\n\n[定时巡检提示：若本次检查无重要变化、无需通知打扰用户，请在回复最开头输出 [SILENT] 并简要说明现状。]'
+          : task.prompt;
+      final runState = _runStateFor(session.id);
+      runState.silentTaskMode = task.silentWhenUnchanged;
+      try {
+        await sendMessage(effectivePrompt, sessionId: session.id);
+      } finally {
+        runState.silentTaskMode = false;
+      }
 
       final run = _existingRunState(session.id);
       final failed = run?.status == AgentStatus.error;
       String? summary;
+      var silentArchive = false;
       if (failed) {
         summary = run?.errorMessage;
       } else {
@@ -219,7 +234,14 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
           if (msg.role == 'assistant' && !msg.isSystemNotice) {
             final text = msg.textContent.trim();
             if (text.isNotEmpty) {
-              summary = text;
+              if (task.silentWhenUnchanged &&
+                  ScheduledTask.isSilentReply(text)) {
+                silentArchive = true;
+                summary = ScheduledTask.stripSilentMarker(text);
+                if (summary.isEmpty) summary = '无重要变化，已静默归档';
+              } else {
+                summary = text;
+              }
               break;
             }
           }
@@ -227,7 +249,7 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
       }
       await _scheduleService.recordRunFinish(
         record.id,
-        status: failed ? 'error' : 'ok',
+        status: failed ? 'error' : (silentArchive ? 'silent' : 'ok'),
         summary: summary,
       );
       _safeNotify();

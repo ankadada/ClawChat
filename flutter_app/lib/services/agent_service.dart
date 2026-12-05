@@ -4,12 +4,14 @@ import 'package:uuid/uuid.dart';
 
 import '../constants.dart';
 import '../models/chat_models.dart';
+import 'agent_loop_guards.dart';
 import 'chat_context_utils.dart';
 import 'llm_content_sanitizer.dart';
 import 'llm_service.dart';
 import 'memory_service.dart';
 import 'privacy_filter.dart';
 import 'skill_service.dart';
+import 'tools/gui_control_coordinator.dart';
 import 'tools/todo_write_tool.dart';
 import 'tools/tool_argument_preflight.dart';
 import 'tools/tool_policy.dart';
@@ -279,6 +281,7 @@ class AgentService {
     LlmUsage? lastUsage;
     var hadToolCalls = false;
     var exhaustedMaxIterations = false;
+    var consecutiveProtocolRejections = 0;
     var finalText = '';
 
     for (var iteration = 0; iteration < maxIterations; iteration++) {
@@ -311,6 +314,7 @@ class AgentService {
       final textBuffer = StringBuffer();
       final reasoningBuffer = StringBuffer();
       final toolCalls = <({String id, String name, Map<String, dynamic> input})>[];
+      var turnStopReason = 'end_turn';
       LlmUsage? turnUsage;
       String? turnError;
       Object? turnCause;
@@ -341,6 +345,7 @@ class AgentService {
             yield const AgentStreamReset();
           } else if (event is StreamDone) {
             turnUsage = event.response.usage;
+            turnStopReason = event.response.stopReason;
             for (final block in event.response.content) {
               if (block.type == 'tool_use' &&
                   block.toolUseId != null &&
@@ -423,56 +428,90 @@ class AgentService {
 
       hadToolCalls = true;
       final toolResultBlocks = <Map<String, dynamic>>[];
+      final protocolDecision = AgentLoopProtocolGuard.evaluate(
+        stopReason: turnStopReason,
+        toolCallCount: toolCalls.length,
+      );
 
-      for (final call in toolCalls) {
-        if (_cancelled) break;
-        final operationId = _uuid.v4();
-        final risk = _tools.riskFor(call.name);
-        final schema = _tools.inputSchemaFor(call.name, sessionId: sessionId);
-        final repairedInput = schema != null
-            ? const ToolArgumentPreflight().repair(call.input, schema).arguments
-            : call.input;
-
-        yield AgentToolStart(
-          call.id,
-          call.name,
-          repairedInput,
-          operationId: operationId,
-        );
-
-        final toolStopwatch = Stopwatch()..start();
-        final outcome = await _executeSingleTool(
-          toolName: call.name,
-          arguments: repairedInput,
-          operationId: operationId,
-          runId: runId,
-          risk: risk,
-          sessionId: sessionId,
-          runTaintSet: runTaintSet,
-          envVars: envVars,
-        );
-        toolStopwatch.stop();
-
-        if (isUntrustedResultTool(call.name) ||
-            outcome.payload.metadata['trust'] == ToolResultTrust.untrusted) {
-          runTaintSet.addPayload(
-            outcome.payload.llmOutput,
-            source: resultSourceForTool(call.name),
+      if (!protocolDecision.allowExecution) {
+        consecutiveProtocolRejections++;
+        final reason = protocolDecision.rejectionReason!;
+        for (final call in toolCalls) {
+          final opId = _uuid.v4();
+          final rejected = ToolResultPayload(forUser: reason, forLlm: reason);
+          yield AgentToolStart(call.id, call.name, call.input, operationId: opId);
+          yield AgentToolDone(call.id, reason, operationId: opId, isError: true);
+          toolResultBlocks.add(
+            AgentLoopProtocolGuard.buildToolResultBlock(call.id, rejected, true),
           );
         }
+        workingMessages.add({'role': 'user', 'content': toolResultBlocks});
+        await onMessagesUpdated?.call(workingMessages);
+        yield AgentIterationDone(List.unmodifiable(workingMessages));
+        if (AgentLoopProtocolGuard.shouldAbortRun(
+          stopReason: turnStopReason,
+          consecutiveRejections: consecutiveProtocolRejections,
+        )) {
+          yield AgentError(reason);
+          return;
+        }
+        continue;
+      } else {
+        consecutiveProtocolRejections = 0;
+        for (final call in toolCalls) {
+          if (_cancelled) break;
+          final operationId = _uuid.v4();
+          final risk = _tools.riskFor(call.name);
+          final schema = _tools.inputSchemaFor(call.name, sessionId: sessionId);
+          final repairedInput = schema != null
+              ? const ToolArgumentPreflight().repair(call.input, schema).arguments
+              : call.input;
 
-        yield AgentToolDone(
-          call.id,
-          outcome.payload.forUser,
-          operationId: operationId,
-          isError: outcome.isError,
-          metadata: outcome.payload.metadata,
-          durationMs: toolStopwatch.elapsedMilliseconds,
-        );
+          yield AgentToolStart(
+            call.id,
+            call.name,
+            repairedInput,
+            operationId: operationId,
+          );
 
-        toolResultBlocks.add(
-          _buildToolResultBlock(call.id, outcome.payload, outcome.isError),
-        );
+          final toolStopwatch = Stopwatch()..start();
+          final outcome = await _executeSingleTool(
+            toolName: call.name,
+            arguments: repairedInput,
+            operationId: operationId,
+            runId: runId,
+            risk: risk,
+            sessionId: sessionId,
+            runTaintSet: runTaintSet,
+            envVars: envVars,
+          );
+          toolStopwatch.stop();
+
+          if (isUntrustedResultTool(call.name) ||
+              outcome.payload.metadata['trust'] == ToolResultTrust.untrusted) {
+            runTaintSet.addPayload(
+              outcome.payload.llmOutput,
+              source: resultSourceForTool(call.name),
+            );
+          }
+
+          yield AgentToolDone(
+            call.id,
+            outcome.payload.forUser,
+            operationId: operationId,
+            isError: outcome.isError,
+            metadata: outcome.payload.metadata,
+            durationMs: toolStopwatch.elapsedMilliseconds,
+          );
+
+          toolResultBlocks.add(
+            AgentLoopProtocolGuard.buildToolResultBlock(
+              call.id,
+              outcome.payload,
+              outcome.isError,
+            ),
+          );
+        }
       }
 
       if (_cancelled) break;
@@ -633,14 +672,21 @@ class AgentService {
     );
 
     try {
-      final rawPayload = await _tools.executeToolResult(
-        toolName,
-        arguments,
-        sessionId: sessionId,
-        operationId: operationId,
-        cancellationSignal: signal,
-        runTaintSet: runTaintSet,
-      );
+      Future<ToolResultPayload> runTool() => _tools.executeToolResult(
+            toolName,
+            arguments,
+            sessionId: sessionId,
+            operationId: operationId,
+            cancellationSignal: signal,
+            runTaintSet: runTaintSet,
+          );
+      final rawPayload = GuiControlCoordinator.requiresGuiLock(toolName, arguments)
+          ? await GuiControlCoordinator.instance.runExclusive(
+              ownerId: sessionId ?? runId,
+              cancellationSignal: signal,
+              action: runTool,
+            )
+          : await runTool();
       final isError = rawPayload.metadata['isError'] == true ||
           rawPayload.forUser.startsWith('Error:');
       final maskedUser = _sanitize(rawPayload.forUser, envVars);
@@ -769,41 +815,6 @@ class AgentService {
     }
 
     return buf.toString();
-  }
-
-  Map<String, dynamic> _buildToolResultBlock(
-    String toolUseId,
-    ToolResultPayload payload,
-    bool isError,
-  ) {
-    final imgB64 = payload.metadata['imageBase64'] as String?;
-    final imgMime =
-        (payload.metadata['imageMediaType'] as String?) ?? 'image/png';
-    if (imgB64 != null && imgB64.isNotEmpty) {
-      return {
-        'type': 'tool_result',
-        'tool_use_id': toolUseId,
-        'content': [
-          if (payload.llmOutput.isNotEmpty)
-            {'type': 'text', 'text': payload.llmOutput},
-          {
-            'type': 'image',
-            'source': {
-              'type': 'base64',
-              'media_type': imgMime,
-              'data': imgB64,
-            },
-          },
-        ],
-        if (isError) 'is_error': true,
-      };
-    }
-    return {
-      'type': 'tool_result',
-      'tool_use_id': toolUseId,
-      'content': payload.llmOutput,
-      if (isError) 'is_error': true,
-    };
   }
 
   static String _sanitize(String text, Map<String, String> envVars) {

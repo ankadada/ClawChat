@@ -180,4 +180,33 @@ void main() {
     expect(calls[1].$1, 'type');
     expect(calls[1].$2['submit'], isTrue);
   });
+
+  test('forwards type mode append and insert cleanly', () async {
+    prefs.allowAccessibilityUi = true;
+    final calls = <(String, Map<String, dynamic>)>[];
+    NativeBridge.setAccessibilityActionBrokerForTesting((action, params) async {
+      calls.add((action, Map<String, dynamic>.from(params)));
+      return {'ok': true, 'message': 'OK'};
+    });
+
+    final tool = AndroidUiTool(prefs: prefs);
+    final a = await tool.executeResult({
+      'action': 'type',
+      'node_id': 2,
+      'text': ' world',
+      'mode': 'append',
+    });
+    final i = await tool.executeResult({
+      'action': 'type',
+      'node_id': 2,
+      'text': 'dear ',
+      'mode': 'insert',
+    });
+
+    expect(a.metadata['isError'], isNot(isTrue));
+    expect(i.metadata['isError'], isNot(isTrue));
+    expect(calls, hasLength(2));
+    expect(calls[0].$2['mode'], 'append');
+    expect(calls[1].$2['mode'], 'insert');
+  });
 }

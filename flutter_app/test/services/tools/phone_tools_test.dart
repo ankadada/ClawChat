@@ -552,6 +552,51 @@ void main() {
     expect(dispatched[1].$2['command'], 'play_pause');
   });
 
+  test('phone_read listNotifications forwards filters and clamps limit to 30', () async {
+    Map<String, dynamic>? captured;
+    final tool = PhoneReadTool(
+      transport: (action, params, {required allowed}) async {
+        expect(action, 'listNotifications');
+        expect(allowed, isFalse);
+        captured = params;
+        return {'ok': true, 'notifications': const []};
+      },
+    );
+
+    expect(tool.actions, contains('listNotifications'));
+    final res = decode(await tool.execute({
+      'action': 'listNotifications',
+      'params': {
+        'query': '验证码',
+        'packageName': 'com.tencent.mm',
+        'limit': 999,
+      },
+    }));
+
+    expect(res['ok'], isTrue);
+    expect(captured!['query'], '验证码');
+    expect(captured!['packageName'], 'com.tencent.mm');
+    expect(captured!['limit'], PhoneReadTool.maxNotificationLimit);
+  });
+
+  test('phone_act exposes and dispatches openNotificationAccessSettings', () async {
+    String? dispatchedAction;
+    final tool = PhoneActTool(
+      transport: (action, params, {required allowed}) async {
+        dispatchedAction = action;
+        return {'ok': true};
+      },
+    );
+
+    expect(tool.actions, contains('openNotificationAccessSettings'));
+    final res = decode(await tool.execute({
+      'action': 'openNotificationAccessSettings',
+    }));
+
+    expect(res['ok'], isTrue);
+    expect(dispatchedAction, 'openNotificationAccessSettings');
+  });
+
   test('PhoneIntentTool still carries the app channel name', () {
     expect(AppConstants.channelName, isNotEmpty);
   });

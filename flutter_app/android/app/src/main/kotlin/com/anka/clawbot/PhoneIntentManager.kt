@@ -18,6 +18,7 @@ import android.os.Build
 import android.provider.AlarmClock
 import android.provider.CalendarContract
 import android.provider.ContactsContract
+import android.provider.Settings
 import android.provider.Telephony
 import android.telephony.SmsManager
 import androidx.core.app.ActivityCompat
@@ -54,10 +55,19 @@ class PhoneIntentManager(
                 "readClipboard" -> readClipboard()
                 "writeClipboard" -> writeClipboard(params)
                 "listInstalledApps" -> listInstalledApps(params)
+                "listNotifications" -> ClawNotificationListenerService.listRecent(
+                    activity,
+                    query = (params["query"] as? String).orEmpty(),
+                    packageName = (params["packageName"] as? String).orEmpty(),
+                    limit = (params["limit"] as? Number)?.toInt() ?: 15,
+                )
                 "launchApp" -> launchApp(params)
                 "playMusic" -> mediaAndDeepLink.playMusic(params)
                 "mediaControl" -> mediaAndDeepLink.mediaControl(params)
                 "openDeepLink" -> mediaAndDeepLink.openDeepLink(params)
+                "openNotificationAccessSettings" -> startActivityChecked(
+                    Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
+                )
                 "getDeviceInfo" -> getDeviceInfo()
                 "callPhone" -> callPhone(params)
                 "sendSms" -> sendSms(params)
@@ -653,7 +663,8 @@ class PhoneIntentManager(
             )
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         activity.startActivity(launchIntent)
-        return mapOf("ok" to true, "packageName" to pkg)
+        val arrival = ClawAccessibilityService.waitForPackageWindow(pkg)
+        return mapOf("ok" to true, "packageName" to pkg) + arrival
     }
 
     private fun getDeviceInfo(): Map<String, Any?> {

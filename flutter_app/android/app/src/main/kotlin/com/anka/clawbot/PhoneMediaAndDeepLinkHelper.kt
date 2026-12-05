@@ -198,12 +198,13 @@ internal class PhoneMediaAndDeepLinkHelper(
         }
         if (searchIntent.resolveActivity(pm) != null) {
             activity.startActivity(searchIntent)
+            val arrival = if (!targetPkg.isNullOrEmpty()) ClawAccessibilityService.waitForPackageWindow(targetPkg) else emptyMap()
             return mapOf(
                 "ok" to true,
                 "mode" to "media_play_from_search",
                 "packageName" to (targetPkg ?: ""),
                 "query" to query,
-            )
+            ) + arrival
         }
 
         // Tier 2: Known safe app search deep link (e.g. NetEase Cloud Music orpheus://search).
@@ -216,13 +217,14 @@ internal class PhoneMediaAndDeepLinkHelper(
                 }
                 if (dlIntent.resolveActivity(pm) != null) {
                     activity.startActivity(dlIntent)
+                    val arrival = ClawAccessibilityService.waitForPackageWindow(targetPkg)
                     return mapOf(
                         "ok" to true,
                         "mode" to "deep_link",
                         "packageName" to targetPkg,
                         "query" to query,
                         "note" to "Opened app search view via deep link; use android_ui to tap play if playback did not start automatically.",
-                    )
+                    ) + arrival
                 }
             }
 
@@ -231,13 +233,14 @@ internal class PhoneMediaAndDeepLinkHelper(
             if (launchIntent != null) {
                 launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 activity.startActivity(launchIntent)
+                val arrival = ClawAccessibilityService.waitForPackageWindow(targetPkg)
                 return mapOf(
                     "ok" to true,
                     "mode" to "launch_fallback",
                     "packageName" to targetPkg,
                     "query" to query,
                     "note" to "App does not handle direct media search intent; launched app so you can search and play with android_ui.",
-                )
+                ) + arrival
             }
         }
 

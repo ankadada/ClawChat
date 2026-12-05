@@ -28,8 +28,10 @@ class AndroidUiTool extends Tool {
       'Inspect and interact with the current Android screen via the user-enabled '
       'Accessibility Service. Workflow: dump -> inspect numbered UI nodes -> '
       'click/type/scroll/swipe/wait/global -> dump again to verify. '
-      'Use action="wait" after launching an app to let splash screens settle, and '
-      'pass submit=true on action="type" to trigger IME Search/Enter. '
+      'Use action="wait" after launching an app if launchStatus is unconfirmed, and '
+      'pass submit=true or mode="replace"|"append"|"insert" on action="type". '
+      'click(node_id) and type(node_id) verify snapshot freshness and return '
+      'stale_snapshot if the screen changed — re-run dump or screenshot before retrying. '
       'When dump returns empty or sparse nodes (e.g. NetEase Music, WeChat, '
       'mini-programs, images, or canvas UIs), call action="screenshot" (Android 11+); '
       'by default it overlays [N] Set-of-Mark node badges and real-screen pixel '
@@ -70,6 +72,12 @@ class AndroidUiTool extends Tool {
             'type': 'boolean',
             'description':
                 'If true on action="type", triggers IME Search/Enter after setting text (Android 11+)',
+          },
+          'mode': {
+            'type': 'string',
+            'enum': ['replace', 'append', 'insert'],
+            'description':
+                'Text edit mode for action="type": replace (default), append to existing text, or insert at cursor selection',
           },
           'annotate': {
             'type': 'boolean',

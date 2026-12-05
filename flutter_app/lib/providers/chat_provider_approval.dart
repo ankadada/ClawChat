@@ -411,6 +411,11 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
     bool isError = false,
   }) async {
     if (_disposed || !_prefs.notifyOnComplete) return;
+    if (!isError &&
+        (_existingRunState(session.id)?.silentTaskMode ?? false) &&
+        ScheduledTask.isSilentReply(preview)) {
+      return;
+    }
     final safePreview = _redactNotificationText(
       preview,
       _secretValuesForRedaction(),

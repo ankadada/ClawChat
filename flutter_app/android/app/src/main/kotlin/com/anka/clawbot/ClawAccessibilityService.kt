@@ -48,8 +48,12 @@ class ClawAccessibilityService : AccessibilityService() {
     private var lastSnapshot: List<SnapshotNode> = emptyList()
 
     @Volatile
+    private var lastSnapshotMeta: SnapshotMeta? = null
+
+    @Volatile
     private var lastPackageName: String = ""
 
+    private val windowGenerations = WindowContentGenerations()
     private val overlayLock = Any()
     @Volatile
     private var automationOverlay: AgentAutomationOverlay? = null
@@ -60,9 +64,18 @@ class ClawAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        val pkg = event?.packageName?.toString()
+        if (event == null) return
+        val pkg = event.packageName?.toString()
         if (!pkg.isNullOrBlank()) {
             lastPackageName = pkg
+        }
+        val type = event.eventType
+        if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (event.windowId >= 0) windowGenerations.advance(event.windowId)
+        } else if (type == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            (event.contentChangeTypes and AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE) != 0
+        ) {
+            if (event.windowId >= 0) windowGenerations.advance(event.windowId)
         }
     }
 
@@ -75,6 +88,8 @@ class ClawAccessibilityService : AccessibilityService() {
         overlay?.destroy()
         instanceRef.compareAndSet(this, null)
         lastSnapshot = emptyList()
+        lastSnapshotMeta = null
+        windowGenerations.clear()
         super.onDestroy()
     }
 
@@ -132,17 +147,24 @@ class ClawAccessibilityService : AccessibilityService() {
             }
             for (root in samePkgRoots) {
                 if (collected.size >= MAX_SNAPSHOT_NODES) break
-                collectNodes(root, collected, screenRect, depth = 0)
+                AccessibilityTreeCollector.collectNodes(root, collected, screenRect, depth = 0)
             }
             if (collected.isEmpty()) {
                 for (root in roots) {
                     if (root in samePkgRoots) continue
                     if (collected.size >= MAX_SNAPSHOT_NODES) break
-                    collectNodes(root, collected, screenRect, depth = 0)
+                    AccessibilityTreeCollector.collectNodes(root, collected, screenRect, depth = 0)
                 }
             }
             val snapshot = collected.toList()
+            val primaryWinId = roots.first().windowId
             lastSnapshot = snapshot
+            lastSnapshotMeta = SnapshotMeta(
+                packageName = primaryPkg,
+                windowId = primaryWinId,
+                generation = windowGenerations.current(primaryWinId),
+                capturedAtMs = System.currentTimeMillis(),
+            )
             return Triple(primaryPkg, snapshot, metrics.widthPixels to metrics.heightPixels)
         } finally {
             for (root in roots) {
@@ -300,12 +322,12 @@ class ClawAccessibilityService : AccessibilityService() {
             val collected = ArrayList<FloatingAssistLogic.ScreenTextItem>(64)
             val relaxedFallback = ArrayList<FloatingAssistLogic.ScreenTextItem>(64)
             for (root in primaryRoots) {
-                collectVisibleTextItems(root, collected, relaxedFallback, screenRect, depth = 0)
+                AccessibilityTreeCollector.collectVisibleTextItems(root, collected, relaxedFallback, screenRect, depth = 0)
             }
             var chosenPkg = topPkg
             if (collected.isEmpty() && relaxedFallback.isEmpty()) {
                 for (root in secondaryRoots) {
-                    collectVisibleTextItems(root, collected, relaxedFallback, screenRect, depth = 0)
+                    AccessibilityTreeCollector.collectVisibleTextItems(root, collected, relaxedFallback, screenRect, depth = 0)
                     if (collected.isNotEmpty() || relaxedFallback.isNotEmpty()) {
                         chosenPkg = root.packageName?.toString().orEmpty().ifBlank { topPkg }
                         break
@@ -378,114 +400,30 @@ class ClawAccessibilityService : AccessibilityService() {
         return listOf(active)
     }
 
-    private fun collectVisibleTextItems(
-        node: AccessibilityNodeInfo,
-        out: MutableList<FloatingAssistLogic.ScreenTextItem>,
-        relaxedFallback: MutableList<FloatingAssistLogic.ScreenTextItem>,
-        screenRect: Rect,
-        depth: Int,
-    ) {
-        if (depth > MAX_CAPTURE_DEPTH || out.size >= MAX_CAPTURE_ITEMS) return
-        if (node.isPassword) return
-
-        val visible = node.isVisibleToUser
-        val rawText = node.text?.toString()?.trim().orEmpty()
-        val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
-        val chosen = if (rawText.isNotEmpty()) rawText else rawDesc
-        if (chosen.isNotEmpty()) {
-            val bounds = Rect()
-            node.getBoundsInScreen(bounds)
-            val onScreen = !bounds.isEmpty &&
-                (screenRect.isEmpty || Rect.intersects(screenRect, bounds))
-            if (onScreen) {
-                if (visible) {
-                    out.add(
-                        FloatingAssistLogic.ScreenTextItem(
-                            text = chosen.take(600),
-                            top = bounds.top,
-                            visible = true,
-                            isPassword = false,
-                        ),
-                    )
-                } else if (node.childCount == 0 && relaxedFallback.size < MAX_CAPTURE_ITEMS) {
-                    // WeChat / XWeb custom views sometimes misreport isVisibleToUser=false
-                    // even when bounds lie squarely inside the active viewport.
-                    relaxedFallback.add(
-                        FloatingAssistLogic.ScreenTextItem(
-                            text = chosen.take(600),
-                            top = bounds.top,
-                            visible = true,
-                            isPassword = false,
-                        ),
-                    )
+    private fun checkSnapshotFreshnessIfTargetingSnapshot(
+        params: Map<String, Any?>,
+        usesSnapshot: Boolean,
+    ): Map<String, Any?>? {
+        if (!usesSnapshot || (params["force"] as? Boolean) == true) return null
+        val roots = resolveTargetApplicationRoots(excludePackage = "")
+        val (curPkg, curWinId) = try {
+            val primary = roots.firstOrNull()
+            (primary?.packageName?.toString().orEmpty().ifBlank { lastPackageName }) to (primary?.windowId ?: -1)
+        } finally {
+            for (r in roots) {
+                try {
+                    r.recycle()
+                } catch (_: Exception) {
                 }
             }
         }
-
-        // Do NOT early-return when `!visible`: custom containers (WeChat/XWeb)
-        // frequently report invisible parents around visible child text nodes.
-        val count = node.childCount
-        for (i in 0 until count) {
-            if (out.size >= MAX_CAPTURE_ITEMS) break
-            val child = node.getChild(i) ?: continue
-            try {
-                collectVisibleTextItems(child, out, relaxedFallback, screenRect, depth + 1)
-            } finally {
-                child.recycle()
-            }
-        }
-    }
-
-    private fun collectNodes(
-        node: AccessibilityNodeInfo,
-        out: MutableList<SnapshotNode>,
-        screenRect: Rect,
-        depth: Int,
-    ) {
-        if (depth > MAX_TREE_DEPTH || out.size >= MAX_SNAPSHOT_NODES) return
-        if (node.isPassword) return
-
-        val visible = node.isVisibleToUser
-        val text = (node.text?.toString() ?: "").trim().take(120)
-        val desc = (node.contentDescription?.toString() ?: "").trim().take(120)
-        val clickable = node.isClickable
-        val editable = node.isEditable
-        val scrollable = node.isScrollable
-        val checked = node.isChecked
-        val bounds = Rect()
-        node.getBoundsInScreen(bounds)
-
-        val onScreen = !bounds.isEmpty &&
-            (screenRect.isEmpty || Rect.intersects(screenRect, bounds))
-        val meaningful = visible && onScreen &&
-            (clickable || editable || scrollable || text.isNotEmpty() || desc.isNotEmpty())
-        if (meaningful) {
-            val simpleClass = (node.className?.toString() ?: "View").substringAfterLast('.')
-            out.add(
-                SnapshotNode(
-                    id = out.size + 1,
-                    className = simpleClass,
-                    text = text,
-                    desc = desc,
-                    bounds = bounds,
-                    clickable = clickable,
-                    editable = editable,
-                    scrollable = scrollable,
-                    checked = checked,
-                ),
-            )
-        }
-
-        val count = node.childCount
-        for (i in 0 until count) {
-            if (out.size >= MAX_SNAPSHOT_NODES) break
-            val child = node.getChild(i) ?: continue
-            try {
-                collectNodes(child, out, screenRect, depth + 1)
-            } finally {
-                child.recycle()
-            }
-        }
+        val curGen = if (curWinId >= 0) windowGenerations.current(curWinId) else 0L
+        val check = SnapshotFreshnessPolicy.check(lastSnapshotMeta, curPkg, curWinId, curGen, System.currentTimeMillis())
+        return if (check.fresh) null else mapOf(
+            "ok" to false,
+            "stale" to true,
+            "error" to "stale_snapshot: ${check.reason}. Run dump or screenshot again before clicking/typing.",
+        )
     }
 
     private fun performClick(
@@ -495,6 +433,10 @@ class ClawAccessibilityService : AccessibilityService() {
         blockedSensitiveResult()?.let { return it }
         val nodeId = (params["node_id"] as? Number)?.toInt()
         val matchText = (params["text"] as? String)?.trim()
+        checkSnapshotFreshnessIfTargetingSnapshot(
+            params,
+            usesSnapshot = nodeId != null || !matchText.isNullOrEmpty(),
+        )?.let { return it }
         val x = (params["x"] as? Number)?.toInt()
         val y = (params["y"] as? Number)?.toInt()
 
@@ -551,59 +493,69 @@ class ClawAccessibilityService : AccessibilityService() {
         val text = params["text"] as? String
             ?: return mapOf("ok" to false, "error" to "Parameter 'text' is required for type.")
         val nodeId = (params["node_id"] as? Number)?.toInt()
+        checkSnapshotFreshnessIfTargetingSnapshot(params, usesSnapshot = nodeId != null)?.let { return it }
         val submit = (params["submit"] as? Boolean) ?: false
+        val mode = (params["mode"] as? String)?.trim()?.lowercase() ?: "replace"
 
-        val root = rootInActiveWindow
-            ?: return mapOf("ok" to false, "error" to "No active window available.")
+        val roots = resolveTargetApplicationRoots(excludePackage = "")
+        if (roots.isEmpty()) {
+            return mapOf("ok" to false, "error" to "No active window available.")
+        }
         try {
             val snapshotTarget = nodeId?.let { id -> lastSnapshot.firstOrNull { it.id == id } }
             val node = if (snapshotTarget != null) {
-                findLiveNodeByBounds(root, snapshotTarget.bounds, editableOnly = true)
-                    ?: findLiveNodeByBounds(root, snapshotTarget.bounds, editableOnly = false)
+                roots.firstNotNullOfOrNull { r ->
+                    AccessibilityTreeCollector.findLiveNodeByBounds(r, snapshotTarget.bounds, editableOnly = true)
+                } ?: roots.firstNotNullOfOrNull { r ->
+                    AccessibilityTreeCollector.findLiveNodeByBounds(r, snapshotTarget.bounds, editableOnly = false)
+                }
             } else {
-                root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                    ?: findFirstEditableNode(root, depth = 0)
+                roots.firstNotNullOfOrNull { r -> r.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+                    ?: roots.firstNotNullOfOrNull { r -> AccessibilityTreeCollector.findFirstEditableNode(r, depth = 0) }
             }
-
             if (node == null) {
-                return mapOf(
-                    "ok" to false,
-                    "error" to "No editable text field found. Tap the input field first or pass node_id from dump.",
-                )
+                return mapOf("ok" to false, "error" to "No editable text field found. Tap the input field first or pass node_id from dump.")
             }
             try {
+                if (node.isPassword) {
+                    return mapOf("ok" to false, "blocked" to true, "error" to "Password fields are protected from automated text entry.")
+                }
+                val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
+                val currentText = if (showingHint) "" else (node.text?.toString() ?: "")
+                val plan = TextEditPlanner.compute(mode, currentText, text, node.textSelectionStart, node.textSelectionEnd, false)
+                    ?: return mapOf("ok" to false, "error" to "Invalid type mode '$mode' or unsupported text selection.")
                 node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
                 val args = Bundle().apply {
-                    putCharSequence(
-                        AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                        text,
-                    )
+                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, plan.text)
                 }
-                val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                if (!ok) {
+                if (!node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
                     return mapOf("ok" to false, "error" to "Target node rejected ACTION_SET_TEXT.")
                 }
-                if (!submit) {
-                    return mapOf("ok" to true, "message" to "Entered ${text.length} chars.")
+                if (mode != "replace" && plan.cursor >= 0) {
+                    val selArgs = Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, plan.cursor)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, plan.cursor)
+                    }
+                    node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selArgs)
                 }
+                if (!submit) return mapOf("ok" to true, "message" to "Entered ${text.length} chars (mode=$mode).")
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     sleepQuietly(80L)
-                    val submitted = node.performAction(
-                        AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id,
-                    )
-                    val msg = if (submitted) {
-                        "Entered ${text.length} chars and submitted via IME enter."
-                    } else {
-                        "Entered ${text.length} chars (target did not accept IME enter; tap the Search/Send button)."
-                    }
+                    val submitted = node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    val msg = if (submitted) "Entered ${text.length} chars and submitted via IME enter." else "Entered ${text.length} chars (target did not accept IME enter; tap the Search/Send button)."
                     return mapOf("ok" to true, "submitted" to submitted, "message" to msg)
                 }
                 return mapOf("ok" to true, "submitted" to false, "message" to "Entered ${text.length} chars (IME enter requires Android 11+; tap the Search/Send button).")
             } finally {
-                if (node !== root) node.recycle()
+                if (roots.none { it === node }) node.recycle()
             }
         } finally {
-            root.recycle()
+            for (r in roots) {
+                try {
+                    r.recycle()
+                } catch (_: Exception) {
+                }
+            }
         }
     }
 
@@ -708,48 +660,6 @@ class ClawAccessibilityService : AccessibilityService() {
         return succeeded
     }
 
-    private fun findLiveNodeByBounds(
-        node: AccessibilityNodeInfo,
-        targetBounds: Rect,
-        editableOnly: Boolean,
-        depth: Int = 0,
-    ): AccessibilityNodeInfo? {
-        if (depth > MAX_TREE_DEPTH) return null
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        if (rect == targetBounds && (!editableOnly || node.isEditable)) {
-            return node
-        }
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val match = findLiveNodeByBounds(child, targetBounds, editableOnly, depth + 1)
-            if (match != null) {
-                if (match !== child) child.recycle()
-                return match
-            }
-            child.recycle()
-        }
-        return null
-    }
-
-    private fun findFirstEditableNode(
-        node: AccessibilityNodeInfo,
-        depth: Int,
-    ): AccessibilityNodeInfo? {
-        if (depth > MAX_TREE_DEPTH) return null
-        if (node.isEditable && node.isVisibleToUser) return node
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i) ?: continue
-            val match = findFirstEditableNode(child, depth + 1)
-            if (match != null) {
-                if (match !== child) child.recycle()
-                return match
-            }
-            child.recycle()
-        }
-        return null
-    }
-
     companion object {
         const val MAX_TREE_DEPTH = 36
         const val MAX_SNAPSHOT_NODES = 160
@@ -822,20 +732,26 @@ class ClawAccessibilityService : AccessibilityService() {
             return svc.executeAction(action, params)
         }
 
+        internal fun waitForPackageWindow(targetPkg: String, timeoutMs: Long = 1500L): Map<String, Any?> {
+            val svc = instanceRef.get()
+            if (svc == null || targetPkg.isBlank()) {
+                return mapOf("launchStatus" to "unconfirmed", "foregroundPackage" to "")
+            }
+            val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(200L, 3000L)
+            var lastSeen = ""
+            while (System.currentTimeMillis() <= deadline) {
+                lastSeen = svc.currentPackageName()
+                if (lastSeen == targetPkg) {
+                    return mapOf("launchStatus" to "window_observed", "foregroundPackage" to lastSeen)
+                }
+                svc.sleepQuietly(100L)
+            }
+            return mapOf("launchStatus" to "unconfirmed", "foregroundPackage" to lastSeen)
+        }
+
         internal fun findSnapshotByText(
             nodes: List<SnapshotNode>,
             query: String,
-        ): SnapshotNode? {
-            val needle = query.trim().lowercase()
-            if (needle.isEmpty()) return null
-            // Prefer exact match, then case-insensitive substring match.
-            return nodes.firstOrNull {
-                it.text.equals(needle, ignoreCase = true) ||
-                    it.desc.equals(needle, ignoreCase = true)
-            } ?: nodes.firstOrNull {
-                it.text.lowercase().contains(needle) ||
-                    it.desc.lowercase().contains(needle)
-            }
-        }
+        ): SnapshotNode? = AccessibilitySnapshotMatcher.findByText(nodes, query)
     }
 }

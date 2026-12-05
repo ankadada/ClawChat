@@ -263,4 +263,133 @@ void main() {
     expect(results.last.isError, isTrue);
     expect(results.last.output, contains('Blocked'));
   });
+
+  test('refuses truncated max_tokens tool calls and allows replanning on next turn', () async {
+    final llm = _ScriptedLlmService([
+      [
+        StreamDone(const LlmResponse(
+          stopReason: 'max_tokens',
+          content: [
+            ContentBlock(
+              type: 'tool_use',
+              toolUseId: 'tu_trunc',
+              toolName: 'bash',
+              toolInput: {'command': 'echo truncated'},
+            ),
+          ],
+        )),
+      ],
+      [
+        TextDelta('Replanned cleanly.'),
+        StreamDone(const LlmResponse(
+          stopReason: 'end_turn',
+          content: [ContentBlock(type: 'text', text: 'Replanned cleanly.')],
+        )),
+      ],
+    ]);
+
+    final bash = _FakeBashTool();
+    final registry = ToolRegistry()..register(bash, risk: ToolRisk.safe);
+    final agent = AgentService(
+      llm: llm,
+      tools: registry,
+      policy: const ToolPolicy(approvalRequiredFor: {}),
+    );
+
+    final events = await agent.run(
+      messages: [
+        {'role': 'user', 'content': 'run command'},
+      ],
+      memoryEnabled: false,
+    ).toList();
+
+    expect(bash.executed, isFalse);
+    final toolDone = events.whereType<AgentToolDone>().single;
+    expect(toolDone.isError, isTrue);
+    expect(toolDone.output, contains('max_tokens'));
+    expect(events.whereType<AgentComplete>().single.finalText, 'Replanned cleanly.');
+  });
+
+  test('aborts cleanly on consecutive max_tokens truncations or content_filter while keeping paired history', () async {
+    final llmRepeatedTrunc = _ScriptedLlmService([
+      [
+        StreamDone(const LlmResponse(
+          stopReason: 'max_tokens',
+          content: [
+            ContentBlock(
+              type: 'tool_use',
+              toolUseId: 'tu_t1',
+              toolName: 'bash',
+              toolInput: {'command': 'echo 1'},
+            ),
+          ],
+        )),
+      ],
+      [
+        StreamDone(const LlmResponse(
+          stopReason: 'max_tokens',
+          content: [
+            ContentBlock(
+              type: 'tool_use',
+              toolUseId: 'tu_t2',
+              toolName: 'bash',
+              toolInput: {'command': 'echo 2'},
+            ),
+          ],
+        )),
+      ],
+    ]);
+
+    final bash1 = _FakeBashTool();
+    final agent1 = AgentService(
+      llm: llmRepeatedTrunc,
+      tools: ToolRegistry()..register(bash1, risk: ToolRisk.safe),
+      policy: const ToolPolicy(approvalRequiredFor: {}),
+    );
+    final events1 = await agent1.run(
+      messages: [
+        {'role': 'user', 'content': 'run'},
+      ],
+      memoryEnabled: false,
+    ).toList();
+
+    expect(bash1.executed, isFalse);
+    expect(events1.whereType<AgentError>().single.message, contains('max_tokens'));
+    final iterations = events1.whereType<AgentIterationDone>().toList();
+    expect(iterations, hasLength(2));
+    expect(iterations.last.messages.last['role'], 'user');
+    final lastResults = iterations.last.messages.last['content'] as List;
+    expect((lastResults.single as Map)['tool_use_id'], 'tu_t2');
+
+    final llmFiltered = _ScriptedLlmService([
+      [
+        StreamDone(const LlmResponse(
+          stopReason: 'content_filter',
+          content: [
+            ContentBlock(
+              type: 'tool_use',
+              toolUseId: 'tu_cf',
+              toolName: 'bash',
+              toolInput: {'command': 'echo blocked'},
+            ),
+          ],
+        )),
+      ],
+    ]);
+    final bash2 = _FakeBashTool();
+    final agent2 = AgentService(
+      llm: llmFiltered,
+      tools: ToolRegistry()..register(bash2, risk: ToolRisk.safe),
+      policy: const ToolPolicy(approvalRequiredFor: {}),
+    );
+    final events2 = await agent2.run(
+      messages: [
+        {'role': 'user', 'content': 'run'},
+      ],
+      memoryEnabled: false,
+    ).toList();
+
+    expect(bash2.executed, isFalse);
+    expect(events2.whereType<AgentError>().single.message, contains('content_filter'));
+  });
 }

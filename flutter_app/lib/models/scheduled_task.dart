@@ -30,6 +30,9 @@ class ScheduledTask {
     required this.hour,
     required this.minute,
     this.enabled = true,
+    this.silentWhenUnchanged = false,
+    this.quietStartHour,
+    this.quietEndHour,
     this.workspaceId,
     required this.createdAt,
     this.lastRunAt,
@@ -45,12 +48,59 @@ class ScheduledTask {
   final int hour;
   final int minute;
   final bool enabled;
+  final bool silentWhenUnchanged;
+  final int? quietStartHour;
+  final int? quietEndHour;
   final String? workspaceId;
   final DateTime createdAt;
   final DateTime? lastRunAt;
   final DateTime? nextRunAt;
   final String? lastSessionId;
   final String? lastStatus;
+
+  static const String silentReplyMarker = '[SILENT]';
+
+  bool get hasQuietHours =>
+      quietStartHour != null &&
+      quietEndHour != null &&
+      quietStartHour != quietEndHour;
+
+  String? get quietHoursSummary {
+    if (!hasQuietHours) return null;
+    final s = quietStartHour!.clamp(0, 23).toString().padLeft(2, '0');
+    final e = quietEndHour!.clamp(0, 23).toString().padLeft(2, '0');
+    return '$s:00–$e:00';
+  }
+
+  /// Returns true when [time] falls inside this task's configured quiet hours.
+  /// Supports both same-day ranges (e.g. 13..15) and cross-midnight ranges
+  /// (e.g. 23..8).
+  bool isInQuietHours(DateTime time) {
+    if (!hasQuietHours) return false;
+    final start = quietStartHour!.clamp(0, 23);
+    final end = quietEndHour!.clamp(0, 23);
+    final h = time.hour;
+    if (start < end) {
+      return h >= start && h < end;
+    }
+    return h >= start || h < end;
+  }
+
+  static bool isSilentReply(String? text) {
+    if (text == null) return false;
+    return text.trimLeft().toUpperCase().startsWith(silentReplyMarker);
+  }
+
+  static String stripSilentMarker(String text) {
+    final trimmed = text.trimLeft();
+    if (!trimmed.toUpperCase().startsWith(silentReplyMarker)) {
+      return text.trim();
+    }
+    return trimmed
+        .substring(silentReplyMarker.length)
+        .replaceFirst(RegExp(r'^[\s:：\-—·]+'), '')
+        .trim();
+  }
 
   String get formattedTime {
     final h = hour.clamp(0, 23).toString().padLeft(2, '0');
@@ -123,6 +173,68 @@ class ScheduledTask {
     }
   }
 
+  /// Computes the next fire time strictly after [after], advancing past
+  /// configured quiet hours when [quietStartHour]/[quietEndHour] are active.
+  static DateTime computeNextRunOutsideQuietHours(
+    ScheduleCadence cadence, {
+    required int hour,
+    required int minute,
+    required DateTime after,
+    int? quietStartHour,
+    int? quietEndHour,
+  }) {
+    var candidate = computeNextRun(
+      cadence,
+      hour: hour,
+      minute: minute,
+      after: after,
+    );
+    if (quietStartHour == null ||
+        quietEndHour == null ||
+        quietStartHour == quietEndHour) {
+      return candidate;
+    }
+    final probe = ScheduledTask(
+      id: '',
+      title: '',
+      prompt: '',
+      cadence: cadence,
+      hour: hour,
+      minute: minute,
+      quietStartHour: quietStartHour,
+      quietEndHour: quietEndHour,
+      createdAt: after,
+    );
+    if (!probe.isInQuietHours(candidate)) return candidate;
+    if (cadence == ScheduleCadence.hourly) {
+      // Advance hour-by-hour (at most 24 steps) to the first allowed hour.
+      for (var i = 0; i < 24 && probe.isInQuietHours(candidate); i++) {
+        candidate = candidate.add(const Duration(hours: 1));
+      }
+      return candidate;
+    }
+    // For once/daily/weekdays whose fixed trigger hour falls inside quiet hours,
+    // defer to the quiet window end on that day (or next weekday).
+    final endH = quietEndHour.clamp(0, 23);
+    var deferred = DateTime(
+      candidate.year,
+      candidate.month,
+      candidate.day,
+      endH,
+      minute.clamp(0, 59),
+    );
+    if (deferred.isBefore(candidate)) {
+      deferred = deferred.add(const Duration(days: 1));
+    }
+    if (cadence == ScheduleCadence.weekdays) {
+      while (deferred.weekday == DateTime.saturday ||
+          deferred.weekday == DateTime.sunday) {
+        deferred = deferred.add(const Duration(days: 1));
+      }
+    }
+    return deferred;
+  }
+
   ScheduledTask copyWith({
     String? id,
     String? title,
@@ -131,6 +243,10 @@ class ScheduledTask {
     int? hour,
     int? minute,
     bool? enabled,
+    bool? silentWhenUnchanged,
+    int? quietStartHour,
+    int? quietEndHour,
+    bool clearQuietHours = false,
     String? workspaceId,
     bool clearWorkspaceId = false,
     DateTime? createdAt,
@@ -148,6 +264,12 @@ class ScheduledTask {
       hour: hour ?? this.hour,
       minute: minute ?? this.minute,
       enabled: enabled ?? this.enabled,
+      silentWhenUnchanged: silentWhenUnchanged ?? this.silentWhenUnchanged,
+      quietStartHour: clearQuietHours
+          ? null
+          : (quietStartHour ?? this.quietStartHour),
+      quietEndHour:
+          clearQuietHours ? null : (quietEndHour ?? this.quietEndHour),
       workspaceId:
           clearWorkspaceId ? null : (workspaceId ?? this.workspaceId),
       createdAt: createdAt ?? this.createdAt,
@@ -166,6 +288,9 @@ class ScheduledTask {
         'hour': hour,
         'minute': minute,
         'enabled': enabled,
+        if (silentWhenUnchanged) 'silent_when_unchanged': true,
+        if (hasQuietHours) 'quiet_start_hour': quietStartHour,
+        if (hasQuietHours) 'quiet_end_hour': quietEndHour,
         if (workspaceId != null) 'workspace_id': workspaceId,
         'created_at': createdAt.toIso8601String(),
         if (lastRunAt != null) 'last_run_at': lastRunAt!.toIso8601String(),
@@ -186,6 +311,9 @@ class ScheduledTask {
       hour: (json['hour'] as num?)?.toInt().clamp(0, 23) ?? 9,
       minute: (json['minute'] as num?)?.toInt().clamp(0, 59) ?? 0,
       enabled: json['enabled'] != false,
+      silentWhenUnchanged: json['silent_when_unchanged'] == true,
+      quietStartHour: (json['quiet_start_hour'] as num?)?.toInt().clamp(0, 23),
+      quietEndHour: (json['quiet_end_hour'] as num?)?.toInt().clamp(0, 23),
       workspaceId: json['workspace_id']?.toString(),
       createdAt: createdAt,
       lastRunAt: DateTime.tryParse(json['last_run_at']?.toString() ?? ''),

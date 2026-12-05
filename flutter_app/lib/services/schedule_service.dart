@@ -92,13 +92,17 @@ class ScheduleService {
     await load();
     final current = now ?? DateTime.now();
     final nextRun = task.enabled
-        ? (task.nextRunAt != null && task.nextRunAt!.isAfter(current)
+        ? (task.nextRunAt != null &&
+                task.nextRunAt!.isAfter(current) &&
+                !task.isInQuietHours(task.nextRunAt!)
             ? task.nextRunAt
-            : ScheduledTask.computeNextRun(
+            : ScheduledTask.computeNextRunOutsideQuietHours(
                 task.cadence,
                 hour: task.hour,
                 minute: task.minute,
                 after: current,
+                quietStartHour: task.quietStartHour,
+                quietEndHour: task.quietEndHour,
               ))
         : null;
     final normalized = task.copyWith(
@@ -134,11 +138,13 @@ class ScheduleService {
     final updated = existing.copyWith(
       enabled: enabled,
       nextRunAt: enabled
-          ? ScheduledTask.computeNextRun(
+          ? ScheduledTask.computeNextRunOutsideQuietHours(
               existing.cadence,
               hour: existing.hour,
               minute: existing.minute,
               after: current,
+              quietStartHour: existing.quietStartHour,
+              quietEndHour: existing.quietEndHour,
             )
           : null,
       clearNextRunAt: !enabled,
@@ -158,6 +164,30 @@ class ScheduleService {
               !t.nextRunAt!.isAfter(now),
         )
         .toList(growable: false);
+  }
+
+  /// Defers a task that became due during its configured quiet hours so it
+  /// does not spin every ticker interval until quiet hours end.
+  Future<ScheduledTask?> deferTaskPastQuietHours(
+    String taskId,
+    DateTime now,
+  ) async {
+    await load();
+    final idx = _tasks.indexWhere((t) => t.id == taskId);
+    if (idx < 0) return null;
+    final existing = _tasks[idx];
+    final next = ScheduledTask.computeNextRunOutsideQuietHours(
+      existing.cadence,
+      hour: existing.hour,
+      minute: existing.minute,
+      after: now,
+      quietStartHour: existing.quietStartHour,
+      quietEndHour: existing.quietEndHour,
+    );
+    final updated = existing.copyWith(nextRunAt: next);
+    _tasks[idx] = updated;
+    await _save();
+    return updated;
   }
 
   /// Marks [task] as started immediately and advances its next scheduled time
@@ -183,11 +213,13 @@ class ScheduleService {
           lastSessionId: sessionId,
           lastStatus: 'running',
           nextRunAt: keepEnabled
-              ? ScheduledTask.computeNextRun(
+              ? ScheduledTask.computeNextRunOutsideQuietHours(
                   existing.cadence,
                   hour: existing.hour,
                   minute: existing.minute,
                   after: current,
+                  quietStartHour: existing.quietStartHour,
+                  quietEndHour: existing.quietEndHour,
                 )
               : null,
           clearNextRunAt: !keepEnabled,

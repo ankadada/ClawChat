@@ -1,5 +1,21 @@
 # Changelog
 
+## v3.7.0 — 免 Root 手机操控可靠性、Agent 协议防护、定时任务免打扰与通知读取
+
+吸收系统级移动 Agent 工程实践，以纯免 Root 标准 Android API 与轻量模块化方式全面加固手机自动化稳定性、定时巡检体验与 Agent Loop 协议边界：
+
+- **无障碍操控可靠性加固**
+  - 新增 `AccessibilityInteractionGuard.kt`：实现有界 LRU 窗口内容代次跟踪（`WindowContentGenerations`）与快照防陈旧校验（`SnapshotFreshnessPolicy`），当界面在 `dump`/`screenshot` 后弹出广告、弹窗或发生页面切换时，`click(node_id)` / `type(node_id)` 拒绝盲点并返回 `stale_snapshot` 引导重新看屏。
+  - 新增 `TextEditPlanner`：`android_ui(action="type")` 支持 `mode="replace" | "append" | "insert"`（按 UTF-16 光标选区插入或追加文本，密码框 fail-closed 硬拦截）。
+  - `phone_act(launchApp)` 与 `playMusic` 移至后台线程执行，并在无障碍开启时轮询确认目标窗口落地（返回 `launchStatus: "window_observed" | "unconfirmed"`），减少盲目等待。
+- **Agent Loop 协议防截断与物理屏 GUI 互斥锁**
+  - 新增 `AgentLoopProtocolGuard`：当模型返回 `stop_reason` 为 `max_tokens` / `length` / `content_filter` / `refusal` 且携带 `tool_use` 时，拒绝执行可能被截断的工具参数，写回结构化错误供模型拆步重规划。
+  - 新增 `GuiControlCoordinator`：为多会话并行与后台定时任务提供 FIFO 物理屏 GUI 独占锁（支持排队即时取消），避免并发任务抢屏打架，同时不影响 Shell/文件/搜索等非 GUI 工具并发执行。
+- **定时任务免打扰时段与静默回报**
+  - `ScheduledTask` 与定时任务编辑页支持配置**免打扰时段**（支持跨午夜如 `23:00–08:00`，到期自动顺延）与**无变化时静默归档**（`[SILENT]` 标记自动静默归档为 `silent` 状态、不弹完成通知打扰用户）。
+- **免 Root 可选通知历史读取**
+  - 新增 `ClawNotificationListenerService.kt`（纯内存有界环形缓冲，最多 50 条、2 小时过期、零落盘，自动过滤 ClawChat 自身与支付/银行类敏感应用），通过现有 `phone_read(listNotifications)` 与 `phone_act(openNotificationAccessSettings)` 按需读取近期取件码/快递/提醒通知（零新增 MethodChannel）。
+
 ## v3.6.0 — 本地手机操控 Agent 升级（协议直达 + Set-of-Mark 视觉定位 + 急停悬浮条）
 
 将本地 Agent 的手机操作能力升级为「系统协议/Deep Link 优先 + 无障碍与视觉兜底」闭环，显著提升网易云音乐播歌、媒体控制与跨 App 自动化操作的速度、命中率与可控性：

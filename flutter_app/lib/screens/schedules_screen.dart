@@ -258,6 +258,29 @@ class _SchedulesScreenState extends State<SchedulesScreen> {
                   overflow: TextOverflow.ellipsis,
                   style: theme.textTheme.bodySmall,
                 ),
+                if (task.silentWhenUnchanged || task.hasQuietHours) ...[
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      if (task.silentWhenUnchanged)
+                        Text(
+                          '静默回报',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: cs.primary,
+                          ),
+                        ),
+                      if (task.hasQuietHours)
+                        Text(
+                          '免打扰 ${task.quietHoursSummary}',
+                          style: theme.textTheme.labelSmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                    ],
+                  ),
+                ],
                 const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
@@ -323,11 +346,13 @@ class _SchedulesScreenState extends State<SchedulesScreen> {
         final rec = history[index];
         final statusColor = switch (rec.status) {
           'ok' => AppColors.statusGreen,
+          'silent' => cs.onSurfaceVariant,
           'error' => AppColors.statusRed,
           _ => AppColors.statusAmber,
         };
         final statusLabel = switch (rec.status) {
           'ok' => '完成',
+          'silent' => '静默归档',
           'error' => '失败',
           _ => '运行中',
         };
@@ -336,9 +361,11 @@ class _SchedulesScreenState extends State<SchedulesScreen> {
           leading: Icon(
             rec.status == 'ok'
                 ? Icons.check_circle_outline_rounded
-                : (rec.status == 'error'
-                    ? Icons.error_outline_rounded
-                    : Icons.hourglass_top_rounded),
+                : (rec.status == 'silent'
+                    ? Icons.notifications_off_outlined
+                    : (rec.status == 'error'
+                        ? Icons.error_outline_rounded
+                        : Icons.hourglass_top_rounded)),
             color: statusColor,
           ),
           title: Text(
@@ -389,6 +416,10 @@ class _ScheduleEditorDialogState extends State<_ScheduleEditorDialog> {
   late ScheduleCadence _cadence;
   late int _hour;
   late int _minute;
+  late bool _silentWhenUnchanged;
+  late bool _quietHoursEnabled;
+  late int _quietStartHour;
+  late int _quietEndHour;
   String? _error;
 
   @override
@@ -400,6 +431,10 @@ class _ScheduleEditorDialogState extends State<_ScheduleEditorDialog> {
     _cadence = e?.cadence ?? ScheduleCadence.daily;
     _hour = e?.hour ?? 9;
     _minute = e?.minute ?? 0;
+    _silentWhenUnchanged = e?.silentWhenUnchanged ?? false;
+    _quietHoursEnabled = e?.hasQuietHours ?? false;
+    _quietStartHour = e?.quietStartHour ?? 23;
+    _quietEndHour = e?.quietEndHour ?? 8;
   }
 
   @override
@@ -428,8 +463,14 @@ class _ScheduleEditorDialogState extends State<_ScheduleEditorDialog> {
       setState(() => _error = '请填写任务名称和要执行的提示词');
       return;
     }
+    if (_quietHoursEnabled && _quietStartHour == _quietEndHour) {
+      setState(() => _error = '免打扰开始和结束时间不能相同');
+      return;
+    }
     final now = DateTime.now();
     final existing = widget.existing;
+    final quietStart = _quietHoursEnabled ? _quietStartHour : null;
+    final quietEnd = _quietHoursEnabled ? _quietEndHour : null;
     final task = ScheduledTask(
       id: existing?.id ?? widget.idGenerator(),
       title: title,
@@ -438,16 +479,21 @@ class _ScheduleEditorDialogState extends State<_ScheduleEditorDialog> {
       hour: _hour,
       minute: _minute,
       enabled: existing?.enabled ?? true,
+      silentWhenUnchanged: _silentWhenUnchanged,
+      quietStartHour: quietStart,
+      quietEndHour: quietEnd,
       workspaceId: existing?.workspaceId ?? widget.defaultWorkspaceId,
       createdAt: existing?.createdAt ?? now,
       lastRunAt: existing?.lastRunAt,
       lastSessionId: existing?.lastSessionId,
       lastStatus: existing?.lastStatus,
-      nextRunAt: ScheduledTask.computeNextRun(
+      nextRunAt: ScheduledTask.computeNextRunOutsideQuietHours(
         _cadence,
         hour: _hour,
         minute: _minute,
         after: now,
+        quietStartHour: quietStart,
+        quietEndHour: quietEnd,
       ),
     );
     Navigator.of(context).pop(task);
@@ -508,6 +554,65 @@ class _ScheduleEditorDialogState extends State<_ScheduleEditorDialog> {
                     : '触发时间：$timeStr',
               ),
             ),
+            const SizedBox(height: 6),
+            SwitchListTile.adaptive(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: const Text('无变化时静默归档'),
+              subtitle: const Text('巡检无重要变化时不发完成通知'),
+              value: _silentWhenUnchanged,
+              onChanged: (v) => setState(() => _silentWhenUnchanged = v),
+            ),
+            SwitchListTile.adaptive(
+              contentPadding: EdgeInsets.zero,
+              dense: true,
+              title: const Text('免打扰时段'),
+              subtitle: Text(
+                _quietHoursEnabled
+                    ? '${_quietStartHour.toString().padLeft(2, '0')}:00 至 ${_quietEndHour.toString().padLeft(2, '0')}:00 自动顺延'
+                    : '关闭（到点即执行）',
+              ),
+              value: _quietHoursEnabled,
+              onChanged: (v) => setState(() => _quietHoursEnabled = v),
+            ),
+            if (_quietHoursEnabled)
+              Row(
+                children: [
+                  const Text('起止：', style: TextStyle(fontSize: 12.5)),
+                  DropdownButton<int>(
+                    value: _quietStartHour,
+                    isDense: true,
+                    items: [
+                      for (var h = 0; h < 24; h++)
+                        DropdownMenuItem(
+                          value: h,
+                          child: Text('${h.toString().padLeft(2, '0')}:00'),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setState(() => _quietStartHour = v);
+                    },
+                  ),
+                  const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 6),
+                    child: Text('–'),
+                  ),
+                  DropdownButton<int>(
+                    value: _quietEndHour,
+                    isDense: true,
+                    items: [
+                      for (var h = 0; h < 24; h++)
+                        DropdownMenuItem(
+                          value: h,
+                          child: Text('${h.toString().padLeft(2, '0')}:00'),
+                        ),
+                    ],
+                    onChanged: (v) {
+                      if (v != null) setState(() => _quietEndHour = v);
+                    },
+                  ),
+                ],
+              ),
             if (_error != null) ...[
               const SizedBox(height: 8),
               Text(
