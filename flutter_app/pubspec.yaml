@@ -1,7 +1,7 @@
 name: clawchat
 description: ClawChat - AI Agent Chat on Android with embedded Alpine Linux.
 publish_to: 'none'
-version: 3.5.2+63
+version: 3.6.0+64
 
 environment:
   sdk: '>=3.5.0 <4.0.0'
@@ -43,6 +43,7 @@ flutter:
     - assets/skills/gws-calendar/SKILL.md
     - assets/skills/gws-gmail/SKILL.md
     - assets/skills/gws-drive/SKILL.md
+    - assets/skills/phone-control/SKILL.md
   fonts:
     - family: DejaVuSansMono
       fonts:

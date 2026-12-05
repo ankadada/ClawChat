@@ -402,7 +402,7 @@ class AgentTaskService : Service() {
             }
         }
 
-        private fun requestStopFromNotification(sessionId: String?) {
+        internal fun requestStopFromNotification(sessionId: String?) {
             callbackOwnership.current?.value?.invokeMethod(
                 "onAgentStopRequested",
                 sessionId?.let { mapOf("sessionId" to it) }

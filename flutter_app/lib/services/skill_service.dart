@@ -60,6 +60,7 @@ class SkillService {
     'assets/skills/gws-calendar/SKILL.md',
     'assets/skills/gws-gmail/SKILL.md',
     'assets/skills/gws-drive/SKILL.md',
+    'assets/skills/phone-control/SKILL.md',
   ];
 
   static final RegExp _validIdPattern =

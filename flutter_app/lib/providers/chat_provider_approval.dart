@@ -60,6 +60,88 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
     return '正在执行工具：$toolName';
   }
 
+  @override
+  String? _formatPhoneControlOverlayStep(
+    String toolName,
+    Map<String, dynamic> input,
+  ) {
+    if (toolName == 'phone_act') {
+      final action = (input['action'] as String? ?? '').trim();
+      final params = input['params'] is Map
+          ? Map<String, dynamic>.from(input['params'] as Map)
+          : const <String, dynamic>{};
+      switch (action) {
+        case 'playMusic':
+          final q = (params['query'] as String? ?? '').trim();
+          return q.isNotEmpty ? '正在播放「${_clipOverlayLabel(q)}」…' : '正在播放音乐…';
+        case 'launchApp':
+          final app = (params['appName'] as String? ??
+                  params['packageName'] as String? ??
+                  '')
+              .trim();
+          return app.isNotEmpty ? '正在打开 ${_clipOverlayLabel(app)}…' : '正在打开应用…';
+        case 'mediaControl':
+          return '正在控制媒体播放…';
+        case 'openDeepLink':
+          return '正在跳转目标应用…';
+        case 'mapsNavigate':
+          return '正在打开地图导航…';
+        default:
+          return null;
+      }
+    }
+    if (toolName != 'android_ui') return null;
+    final action = (input['action'] as String? ?? '').trim().toLowerCase();
+    switch (action) {
+      case 'dump':
+        return '正在读取屏幕元素…';
+      case 'screenshot':
+        return '正在截屏识别界面…';
+      case 'click':
+      case 'long_click':
+        final label = (input['text'] as String? ?? '').trim();
+        return label.isNotEmpty
+            ? '正在点击「${_clipOverlayLabel(label)}」…'
+            : '正在点击目标元素…';
+      case 'type':
+        return '正在输入文本…';
+      case 'wait':
+        return '正在等待页面加载…';
+      case 'scroll':
+      case 'swipe':
+        return '正在滑动屏幕…';
+      case 'global':
+        return '正在执行系统导航…';
+      default:
+        return null;
+    }
+  }
+
+  static String _clipOverlayLabel(String raw) {
+    final clean = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
+    return clean.length > 16 ? '${clean.substring(0, 16)}…' : clean;
+  }
+
+  int _phoneOverlaySeq = 0;
+
+  @override
+  void _updatePhoneAutomationOverlay(
+    String sessionId, {
+    required bool visible,
+    String text = '',
+  }) {
+    if (!_prefs.allowAccessibilityUi) return;
+    final seq = ++_phoneOverlaySeq;
+    unawaited(
+      NativeBridge.accessibilityAction('overlay_status', {
+        'visible': visible,
+        'sessionId': sessionId,
+        'seq': seq,
+        if (text.isNotEmpty) 'text': text,
+      }).catchError((_) => const <String, dynamic>{}),
+    );
+  }
+
 
 
   // ── Tool Approval ───────────────────────────────────────────────

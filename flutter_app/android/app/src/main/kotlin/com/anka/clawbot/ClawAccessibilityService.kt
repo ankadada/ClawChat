@@ -50,6 +50,10 @@ class ClawAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastPackageName: String = ""
 
+    private val overlayLock = Any()
+    @Volatile
+    private var automationOverlay: AgentAutomationOverlay? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instanceRef.set(this)
@@ -67,6 +71,8 @@ class ClawAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        val overlay = synchronized(overlayLock) { automationOverlay.also { automationOverlay = null } }
+        overlay?.destroy()
         instanceRef.compareAndSet(this, null)
         lastSnapshot = emptyList()
         super.onDestroy()
@@ -86,16 +92,15 @@ class ClawAccessibilityService : AccessibilityService() {
                 "type" -> performType(params)
                 "scroll" -> performScroll(params)
                 "swipe" -> performSwipe(params)
+                "wait" -> performWait(params)
                 "global" -> performGlobal(params)
+                "overlay_status" -> handleOverlayStatus(params)
                 "capture_text" -> captureVisibleScreenText(
                     excludePackage = params["excludePackage"]?.toString() ?: packageName,
                     maxChars = (params["maxChars"] as? Number)?.toInt()
                         ?: FloatingAssistLogic.MAX_SCREEN_TEXT_CHARS,
                 )
-                "screenshot" -> ScreenCaptureHelper.captureScreenshotSync(
-                    service = this,
-                    excludePackage = params["excludePackage"]?.toString() ?: packageName,
-                )
+                "screenshot" -> performScreenshot(params)
                 else -> mapOf("ok" to false, "error" to "Unknown android_ui action: $action")
             }
         } catch (e: Exception) {
@@ -112,11 +117,9 @@ class ClawAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun dumpUiTree(): Map<String, Any?> {
+    private fun captureCurrentSnapshot(): Triple<String, List<SnapshotNode>, Pair<Int, Int>>? {
         val roots = resolveTargetApplicationRoots(excludePackage = "")
-        if (roots.isEmpty()) {
-            return mapOf("ok" to false, "error" to "No active window available.")
-        }
+        if (roots.isEmpty()) return null
         val metrics = resources.displayMetrics
         val screenRect = Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
         val collected = mutableListOf<SnapshotNode>()
@@ -138,14 +141,9 @@ class ClawAccessibilityService : AccessibilityService() {
                     collectNodes(root, collected, screenRect, depth = 0)
                 }
             }
-            lastSnapshot = collected.toList()
-            return mapOf(
-                "ok" to true,
-                "packageName" to primaryPkg,
-                "screenWidth" to metrics.widthPixels,
-                "screenHeight" to metrics.heightPixels,
-                "nodes" to collected.map { it.toMap() },
-            )
+            val snapshot = collected.toList()
+            lastSnapshot = snapshot
+            return Triple(primaryPkg, snapshot, metrics.widthPixels to metrics.heightPixels)
         } finally {
             for (root in roots) {
                 try {
@@ -154,6 +152,82 @@ class ClawAccessibilityService : AccessibilityService() {
                 }
             }
         }
+    }
+
+    private fun blockedSensitiveResult(): Map<String, Any?>? {
+        val (pkg, blocked) = inspectForegroundPackageForCapture(excludePackage = "")
+        if (!blocked) return null
+        return mapOf(
+            "ok" to false,
+            "blocked" to true,
+            "packageName" to pkg,
+            "error" to "为保护隐私，支付与银行类应用不支持无障碍自动化操作",
+        )
+    }
+
+    private fun dumpUiTree(): Map<String, Any?> {
+        blockedSensitiveResult()?.let { return it }
+        val captured = captureCurrentSnapshot()
+            ?: return mapOf("ok" to false, "error" to "No active window available.")
+        val (primaryPkg, snapshot, dims) = captured
+        return mapOf(
+            "ok" to true,
+            "packageName" to primaryPkg,
+            "screenWidth" to dims.first,
+            "screenHeight" to dims.second,
+            "nodes" to snapshot.map { it.toMap() },
+        )
+    }
+
+    private fun performScreenshot(params: Map<String, Any?>): Map<String, Any?> {
+        blockedSensitiveResult()?.let { return it }
+        val excludePackage = params["excludePackage"]?.toString() ?: packageName
+        val annotate = (params["annotate"] as? Boolean) ?: true
+        val snapshotNodes = if (annotate) captureCurrentSnapshot()?.second.orEmpty() else emptyList()
+        val overlay = automationOverlay
+        val hidOverlay = overlay?.isVisible() == true
+        if (hidOverlay) {
+            overlay?.setTemporarilyHidden(true)
+            sleepQuietly(60L)
+        }
+        return try {
+            val res = ScreenCaptureHelper.captureScreenshotSync(
+                service = this,
+                excludePackage = excludePackage,
+                annotate = annotate,
+                overlayNodes = snapshotNodes,
+            )
+            if (res["ok"] == true && annotate && snapshotNodes.isNotEmpty()) res + ("nodes" to snapshotNodes.map { it.toMap() }) else res
+        } finally {
+            if (hidOverlay) overlay?.setTemporarilyHidden(false)
+        }
+    }
+
+    private fun performWait(params: Map<String, Any?>): Map<String, Any?> {
+        val durationMs = ((params["duration_ms"] as? Number)?.toLong() ?: 1000L).coerceIn(100L, 5000L)
+        sleepQuietly(durationMs)
+        val pkg = currentPackageName()
+        return mapOf("ok" to true, "packageName" to pkg, "message" to "Waited ${durationMs}ms. Foreground package: ${pkg.ifBlank { "unknown" }}.")
+    }
+
+    private fun sleepQuietly(ms: Long) {
+        try { Thread.sleep(ms) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+    }
+
+    private fun handleOverlayStatus(params: Map<String, Any?>): Map<String, Any?> {
+        val visible = (params["visible"] as? Boolean) ?: false
+        val seq = (params["seq"] as? Number)?.toLong() ?: -1L
+        if (!visible) {
+            automationOverlay?.hide(seq)
+            return mapOf("ok" to true, "shown" to false)
+        }
+        val sessionId = params["sessionId"]?.toString()
+        val text = params["text"]?.toString().orEmpty()
+        val overlay = synchronized(overlayLock) {
+            automationOverlay ?: AgentAutomationOverlay(this).also { automationOverlay = it }
+        }
+        overlay.showOrUpdate(sessionId = sessionId, text = text, seq = seq)
+        return mapOf("ok" to true, "shown" to true)
     }
 
     /**
@@ -418,6 +492,7 @@ class ClawAccessibilityService : AccessibilityService() {
         params: Map<String, Any?>,
         longClick: Boolean,
     ): Map<String, Any?> {
+        blockedSensitiveResult()?.let { return it }
         val nodeId = (params["node_id"] as? Number)?.toInt()
         val matchText = (params["text"] as? String)?.trim()
         val x = (params["x"] as? Number)?.toInt()
@@ -449,7 +524,18 @@ class ClawAccessibilityService : AccessibilityService() {
         }
 
         val duration = if (longClick) 650L else 60L
-        val ok = dispatchTapGesture(tapX, tapY, duration)
+        val topGuardPx = resources.displayMetrics.density * 110f
+        val overlay = automationOverlay
+        val hidOverlay = tapY < topGuardPx && overlay?.isVisible() == true
+        if (hidOverlay) {
+            overlay?.setTemporarilyHidden(true)
+            sleepQuietly(35L)
+        }
+        val ok = try {
+            dispatchTapGesture(tapX, tapY, duration)
+        } finally {
+            if (hidOverlay) overlay?.setTemporarilyHidden(false)
+        }
         return if (ok) {
             mapOf(
                 "ok" to true,
@@ -461,9 +547,11 @@ class ClawAccessibilityService : AccessibilityService() {
     }
 
     private fun performType(params: Map<String, Any?>): Map<String, Any?> {
+        blockedSensitiveResult()?.let { return it }
         val text = params["text"] as? String
             ?: return mapOf("ok" to false, "error" to "Parameter 'text' is required for type.")
         val nodeId = (params["node_id"] as? Number)?.toInt()
+        val submit = (params["submit"] as? Boolean) ?: false
 
         val root = rootInActiveWindow
             ?: return mapOf("ok" to false, "error" to "No active window available.")
@@ -492,11 +580,25 @@ class ClawAccessibilityService : AccessibilityService() {
                     )
                 }
                 val ok = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
-                return if (ok) {
-                    mapOf("ok" to true, "message" to "Entered ${text.length} chars.")
-                } else {
-                    mapOf("ok" to false, "error" to "Target node rejected ACTION_SET_TEXT.")
+                if (!ok) {
+                    return mapOf("ok" to false, "error" to "Target node rejected ACTION_SET_TEXT.")
                 }
+                if (!submit) {
+                    return mapOf("ok" to true, "message" to "Entered ${text.length} chars.")
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    sleepQuietly(80L)
+                    val submitted = node.performAction(
+                        AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id,
+                    )
+                    val msg = if (submitted) {
+                        "Entered ${text.length} chars and submitted via IME enter."
+                    } else {
+                        "Entered ${text.length} chars (target did not accept IME enter; tap the Search/Send button)."
+                    }
+                    return mapOf("ok" to true, "submitted" to submitted, "message" to msg)
+                }
+                return mapOf("ok" to true, "submitted" to false, "message" to "Entered ${text.length} chars (IME enter requires Android 11+; tap the Search/Send button).")
             } finally {
                 if (node !== root) node.recycle()
             }
@@ -708,6 +810,9 @@ class ClawAccessibilityService : AccessibilityService() {
             if (svc == null) {
                 if (action == "status") {
                     return mapOf("ok" to true, "enabled" to false, "packageName" to "")
+                }
+                if (action == "overlay_status") {
+                    return mapOf("ok" to true, "shown" to false)
                 }
                 return mapOf(
                     "ok" to false,

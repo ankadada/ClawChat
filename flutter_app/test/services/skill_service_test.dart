@@ -272,4 +272,22 @@ description: Morning summary skill
     expect(imported.name, 'daily-brief');
     expect(File('${userDir.path}/daily-brief/SKILL.md').existsSync(), isTrue);
   });
+
+  test('bundledSkillAssets includes phone-control skill and its markdown parses cleanly', () {
+    expect(
+      SkillService.bundledSkillAssets,
+      contains('assets/skills/phone-control/SKILL.md'),
+    );
+    final raw = File('assets/skills/phone-control/SKILL.md').readAsStringSync();
+    final parsed = SkillService.parseSkillMarkdown(
+      raw,
+      fallbackId: 'phone-control',
+      source: SkillSource.bundled,
+      enabled: true,
+    );
+    expect(parsed.id, 'phone-control');
+    expect(parsed.description, contains('媒体播放'));
+    expect(parsed.content, contains('playMusic'));
+    expect(parsed.content, contains('Hard Safety Rules'));
+  });
 }

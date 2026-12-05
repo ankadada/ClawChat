@@ -394,6 +394,13 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
                 status: 'thinking',
                 previewText: '正在思考…',
               );
+              if (run.phoneAutomationOverlayActive) {
+                _updatePhoneAutomationOverlay(
+                  session.id,
+                  visible: true,
+                  text: '正在分析当前界面…',
+                );
+              }
               _safeNotify();
             } else if (event is AgentStreamReset) {
               run.streamFlusher.cancel();
@@ -501,6 +508,18 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
                 previewText:
                     _formatToolProgressPreview(event.toolName, event.input),
               );
+              final overlayStep = _formatPhoneControlOverlayStep(
+                event.toolName,
+                event.input,
+              );
+              if (overlayStep != null && _prefs.allowAccessibilityUi) {
+                run.phoneAutomationOverlayActive = true;
+                _updatePhoneAutomationOverlay(
+                  session.id,
+                  visible: true,
+                  text: overlayStep,
+                );
+              }
               _safeNotify();
             } else if (event is AgentToolDone) {
               run.cancelLongToolTimer();
@@ -739,6 +758,10 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
         }
       }
 
+      if (run.phoneAutomationOverlayActive) {
+        run.phoneAutomationOverlayActive = false;
+        _updatePhoneAutomationOverlay(session.id, visible: false);
+      }
       if (!willRunQueuedFollowUp &&
           !_disposed &&
           isCurrentRun &&

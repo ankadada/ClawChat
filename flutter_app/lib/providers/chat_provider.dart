@@ -382,6 +382,15 @@ abstract class _ChatProviderBase extends ChangeNotifier {
     String toolName,
     Map<String, dynamic> input,
   );
+  String? _formatPhoneControlOverlayStep(
+    String toolName,
+    Map<String, dynamic> input,
+  );
+  void _updatePhoneAutomationOverlay(
+    String sessionId, {
+    required bool visible,
+    String text = '',
+  });
   void _pushAgentNotificationProgress(
     ChatSession session, {
     required _SessionRunState run,

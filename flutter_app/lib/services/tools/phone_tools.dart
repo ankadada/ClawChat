@@ -429,6 +429,9 @@ class PhoneActTool extends PhoneToolBase {
         'insertCalendarEvent',
         'writeClipboard',
         'launchApp',
+        'playMusic',
+        'mediaControl',
+        'openDeepLink',
       };
 
   @override
@@ -444,6 +447,9 @@ class PhoneActTool extends PhoneToolBase {
       '- openCamera {}\n'
       '- writeClipboard {text:str}            # copies text to system clipboard\n'
       '- launchApp {packageName?:str, appName?:str}  # launches an installed Android app\n'
+      '- playMusic {query:str, appName?:str, packageName?:str}  # searches/plays a song via Android media intent, known deep link, or app launch fallback\n'
+      '- mediaControl {command:"play_pause"|"play"|"pause"|"next"|"previous"|"stop"}  # instant system media playback control\n'
+      '- openDeepLink {uri:str, packageName?:str}  # opens an allowlisted non-payment app deep link\n'
       '- addCalendarEventIntent {title:str, beginMillis?:int, endMillis?:int, location?:str, description?:str}\n'
       '- insertCalendarEvent {title:str, beginMillis:int, endMillis?:int, location?:str, description?:str}\n\n'
       'Prefer `addCalendarEventIntent` so the user sees and confirms the event.';

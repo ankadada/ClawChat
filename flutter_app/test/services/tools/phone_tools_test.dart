@@ -513,6 +513,45 @@ void main() {
     expect(prefs.allowPhoneCall, false);
   });
 
+  test('phone_act exposes and dispatches playMusic, mediaControl, and openDeepLink', () async {
+    final dispatched = <(String, Map<String, dynamic>)>[];
+    final tool = PhoneActTool(
+      transport: (action, params, {required allowed}) async {
+        dispatched.add((action, params));
+        return {'ok': true, 'action': action};
+      },
+    );
+
+    expect(tool.actions, containsAll(['playMusic', 'mediaControl', 'openDeepLink']));
+    expect(tool.description, contains('playMusic'));
+    expect(tool.description, contains('mediaControl'));
+    expect(tool.description, contains('openDeepLink'));
+
+    final r1 = decode(await tool.execute({
+      'action': 'playMusic',
+      'params': {'query': '晴天', 'appName': '网易云音乐'},
+    }));
+    final r2 = decode(await tool.execute({
+      'action': 'mediaControl',
+      'params': {'command': 'play_pause'},
+    }));
+    final r3 = decode(await tool.execute({
+      'action': 'openDeepLink',
+      'params': {'uri': 'orpheus://search?keyword=test'},
+    }));
+
+    expect(r1['ok'], true);
+    expect(r2['ok'], true);
+    expect(r3['ok'], true);
+    expect(dispatched.map((e) => e.$1).toList(), [
+      'playMusic',
+      'mediaControl',
+      'openDeepLink',
+    ]);
+    expect(dispatched.first.$2['query'], '晴天');
+    expect(dispatched[1].$2['command'], 'play_pause');
+  });
+
   test('PhoneIntentTool still carries the app channel name', () {
     expect(AppConstants.channelName, isNotEmpty);
   });

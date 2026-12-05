@@ -113,17 +113,33 @@ void main() {
     expect(g.forUser, 'Did global');
   });
 
-  test('screenshot action returns untrusted multimodal image metadata', () async {
+  test('screenshot action returns untrusted multimodal image metadata and annotated node legend', () async {
     prefs.allowAccessibilityUi = true;
     NativeBridge.setAccessibilityActionBrokerForTesting((action, params) async {
       expect(action, 'screenshot');
       return {
         'ok': true,
-        'packageName': 'com.tencent.mm',
+        'packageName': 'com.netease.cloudmusic',
         'imageBase64': 'ZmFrZV9qcGVn',
         'mimeType': 'image/jpeg',
         'width': 576,
         'height': 1280,
+        'screenWidth': 1080,
+        'screenHeight': 2400,
+        'annotated': true,
+        'nodes': [
+          {
+            'id': 1,
+            'class': 'EditText',
+            'text': '',
+            'desc': '搜索歌曲',
+            'bounds': '[80,100,980,200]',
+            'clickable': true,
+            'editable': true,
+            'scrollable': false,
+            'checked': false,
+          },
+        ],
       };
     });
 
@@ -134,6 +150,34 @@ void main() {
     expect(res.metadata['trust'], ToolResultTrust.untrusted);
     expect(res.metadata['imageBase64'], 'ZmFrZV9qcGVn');
     expect(res.metadata['imageMediaType'], 'image/jpeg');
-    expect(res.forUser, contains('com.tencent.mm (576x1280)'));
+    expect(res.forUser, contains('com.netease.cloudmusic (576x1280)'));
+    expect(res.forUser, contains('[real screen 1080x2400]'));
+    expect(res.forUser, contains('Annotated with [N] node badges'));
+    expect(res.forUser, contains('[1] EditText desc="搜索歌曲" [click,edit]'));
+  });
+
+  test('forwards wait and type with submit=true cleanly', () async {
+    prefs.allowAccessibilityUi = true;
+    final calls = <(String, Map<String, dynamic>)>[];
+    NativeBridge.setAccessibilityActionBrokerForTesting((action, params) async {
+      calls.add((action, Map<String, dynamic>.from(params)));
+      return {'ok': true, 'message': 'OK $action'};
+    });
+
+    final tool = AndroidUiTool(prefs: prefs);
+    final w = await tool.executeResult({'action': 'wait', 'duration_ms': 1500});
+    final t = await tool.executeResult({
+      'action': 'type',
+      'node_id': 1,
+      'text': '晴天',
+      'submit': true,
+    });
+
+    expect(w.metadata['isError'], isNot(isTrue));
+    expect(t.metadata['isError'], isNot(isTrue));
+    expect(calls[0].$1, 'wait');
+    expect(calls[0].$2['duration_ms'], 1500);
+    expect(calls[1].$1, 'type');
+    expect(calls[1].$2['submit'], isTrue);
   });
 }

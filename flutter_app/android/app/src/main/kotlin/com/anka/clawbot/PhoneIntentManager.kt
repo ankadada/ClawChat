@@ -55,6 +55,9 @@ class PhoneIntentManager(
                 "writeClipboard" -> writeClipboard(params)
                 "listInstalledApps" -> listInstalledApps(params)
                 "launchApp" -> launchApp(params)
+                "playMusic" -> mediaAndDeepLink.playMusic(params)
+                "mediaControl" -> mediaAndDeepLink.mediaControl(params)
+                "openDeepLink" -> mediaAndDeepLink.openDeepLink(params)
                 "getDeviceInfo" -> getDeviceInfo()
                 "callPhone" -> callPhone(params)
                 "sendSms" -> sendSms(params)
@@ -693,4 +696,5 @@ class PhoneIntentManager(
     }
 
     private val permissionRequests = PermissionRequestGuard()
+    private val mediaAndDeepLink by lazy { PhoneMediaAndDeepLinkHelper(activity) }
 }

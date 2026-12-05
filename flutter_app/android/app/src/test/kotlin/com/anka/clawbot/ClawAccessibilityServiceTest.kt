@@ -15,6 +15,10 @@ class ClawAccessibilityServiceTest {
         val result = ClawAccessibilityService.dispatch("status", emptyMap())
         assertEquals(true, result["ok"])
         assertEquals(false, result["enabled"])
+
+        val overlay = ClawAccessibilityService.dispatch("overlay_status", mapOf("visible" to true))
+        assertEquals(true, overlay["ok"])
+        assertEquals(false, overlay["shown"])
     }
 
     @Test

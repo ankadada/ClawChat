@@ -32,6 +32,10 @@ internal object ScreenCaptureHelper {
     fun captureScreenshotSync(
         service: ClawAccessibilityService,
         excludePackage: String = service.packageName,
+        annotate: Boolean = false,
+        overlayNodes: List<ClawAccessibilityService.SnapshotNode> = emptyList(),
+        screenWidth: Int = 0,
+        screenHeight: Int = 0,
     ): Map<String, Any?> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return mapOf(
@@ -60,7 +64,16 @@ internal object ScreenCaptureHelper {
                 object : AccessibilityService.TakeScreenshotCallback {
                     override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
                         try {
-                            resultRef.set(encodeScreenshotResult(screenshot, pkg))
+                            resultRef.set(
+                                encodeScreenshotResult(
+                                    screenshot = screenshot,
+                                    packageName = pkg,
+                                    annotate = annotate,
+                                    overlayNodes = overlayNodes,
+                                    screenWidth = screenWidth,
+                                    screenHeight = screenHeight,
+                                ),
+                            )
                         } catch (e: Exception) {
                             resultRef.set(
                                 mapOf(
@@ -118,6 +131,10 @@ internal object ScreenCaptureHelper {
     private fun encodeScreenshotResult(
         screenshot: AccessibilityService.ScreenshotResult,
         packageName: String,
+        annotate: Boolean = false,
+        overlayNodes: List<ClawAccessibilityService.SnapshotNode> = emptyList(),
+        screenWidth: Int = 0,
+        screenHeight: Int = 0,
     ): Map<String, Any?> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return mapOf("ok" to false, "error" to "当前系统不支持截屏识屏")
@@ -126,6 +143,7 @@ internal object ScreenCaptureHelper {
         var hardwareBitmap: Bitmap? = null
         var softwareBitmap: Bitmap? = null
         var scaledBitmap: Bitmap? = null
+        var annotatedBitmap: Bitmap? = null
         try {
             hardwareBitmap = Bitmap.wrapHardwareBuffer(hardwareBuffer, screenshot.colorSpace)
                 ?: return mapOf(
@@ -140,6 +158,11 @@ internal object ScreenCaptureHelper {
                     "error" to "截屏图像转换失败",
                 )
 
+            // Use full physical display screenshot dimensions so Set-of-Mark
+            // bounds and pixel rulers align 1:1 with getBoundsInScreen and
+            // dispatchGesture (displayMetrics can exclude nav/status bars).
+            val realW = if (softwareBitmap.width > 0) softwareBitmap.width else screenWidth
+            val realH = if (softwareBitmap.height > 0) softwareBitmap.height else screenHeight
             val (targetW, targetH) = FloatingAssistLogic.computeScaledDimensions(
                 softwareBitmap.width,
                 softwareBitmap.height,
@@ -149,11 +172,31 @@ internal object ScreenCaptureHelper {
                 return mapOf("ok" to false, "packageName" to packageName, "error" to "截屏尺寸无效")
             }
 
-            val finalBitmap = if (targetW != softwareBitmap.width || targetH != softwareBitmap.height) {
+            var finalBitmap = if (targetW != softwareBitmap.width || targetH != softwareBitmap.height) {
                 scaledBitmap = Bitmap.createScaledBitmap(softwareBitmap, targetW, targetH, true)
                 scaledBitmap
             } else {
                 softwareBitmap
+            }
+
+            var annotatedCount = 0
+            if (annotate) {
+                val mutableTarget = if (finalBitmap.isMutable) {
+                    finalBitmap
+                } else {
+                    finalBitmap.copy(Bitmap.Config.ARGB_8888, true)?.also {
+                        annotatedBitmap = it
+                    } ?: finalBitmap
+                }
+                if (mutableTarget.isMutable) {
+                    annotatedCount = ScreenAnnotationRenderer.annotateMutableBitmap(
+                        bitmap = mutableTarget,
+                        nodes = overlayNodes,
+                        screenWidth = realW,
+                        screenHeight = realH,
+                    )
+                    finalBitmap = mutableTarget
+                }
             }
 
             val bytes = compressJpegBounded(finalBitmap)
@@ -165,9 +208,23 @@ internal object ScreenCaptureHelper {
                 "mimeType" to "image/jpeg",
                 "width" to finalBitmap.width,
                 "height" to finalBitmap.height,
+                "screenWidth" to realW,
+                "screenHeight" to realH,
+                "annotated" to annotate,
+                "annotatedCount" to annotatedCount,
                 "byteCount" to bytes.size,
             )
         } finally {
+            try {
+                val extraAnnotated = annotatedBitmap
+                if (extraAnnotated != null &&
+                    extraAnnotated !== scaledBitmap &&
+                    extraAnnotated !== softwareBitmap
+                ) {
+                    extraAnnotated.recycle()
+                }
+            } catch (_: Exception) {
+            }
             try {
                 if (scaledBitmap != null && scaledBitmap !== softwareBitmap) {
                     scaledBitmap.recycle()

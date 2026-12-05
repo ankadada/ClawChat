@@ -1,5 +1,18 @@
 # Changelog
 
+## v3.6.0 — 本地手机操控 Agent 升级（协议直达 + Set-of-Mark 视觉定位 + 急停悬浮条）
+
+将本地 Agent 的手机操作能力升级为「系统协议/Deep Link 优先 + 无障碍与视觉兜底」闭环，显著提升网易云音乐播歌、媒体控制与跨 App 自动化操作的速度、命中率与可控性：
+
+- **Phase 1：高频原生捷径与 `android_ui` 关键原语**
+  - 新增 `PhoneMediaAndDeepLinkHelper.kt`，为 `phone_act` 扩展 `playMusic`（支持中英文音乐 App 别名解析，按 `MEDIA_PLAY_FROM_SEARCH` → 安全搜索 Deep Link → 启动 App 兜底三级策略）、`mediaControl`（基于 `AudioManager.dispatchMediaKeyEvent` 毫秒级暂停/继续/切歌）与 `openDeepLink`（白名单安全协议直达，硬拦截 `alipays`/`file`/`content`/`intent`/`tel`/`sms` 等高危与支付协议）。
+  - `android_ui` 新增 `wait` 等待动作（解决 App 冷启动与开屏广告竞态）及 `type(..., submit: true)` 输入法回车/搜索提交（Android 11+ `ACTION_IME_ENTER`）。
+- **Phase 2：Set-of-Mark 视觉标注框与免悬浮窗权限急停浮条**
+  - 新增 `ScreenAnnotationRenderer.kt`：`android_ui(action="screenshot")` 默认在缩放截屏上叠加高对比 `[N]` 可交互节点编号框、真实屏幕像素坐标标尺（`x`/`y`）及内联节点索引清单，视觉模型可直接按 `node_id` 或真实屏幕 `(x, y)` 精准点击（悬浮球识屏问答保持原图无标注）。
+  - 新增 `AgentAutomationOverlay.kt`：利用无障碍服务原生 `TYPE_ACCESSIBILITY_OVERLAY`（无需额外开启 `SYSTEM_ALERT_WINDOW` 权限），在 Agent 操控第三方 App 时于屏幕顶部展示当前步骤与红色「停止」急停按钮（支持 45 秒看门狗自动回收，并在截屏与顶部点击时自动避让）。
+- **Phase 3：内置 `phone-control` Skill**
+  - 新增内置 [phone-control/SKILL.md](flutter_app/assets/skills/phone-control/SKILL.md)，沉淀音乐播放、媒体控播、广告跳过、视觉识屏兜底与对外发消息/支付前强制人工确认的安全执行规范。
+
 ## v3.5.2 — 修复应用内更新切后台与锁屏下载失败（前台保活 + 断点续传）
 
 解决下载新版本 APK 时切到后台、息屏锁屏或收起弹窗导致连接中断、进度丢失或后台调起安装器失效的问题：

@@ -100,6 +100,7 @@ class _SessionRunState {
   String streamingReasoning = '';
   String? activeToolName;
   bool activeToolBackgrounded = false;
+  bool phoneAutomationOverlayActive = false;
   DateTime? activeToolStartedAt;
   Timer? longToolTimer;
 

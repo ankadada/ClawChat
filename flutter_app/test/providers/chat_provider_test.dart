@@ -10,6 +10,7 @@ import 'package:clawchat/services/codex_cli_service.dart';
 import 'package:clawchat/services/codex_tool_bridge.dart';
 import 'package:clawchat/services/draft_store.dart';
 import 'package:clawchat/services/llm_service.dart';
+import 'package:clawchat/services/native_bridge.dart';
 import 'package:clawchat/services/preferences_service.dart';
 import 'package:clawchat/services/provider_error_classifier.dart';
 import 'package:clawchat/services/skill_service.dart';
@@ -976,6 +977,99 @@ void main() {
         ].join('\n'),
       ),
       isNotEmpty,
+    );
+  });
+
+  test('phone automation overlay fires only when allowAccessibilityUi is enabled and clears on completion', () async {
+    final overlayCalls = <Map<String, dynamic>>[];
+    NativeBridge.setAccessibilityActionBrokerForTesting((action, params) async {
+      if (action == 'overlay_status') {
+        overlayCalls.add(Map<String, dynamic>.from(params));
+      }
+      return {'ok': true, 'shown': params['visible'] == true};
+    });
+    addTearDown(() => NativeBridge.setAccessibilityActionBrokerForTesting(null));
+
+    ChatProvider buildWithEvents(List<AgentEvent> events) => ChatProvider(
+          draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+          skillService: SkillService(
+            userSkillsDirProvider: () async =>
+                Directory('${tempDir.path}/skills')..createSync(recursive: true),
+            extraScanDirsProvider: () async => const [],
+            assetLoader: (_) async => throw StateError('skip assets in unit test'),
+          ),
+          codexRunnerFactory: () => _FakeCodexRunner(events),
+        );
+
+    final providerOff = buildWithEvents([
+      AgentToolStart(
+        't1',
+        'phone_act',
+        {
+          'action': 'playMusic',
+          'params': {'query': '晴天', 'appName': '网易云音乐'},
+        },
+        operationId: 'op-1',
+      ),
+      AgentToolDone('t1', '{"ok":true}', operationId: 'op-1'),
+      AgentComplete('好的'),
+    ]);
+    addTearDown(providerOff.dispose);
+    await providerOff.init();
+    await providerOff.prefs.updateActiveProfile(
+      providerOff.activeProfile.copyWith(
+        apiFormat: ProviderProfile.codexCliFormat,
+      ),
+    );
+    expect(providerOff.prefs.allowAccessibilityUi, isFalse);
+
+    await providerOff.sendMessage('帮我播一首歌');
+    expect(overlayCalls, isEmpty);
+
+    // Enable allowAccessibilityUi -> overlay shows step, updates on thinking, and hides on finish.
+    final providerOn = buildWithEvents([
+      AgentToolStart(
+        't2',
+        'phone_act',
+        {
+          'action': 'playMusic',
+          'params': {'query': '晴天', 'appName': '网易云音乐'},
+        },
+        operationId: 'op-2',
+      ),
+      AgentToolDone('t2', '{"ok":true}', operationId: 'op-2'),
+      AgentThinking(),
+      AgentToolStart(
+        't3',
+        'android_ui',
+        {'action': 'click', 'text': '播放'},
+        operationId: 'op-3',
+      ),
+      AgentToolDone('t3', 'Clicked', operationId: 'op-3'),
+      AgentComplete('已开始播放'),
+    ]);
+    addTearDown(providerOn.dispose);
+    await providerOn.init();
+    await providerOn.prefs.updateActiveProfile(
+      providerOn.activeProfile.copyWith(
+        apiFormat: ProviderProfile.codexCliFormat,
+      ),
+    );
+    providerOn.setAllowAccessibilityUi(true);
+
+    await providerOn.sendMessage('去网易云播放晴天');
+
+    expect(overlayCalls.length, 4);
+    expect(overlayCalls[0]['visible'], isTrue);
+    expect(overlayCalls[0]['text'], contains('晴天'));
+    expect(overlayCalls[1]['visible'], isTrue);
+    expect(overlayCalls[1]['text'], contains('分析当前界面'));
+    expect(overlayCalls[2]['visible'], isTrue);
+    expect(overlayCalls[2]['text'], contains('播放'));
+    expect(overlayCalls[3]['visible'], isFalse);
+    expect(
+      overlayCalls.map((c) => c['seq']).toList(),
+      [1, 2, 3, 4],
     );
   });
 }

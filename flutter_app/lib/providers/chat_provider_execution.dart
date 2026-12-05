@@ -534,6 +534,10 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
     run.pendingApproval = null;
     run.status = AgentStatus.idle;
     run.activeToolName = null;
+    if (run.phoneAutomationOverlayActive) {
+      run.phoneAutomationOverlayActive = false;
+      _updatePhoneAutomationOverlay(targetId, visible: false);
+    }
     run.streamingText = '';
     run.streamingReasoning = '';
     run.lastNotificationStatusKey = null;
