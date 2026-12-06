@@ -291,6 +291,7 @@ class ClawAccessibilityService : AccessibilityService() {
     fun captureVisibleScreenText(
         excludePackage: String = packageName,
         maxChars: Int = FloatingAssistLogic.MAX_SCREEN_TEXT_CHARS,
+        includeOffscreen: Boolean = false,
     ): Map<String, Any?> {
         val roots = resolveTargetApplicationRoots(excludePackage)
         if (roots.isEmpty()) {
@@ -301,6 +302,8 @@ class ClawAccessibilityService : AccessibilityService() {
         }
         val metrics = resources.displayMetrics
         val screenRect = Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+        val itemCap = if (includeOffscreen) 1200 else MAX_CAPTURE_ITEMS
+        val charCeiling = if (includeOffscreen) FloatingLongCaptureLogic.MAX_LONG_TEXT_CHARS else 8000
         try {
             // Security invariant: block if ANY visible candidate app window is sensitive.
             for (root in roots) {
@@ -322,12 +325,28 @@ class ClawAccessibilityService : AccessibilityService() {
             val collected = ArrayList<FloatingAssistLogic.ScreenTextItem>(64)
             val relaxedFallback = ArrayList<FloatingAssistLogic.ScreenTextItem>(64)
             for (root in primaryRoots) {
-                AccessibilityTreeCollector.collectVisibleTextItems(root, collected, relaxedFallback, screenRect, depth = 0)
+                AccessibilityTreeCollector.collectVisibleTextItems(
+                    root,
+                    collected,
+                    relaxedFallback,
+                    screenRect,
+                    depth = 0,
+                    maxItems = itemCap,
+                    includeOffscreen = includeOffscreen,
+                )
             }
             var chosenPkg = topPkg
             if (collected.isEmpty() && relaxedFallback.isEmpty()) {
                 for (root in secondaryRoots) {
-                    AccessibilityTreeCollector.collectVisibleTextItems(root, collected, relaxedFallback, screenRect, depth = 0)
+                    AccessibilityTreeCollector.collectVisibleTextItems(
+                        root,
+                        collected,
+                        relaxedFallback,
+                        screenRect,
+                        depth = 0,
+                        maxItems = itemCap,
+                        includeOffscreen = includeOffscreen,
+                    )
                     if (collected.isNotEmpty() || relaxedFallback.isNotEmpty()) {
                         chosenPkg = root.packageName?.toString().orEmpty().ifBlank { topPkg }
                         break
@@ -336,9 +355,10 @@ class ClawAccessibilityService : AccessibilityService() {
             }
 
             val sourceItems = if (collected.isNotEmpty()) collected else relaxedFallback
+            val maxBottom = sourceItems.maxOfOrNull { it.bottom } ?: 0
             val text = FloatingAssistLogic.extractVisibleScreenText(
                 sourceItems,
-                maxChars = maxChars.coerceIn(200, 8000),
+                maxChars = maxChars.coerceIn(200, charCeiling),
             )
             if (text.isBlank()) {
                 return mapOf(
@@ -352,6 +372,8 @@ class ClawAccessibilityService : AccessibilityService() {
                 "packageName" to chosenPkg,
                 "text" to text,
                 "charCount" to text.length,
+                "maxBottom" to maxBottom,
+                "screenHeight" to metrics.heightPixels,
             )
         } finally {
             for (root in roots) {
@@ -672,6 +694,9 @@ class ClawAccessibilityService : AccessibilityService() {
 
         fun captureScreenImageForFloating(
             excludePackage: String = "com.anka.clawbot",
+            maxDimension: Int = FloatingAssistLogic.MAX_SCREENSHOT_DIMENSION,
+            maxBytes: Int = FloatingAssistLogic.MAX_SCREENSHOT_BYTES,
+            computeFingerprint: Boolean = false,
             onResult: (Map<String, Any?>) -> Unit,
         ) {
             val svc = instanceRef.get()
@@ -687,7 +712,13 @@ class ClawAccessibilityService : AccessibilityService() {
             }
             Thread {
                 val res = try {
-                    ScreenCaptureHelper.captureScreenshotSync(svc, excludePackage)
+                    ScreenCaptureHelper.captureScreenshotSync(
+                        service = svc,
+                        excludePackage = excludePackage,
+                        maxDimension = maxDimension,
+                        maxBytes = maxBytes,
+                        computeFingerprint = computeFingerprint,
+                    )
                 } catch (e: Exception) {
                     mapOf("ok" to false, "error" to (e.message ?: "截屏识屏失败"))
                 }
@@ -698,6 +729,7 @@ class ClawAccessibilityService : AccessibilityService() {
         fun captureScreenTextForFloating(
             excludePackage: String = "com.anka.clawbot",
             maxChars: Int = FloatingAssistLogic.MAX_SCREEN_TEXT_CHARS,
+            includeOffscreen: Boolean = false,
         ): Map<String, Any?> {
             val svc = instanceRef.get()
                 ?: return mapOf(
@@ -709,10 +741,36 @@ class ClawAccessibilityService : AccessibilityService() {
                 svc.captureVisibleScreenText(
                     excludePackage = excludePackage,
                     maxChars = maxChars,
+                    includeOffscreen = includeOffscreen,
                 )
             } catch (e: Exception) {
                 mapOf("ok" to false, "error" to (e.message ?: "识屏读取失败"))
             }
+        }
+
+        fun performScrollDownForFloating(onResult: (Boolean) -> Unit) {
+            val svc = instanceRef.get()
+            if (svc == null) {
+                onResult(false)
+                return
+            }
+            Thread {
+                val ok = try {
+                    if (svc.blockedSensitiveResult() != null) {
+                        false
+                    } else {
+                        val metrics = svc.resources.displayMetrics
+                        val c = FloatingLongCaptureLogic.computeScrollSwipeCoords(
+                            metrics.widthPixels,
+                            metrics.heightPixels,
+                        )
+                        svc.dispatchSwipeGesture(c.startX, c.startY, c.endX, c.endY, 300L)
+                    }
+                } catch (_: Exception) {
+                    false
+                }
+                onResult(ok)
+            }.apply { isDaemon = true }.start()
         }
 
         fun dispatch(action: String, params: Map<String, Any?>): Map<String, Any?> {

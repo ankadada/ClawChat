@@ -36,6 +36,9 @@ internal object ScreenCaptureHelper {
         overlayNodes: List<ClawAccessibilityService.SnapshotNode> = emptyList(),
         screenWidth: Int = 0,
         screenHeight: Int = 0,
+        maxDimension: Int = FloatingAssistLogic.MAX_SCREENSHOT_DIMENSION,
+        maxBytes: Int = FloatingAssistLogic.MAX_SCREENSHOT_BYTES,
+        computeFingerprint: Boolean = false,
     ): Map<String, Any?> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return mapOf(
@@ -72,6 +75,9 @@ internal object ScreenCaptureHelper {
                                     overlayNodes = overlayNodes,
                                     screenWidth = screenWidth,
                                     screenHeight = screenHeight,
+                                    maxDimension = maxDimension,
+                                    maxBytes = maxBytes,
+                                    computeFingerprint = computeFingerprint,
                                 ),
                             )
                         } catch (e: Exception) {
@@ -135,6 +141,9 @@ internal object ScreenCaptureHelper {
         overlayNodes: List<ClawAccessibilityService.SnapshotNode> = emptyList(),
         screenWidth: Int = 0,
         screenHeight: Int = 0,
+        maxDimension: Int = FloatingAssistLogic.MAX_SCREENSHOT_DIMENSION,
+        maxBytes: Int = FloatingAssistLogic.MAX_SCREENSHOT_BYTES,
+        computeFingerprint: Boolean = false,
     ): Map<String, Any?> {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             return mapOf("ok" to false, "error" to "当前系统不支持截屏识屏")
@@ -166,7 +175,7 @@ internal object ScreenCaptureHelper {
             val (targetW, targetH) = FloatingAssistLogic.computeScaledDimensions(
                 softwareBitmap.width,
                 softwareBitmap.height,
-                FloatingAssistLogic.MAX_SCREENSHOT_DIMENSION,
+                maxDimension,
             )
             if (targetW <= 0 || targetH <= 0) {
                 return mapOf("ok" to false, "packageName" to packageName, "error" to "截屏尺寸无效")
@@ -199,9 +208,10 @@ internal object ScreenCaptureHelper {
                 }
             }
 
-            val bytes = compressJpegBounded(finalBitmap)
+            val fingerprint = if (computeFingerprint) sampleContentStripSignature(finalBitmap) else null
+            val bytes = compressJpegBounded(finalBitmap, maxBytes)
             val base64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-            return mapOf(
+            val result = mutableMapOf<String, Any?>(
                 "ok" to true,
                 "packageName" to packageName,
                 "imageBase64" to base64,
@@ -214,6 +224,10 @@ internal object ScreenCaptureHelper {
                 "annotatedCount" to annotatedCount,
                 "byteCount" to bytes.size,
             )
+            if (fingerprint != null) {
+                result["fingerprint"] = fingerprint
+            }
+            return result
         } finally {
             try {
                 val extraAnnotated = annotatedBitmap
@@ -246,16 +260,54 @@ internal object ScreenCaptureHelper {
         }
     }
 
-    private fun compressJpegBounded(bitmap: Bitmap): ByteArray {
-        val out = ByteArrayOutputStream()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY_PRIMARY, out)
-        val primary = out.toByteArray()
-        if (primary.size <= FloatingAssistLogic.MAX_SCREENSHOT_BYTES) {
-            return primary
+    private fun compressJpegBounded(
+        bitmap: Bitmap,
+        maxBytes: Int = FloatingAssistLogic.MAX_SCREENSHOT_BYTES,
+    ): ByteArray {
+        val qualities = if (maxBytes < FloatingAssistLogic.MAX_SCREENSHOT_BYTES) {
+            intArrayOf(78, 62, 50)
+        } else {
+            intArrayOf(JPEG_QUALITY_PRIMARY, JPEG_QUALITY_COMPACT)
         }
-        out.reset()
-        bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY_COMPACT, out)
-        return out.toByteArray()
+        val out = ByteArrayOutputStream()
+        var lastBytes = ByteArray(0)
+        for (q in qualities) {
+            out.reset()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, q, out)
+            lastBytes = out.toByteArray()
+            if (lastBytes.size <= maxBytes) return lastBytes
+        }
+        return lastBytes
+    }
+
+    /**
+     * Samples an 8x8 grayscale luma grid across the central content strip
+     * (15%..85% X, 18%..82% Y) to detect whether a scroll actually moved page
+     * content without being fooled by status-bar clock ticks or bottom bars.
+     */
+    private fun sampleContentStripSignature(bitmap: Bitmap): IntArray {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 4 || h <= 4) return IntArray(0)
+        val grid = 8
+        val sig = IntArray(grid * grid)
+        val xStart = (w * 0.15f).toInt()
+        val xEnd = (w * 0.85f).toInt().coerceAtLeast(xStart + 1)
+        val yStart = (h * 0.18f).toInt()
+        val yEnd = (h * 0.82f).toInt().coerceAtLeast(yStart + 1)
+        var idx = 0
+        for (gy in 0 until grid) {
+            val py = (yStart + ((yEnd - yStart) * gy) / (grid - 1)).coerceIn(0, h - 1)
+            for (gx in 0 until grid) {
+                val px = (xStart + ((xEnd - xStart) * gx) / (grid - 1)).coerceIn(0, w - 1)
+                val pixel = bitmap.getPixel(px, py)
+                val r = (pixel shr 16) and 0xFF
+                val g = (pixel shr 8) and 0xFF
+                val b = pixel and 0xFF
+                sig[idx++] = (r * 77 + g * 150 + b * 29) shr 8
+            }
+        }
+        return sig
     }
 
     internal fun errorMessageForCode(errorCode: Int): String = when (errorCode) {

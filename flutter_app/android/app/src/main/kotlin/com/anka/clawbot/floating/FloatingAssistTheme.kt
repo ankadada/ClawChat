@@ -138,6 +138,13 @@ internal fun FloatingAssistService.currentPalette(): Palette {
 
 internal fun FloatingAssistService.onHostForegroundChanged(foreground: Boolean) {
     mainHandler.post {
+        if (foreground && longCaptureActive) {
+            if (hasCapturedScreenContext()) {
+                requestStopLongCaptureAndSummarize()
+            } else {
+                cancelLongCaptureWithoutSummary()
+            }
+        }
         if (foreground && menuRoot != null) {
             closeMenu()
         }
@@ -147,6 +154,10 @@ internal fun FloatingAssistService.onHostForegroundChanged(foreground: Boolean) 
 
 internal fun FloatingAssistService.updateBallVisibilityForHost() {
     val bv = ballView ?: return
+    if (longCaptureActive) {
+        bv.visibility = View.INVISIBLE
+        return
+    }
     val hide = FloatingAssistLogic.shouldHideBall(
         hostAppForeground = FloatingAssistService.hostAppForeground,
         hasOverlayCardOpen = panelRoot != null || menuRoot != null,

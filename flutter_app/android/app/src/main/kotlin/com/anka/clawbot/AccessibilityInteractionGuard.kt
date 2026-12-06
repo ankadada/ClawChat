@@ -186,6 +186,7 @@ internal object AccessibilityTreeCollector {
         depth: Int,
         maxDepth: Int = ClawAccessibilityService.MAX_CAPTURE_DEPTH,
         maxItems: Int = ClawAccessibilityService.MAX_CAPTURE_ITEMS,
+        includeOffscreen: Boolean = false,
     ) {
         if (depth > maxDepth || out.size >= maxItems) return
         if (node.isPassword) return
@@ -197,16 +198,21 @@ internal object AccessibilityTreeCollector {
         if (chosen.isNotEmpty()) {
             val bounds = Rect()
             node.getBoundsInScreen(bounds)
-            val onScreen = !bounds.isEmpty &&
-                (screenRect.isEmpty || Rect.intersects(screenRect, bounds))
-            if (onScreen) {
-                if (visible) {
+            val withinRegion = if (includeOffscreen) {
+                !bounds.isEmpty && bounds.bottom > 0 && bounds.right > 0 &&
+                    (screenRect.isEmpty || bounds.left < screenRect.right)
+            } else {
+                !bounds.isEmpty && (screenRect.isEmpty || Rect.intersects(screenRect, bounds))
+            }
+            if (withinRegion) {
+                if (visible || includeOffscreen) {
                     out.add(
                         FloatingAssistLogic.ScreenTextItem(
                             text = chosen.take(600),
                             top = bounds.top,
                             visible = true,
                             isPassword = false,
+                            bottom = bounds.bottom,
                         ),
                     )
                 } else if (node.childCount == 0 && relaxedFallback.size < maxItems) {
@@ -216,6 +222,7 @@ internal object AccessibilityTreeCollector {
                             top = bounds.top,
                             visible = true,
                             isPassword = false,
+                            bottom = bounds.bottom,
                         ),
                     )
                 }
@@ -227,7 +234,16 @@ internal object AccessibilityTreeCollector {
             if (out.size >= maxItems) break
             val child = node.getChild(i) ?: continue
             try {
-                collectVisibleTextItems(child, out, relaxedFallback, screenRect, depth + 1, maxDepth, maxItems)
+                collectVisibleTextItems(
+                    child,
+                    out,
+                    relaxedFallback,
+                    screenRect,
+                    depth + 1,
+                    maxDepth,
+                    maxItems,
+                    includeOffscreen,
+                )
             } finally {
                 child.recycle()
             }

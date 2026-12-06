@@ -109,6 +109,39 @@ internal fun FloatingAssistService.openOrResetPanel(mode: String, showInput: Boo
     header.addView(closeBtn, LinearLayout.LayoutParams(dp(28), dp(28)))
     card.addView(header)
 
+    // 1.5) Compact Multi-Screen Context Bar (+ 续读此屏 / 合并总结)
+    val contextLabel = TextView(this).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        setTextColor(p.mutedText)
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    val appendPageBtn = buildActionPill(p, "+ 续读此屏", filled = false) {
+        appendCurrentScreenManually()
+    }.apply { setPadding(dp(9), dp(4), dp(9), dp(4)) }
+    val mergeSummaryBtn = buildActionPill(p, "合并总结", filled = true) {
+        triggerMergedLongSummary()
+    }.apply {
+        setPadding(dp(9), dp(4), dp(9), dp(4))
+        visibility = View.GONE
+    }
+    val contextRow = LinearLayout(this).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        visibility = View.GONE
+        addView(contextLabel, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(appendPageBtn)
+        addView(mergeSummaryBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dp(6)
+        })
+    }
+    card.addView(
+        contextRow,
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8)
+        },
+    )
+
     // 2) Notice / Error Box (initially GONE)
     val noticeText = TextView(this).apply {
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
@@ -384,6 +417,10 @@ internal fun FloatingAssistService.openOrResetPanel(mode: String, showInput: Boo
 
     panelModeBadge = modeBadge
     panelModelBadge = modelBadge
+    panelContextRow = contextRow
+    panelContextLabel = contextLabel
+    panelAppendPageBtn = appendPageBtn
+    panelMergeSummaryBtn = mergeSummaryBtn
     panelNoticeBox = noticeBox
     panelNoticeText = noticeText
     panelNoticeAction = noticeAction
@@ -402,6 +439,7 @@ internal fun FloatingAssistService.openOrResetPanel(mode: String, showInput: Boo
     panelHandoffBtn = handoffBtn
 
     refreshAttachChipUi()
+    refreshCapturedContextBarUi()
 
     card.alpha = 0f
     card.translationY = -dpF(10f)
@@ -457,11 +495,14 @@ internal fun FloatingAssistService.refreshAttachChipUi() {
     val chip = panelAttachChip ?: return
     val p = currentPalette()
     val hasText = currentScreenText.isNotBlank()
-    val hasImage = currentScreenImageBase64.isNotBlank()
+    val hasImage = currentScreenImageBase64.isNotBlank() || currentScreenImages.isNotEmpty()
     val hasAny = hasText || hasImage
     val active = includeScreenInAsk && hasAny
+    val imgCount = currentScreenImages.size.coerceAtLeast(if (currentScreenImageBase64.isNotBlank()) 1 else 0)
     chip.text = when {
+        active && hasImage && imgCount > 1 -> "✓ 已附带 $imgCount 屏截图"
         active && hasImage -> "✓ 已附带屏幕截图"
+        active && currentCapturedPageCount > 1 -> "✓ 已附带 $currentCapturedPageCount 屏 (${currentScreenText.length}字)"
         active -> "✓ 已附带屏幕 (${currentScreenText.length}字)"
         hasImage -> "+ 附带屏幕截图"
         hasText -> "+ 附带当前屏幕"
@@ -479,9 +520,11 @@ internal fun FloatingAssistService.toggleAttachScreenChip() {
     if (includeScreenInAsk) {
         includeScreenInAsk = false
         refreshAttachChipUi()
+        refreshCapturedContextBarUi()
         return
     }
     val needsVisualUpgrade = currentScreenImageBase64.isBlank() &&
+        currentScreenImages.isEmpty() &&
         FloatingAssistLogic.shouldFallbackToScreenshot(
             extractedText = currentScreenText,
             blocked = false,
@@ -493,6 +536,7 @@ internal fun FloatingAssistService.toggleAttachScreenChip() {
     }
     includeScreenInAsk = true
     refreshAttachChipUi()
+    refreshCapturedContextBarUi()
 }
 
 internal fun FloatingAssistService.focusPanelInput() {
@@ -539,6 +583,8 @@ internal fun FloatingAssistService.submitAskInput() {
         screenText = if (includeScreenInAsk) currentScreenText else "",
         screenImageBase64 = if (includeScreenInAsk) currentScreenImageBase64 else "",
         screenImageMime = if (includeScreenInAsk) currentScreenImageMime else "",
+        screenImages = if (includeScreenInAsk) currentScreenImages.toList() else emptyList(),
+        pageCount = if (includeScreenInAsk) currentCapturedPageCount.coerceAtLeast(1) else 1,
         packageName = currentSourcePackage,
         includeScreen = includeScreenInAsk && hasCapturedScreenContext(),
         history = snapshotConversationTurns(),
@@ -573,13 +619,19 @@ internal fun FloatingAssistService.retryCurrentRequest() {
         conversationTurns.removeAt(conversationTurns.lastIndex)
         lastTurnCommitted = false
     }
-    if (activeMode == "summarize" || activeMode == "translate" || activeMode == "vision") {
+    if (activeMode == "summarize" || activeMode == "long_read" || activeMode == "translate" || activeMode == "vision") {
         if (!hasCapturedScreenContext()) {
-            launchScreenAction(activeMode, forceVision = activeMode == "vision")
+            if (activeMode == "long_read") {
+                launchLongReadAction()
+            } else {
+                launchScreenAction(activeMode, forceVision = activeMode == "vision")
+            }
             return
         }
+        val pages = currentCapturedPageCount.coerceAtLeast(1)
         currentTurnUserLabel = when (activeMode) {
             "summarize" -> "请总结当前屏幕内容"
+            "long_read" -> "请综合已采集的 ${pages} 屏内容做完整总结"
             "translate" -> "请翻译当前屏幕内容"
             else -> "请结合画面识别并总结当前屏幕内容"
         }
@@ -591,6 +643,8 @@ internal fun FloatingAssistService.retryCurrentRequest() {
             screenText = currentScreenText,
             screenImageBase64 = currentScreenImageBase64,
             screenImageMime = currentScreenImageMime,
+            screenImages = currentScreenImages.toList(),
+            pageCount = pages,
             packageName = currentSourcePackage,
             includeScreen = true,
             history = snapshotConversationTurns(),
@@ -612,6 +666,8 @@ internal fun FloatingAssistService.retryCurrentRequest() {
         screenText = if (includeScreenInAsk) currentScreenText else "",
         screenImageBase64 = if (includeScreenInAsk) currentScreenImageBase64 else "",
         screenImageMime = if (includeScreenInAsk) currentScreenImageMime else "",
+        screenImages = if (includeScreenInAsk) currentScreenImages.toList() else emptyList(),
+        pageCount = if (includeScreenInAsk) currentCapturedPageCount.coerceAtLeast(1) else 1,
         packageName = currentSourcePackage,
         includeScreen = includeScreenInAsk && hasCapturedScreenContext(),
         history = snapshotConversationTurns(),
@@ -655,6 +711,8 @@ internal fun FloatingAssistService.handoffToFullChat() {
         "screenText" to (if (attachScreen) currentScreenText else ""),
         "screenImageBase64" to (if (attachScreen) currentScreenImageBase64 else ""),
         "screenImageMime" to (if (attachScreen) currentScreenImageMime else ""),
+        "screenImages" to (if (attachScreen) ArrayList(currentScreenImages) else ArrayList<String>()),
+        "pageCount" to (if (attachScreen) currentCapturedPageCount.coerceAtLeast(1) else 1),
         "packageName" to currentSourcePackage,
         "responseText" to currentResponseText,
         "history" to handoffHistory,
@@ -714,6 +772,7 @@ internal fun FloatingAssistService.updateFooterForSettledState() {
     panelFollowUpBtn?.visibility =
         if (hasOutput && panelInputContainer?.visibility != View.VISIBLE) View.VISIBLE else View.GONE
     panelHandoffBtn?.visibility = if (hasOutput) View.VISIBLE else View.GONE
+    refreshCapturedContextBarUi()
 }
 
 internal fun FloatingAssistService.closePanel(cancelRequest: Boolean, clearHistory: Boolean = true) {
@@ -725,8 +784,7 @@ internal fun FloatingAssistService.closePanel(cancelRequest: Boolean, clearHisto
         conversationTurns.clear()
         lastTurnCommitted = false
         currentTurnUserLabel = ""
-        currentScreenImageBase64 = ""
-        currentScreenImageMime = ""
+        resetLongCaptureBuffers()
     }
     copyFeedbackRunnable?.let { mainHandler.removeCallbacks(it) }
     copyFeedbackRunnable = null
@@ -737,6 +795,10 @@ internal fun FloatingAssistService.closePanel(cancelRequest: Boolean, clearHisto
     panelMaxBodyH = 0
     panelModeBadge = null
     panelModelBadge = null
+    panelContextRow = null
+    panelContextLabel = null
+    panelAppendPageBtn = null
+    panelMergeSummaryBtn = null
     panelNoticeBox = null
     panelNoticeText = null
     panelNoticeAction = null

@@ -1005,5 +1005,121 @@ void main() {
       expect(userBlocks.whereType<ImageContent>(), hasLength(1));
       expect(userBlocks.whereType<ImageContent>().single.data, 'ZmFrZV9qcGVn');
     });
+
+    test('long_read mode supports expanded 24k text context and sequential multi-frame screenshots', () async {
+      final longText = '正文段落内容' * 1500; // 9000 chars (> 4000 single-screen cap)
+      final textReq = FloatingAssistRequest.fromNative({
+        'requestId': 'lr-text-1',
+        'mode': 'long_read',
+        'prompt': '',
+        'screenText': longText,
+        'pageCount': 5,
+        'packageName': 'com.zhihu.android',
+        'includeScreen': true,
+      });
+      expect(textReq.mode, FloatingAssistMode.longRead);
+      expect(textReq.isLongContext, isTrue);
+      expect(textReq.pageCount, 5);
+      final builtText = FloatingAssistPromptBuilder.buildUserMessage(textReq);
+      expect(builtText, contains('pages="5"'));
+      expect(builtText.length, greaterThan(FloatingAssistPromptBuilder.maxScreenContextChars));
+
+      final visionReq = FloatingAssistRequest.fromNative({
+        'requestId': 'lr-vis-1',
+        'mode': 'long_read',
+        'prompt': '',
+        'screenText': '',
+        'screenImages': ['aW1nMQ==', 'aW1nMg==', 'aW1nMw=='],
+        'screenImageMime': 'image/jpeg',
+        'pageCount': 3,
+        'packageName': 'com.tencent.mm',
+        'includeScreen': true,
+      });
+      expect(visionReq.hasScreenImage, isTrue);
+      expect(visionReq.effectiveScreenImages, hasLength(3));
+      final msgs = FloatingAssistPromptBuilder.buildMessages(visionReq);
+      expect(msgs, hasLength(1));
+      final blocks = msgs.single['content'] as List;
+      expect(blocks, hasLength(4)); // 1 text + 3 sequential images
+      expect(blocks.where((b) => (b as Map)['type'] == 'image'), hasLength(3));
+
+      // Verify Coordinator streams multi-frame long_read to a multimodal model.
+      _FakeStreamLlm? capturedLlm;
+      final events = <({String type, String text})>[];
+      final coord = FloatingAssistCoordinator(
+        profileProvider: () => ProviderProfile(
+          id: 'p-vl',
+          name: 'Vision',
+          apiFormat: ProviderProfile.openaiFormat,
+          baseUrl: 'https://api.openai.com',
+          apiKey: 'sk-test',
+          model: 'gpt-4o',
+          maxTokens: 2048,
+          thinkingBudget: 0,
+          temperature: 0.7,
+        ),
+        baseUrlResolver: (p) => p.baseUrl,
+        modelResolver: (p) => p.effectiveModel,
+        apiFormatResolver: (_) => ApiFormat.openai,
+        envVarsProvider: () => const {},
+        workspaceRootProvider: () => '/root/workspace',
+        llmFactory: (cfg) {
+          capturedLlm = _FakeStreamLlm(
+            cfg,
+            () => Stream.fromIterable([
+              TextDelta('整篇长文总结完成。'),
+              StreamDone(const LlmResponse(
+                stopReason: 'end_turn',
+                content: [ContentBlock(type: 'text', text: '整篇长文总结完成。')],
+              )),
+            ]),
+          );
+          return capturedLlm!;
+        },
+        codexFactory: () => _FakeCodexRunner(() => const Stream.empty()),
+        pushEvent: ({
+          required String requestId,
+          required String type,
+          required String text,
+          String? modelLabel,
+        }) async {
+          events.add((type: type, text: text));
+          return true;
+        },
+      );
+      await coord.handleRequest(visionReq);
+      expect(events.any((e) => e.type == 'done' && e.text.contains('整篇长文总结完成')), isTrue);
+      expect((capturedLlm!.lastMessages!.single['content'] as List), hasLength(4));
+
+      // Verify handoff preserves all multi-page screenshots as ImageContent blocks.
+      final prefs = PreferencesService();
+      await prefs.init();
+      final provider = ChatProvider(
+        prefs: prefs,
+        draftStore: DraftStore(storage: _MemDraftStorage()),
+        skillService: SkillService(
+          assetLoader: (_) async => throw StateError('skip'),
+        ),
+        browserService: BrowserService(),
+      );
+      addTearDown(provider.dispose);
+
+      final session = await provider.handleFloatingAssistHandoff(
+        FloatingAssistHandoff.fromNative({
+          'mode': 'long_read',
+          'prompt': '',
+          'screenText': '',
+          'screenImages': ['aW1nMQ==', 'aW1nMg=='],
+          'screenImageMime': 'image/jpeg',
+          'pageCount': 2,
+          'packageName': 'com.tencent.mm',
+          'responseText': '长文总结结果',
+        }),
+      );
+      expect(session.title, '悬浮长读屏总结');
+      final imgs = session.messages.first.content.whereType<ImageContent>().toList();
+      expect(imgs, hasLength(2));
+      expect(imgs.map((e) => e.filename).toList(), ['floating_screen_1.jpg', 'floating_screen_2.jpg']);
+    });
   });
 }

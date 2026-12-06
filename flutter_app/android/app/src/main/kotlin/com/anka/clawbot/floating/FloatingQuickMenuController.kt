@@ -63,7 +63,7 @@ internal fun FloatingAssistService.openMenu() {
     val (screenW, screenH) = displaySize()
     val (topInset, bottomInset) = safeVerticalInsets()
     val menuW = dp(176)
-    val menuH = dp(242)
+    val menuH = dp(288)
 
     val card = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
@@ -79,6 +79,10 @@ internal fun FloatingAssistService.openMenu() {
     card.addView(buildMenuItem(p, "✦", "识屏总结") {
         closeMenu()
         launchScreenAction("summarize")
+    })
+    card.addView(buildMenuItem(p, "▤", "长读屏总结") {
+        closeMenu()
+        launchLongReadAction()
     })
     card.addView(buildMenuItem(p, "文", "屏幕翻译") {
         closeMenu()

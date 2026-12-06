@@ -190,17 +190,21 @@ mixin _ChatProviderInitMixin on _ChatProviderBase {
       if (userText.isEmpty) return;
       final session = await createNewSession(reuseEmpty: true, select: true);
       _navigateToChatRootHandler?.call();
-      final attachments = req.hasScreenImage
+      final images = req.effectiveScreenImages;
+      final attachments = images.isNotEmpty
           ? <PreparedAttachment>[
-              PreparedAttachment(
-                content: ImageContent(
-                  data: req.screenImageBase64,
-                  mediaType: req.screenImageMime,
-                  filename: 'floating_screen.jpg',
+              for (var i = 0; i < images.length; i++)
+                PreparedAttachment(
+                  content: ImageContent(
+                    data: images[i],
+                    mediaType: req.screenImageMime,
+                    filename: images.length > 1
+                        ? 'floating_screen_${i + 1}.jpg'
+                        : 'floating_screen.jpg',
+                  ),
+                  inputText: '',
+                  includeAsContentBlock: true,
                 ),
-                inputText: '',
-                includeAsContentBlock: true,
-              ),
             ]
           : null;
       await sendMessage(
@@ -218,19 +222,31 @@ mixin _ChatProviderInitMixin on _ChatProviderBase {
     FloatingAssistHandoff handoff,
   ) async {
     final session = await createNewSession(reuseEmpty: true, select: true);
-    ImageContent? buildScreenImage() => handoff.hasScreenImage
-        ? ImageContent(
-            data: handoff.screenImageBase64,
+    List<ImageContent> buildScreenImages() {
+      final imgs = handoff.effectiveScreenImages;
+      return [
+        for (var i = 0; i < imgs.length; i++)
+          ImageContent(
+            data: imgs[i],
             mediaType: handoff.screenImageMime,
-            filename: 'floating_screen.jpg',
-          )
-        : null;
+            filename: imgs.length > 1
+                ? 'floating_screen_${i + 1}.jpg'
+                : 'floating_screen.jpg',
+          ),
+      ];
+    }
 
     if (handoff.history.length > 2) {
-      final screen =
-          FloatingAssistPromptBuilder.clipScreenText(handoff.screenText);
-      final preview = screen.length > 1200
-          ? '${screen.substring(0, 1200)}\n…（已截断）'
+      final screenLimit = handoff.isLongContext
+          ? FloatingAssistPromptBuilder.maxLongScreenContextChars
+          : FloatingAssistPromptBuilder.maxScreenContextChars;
+      final previewLimit = handoff.isLongContext ? 2400 : 1200;
+      final screen = FloatingAssistPromptBuilder.clipScreenText(
+        handoff.screenText,
+        maxChars: screenLimit,
+      );
+      final preview = screen.length > previewLimit
+          ? '${screen.substring(0, previewLimit)}\n…（已截断）'
           : screen;
       final pkgSuffix = handoff.packageName.isNotEmpty
           ? '（来源：${handoff.packageName}）'
@@ -251,11 +267,11 @@ mixin _ChatProviderInitMixin on _ChatProviderBase {
               ? '$text\n\n> 屏幕摘录$pkgSuffix：\n$preview'
               : text;
           attachedPreview = true;
-          final img = !attachedImage ? buildScreenImage() : null;
-          if (img != null) {
+          final imgs = !attachedImage ? buildScreenImages() : const <ImageContent>[];
+          if (imgs.isNotEmpty) {
             attachedImage = true;
             session.messages.add(
-              ChatMessage.userContent([TextContent(content), img]),
+              ChatMessage.userContent([TextContent(content), ...imgs]),
             );
           } else {
             session.messages.add(ChatMessage.user(content));
@@ -265,10 +281,10 @@ mixin _ChatProviderInitMixin on _ChatProviderBase {
     } else {
       final userText =
           FloatingAssistPromptBuilder.buildHandoffUserMessage(handoff);
-      final img = buildScreenImage();
+      final imgs = buildScreenImages();
       session.messages.add(
-        img != null
-            ? ChatMessage.userContent([TextContent(userText), img])
+        imgs.isNotEmpty
+            ? ChatMessage.userContent([TextContent(userText), ...imgs])
             : ChatMessage.user(userText),
       );
       if (handoff.responseText.trim().isNotEmpty) {

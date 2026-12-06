@@ -49,6 +49,7 @@ internal object FloatingAssistLogic {
         val top: Int,
         val visible: Boolean = true,
         val isPassword: Boolean = false,
+        val bottom: Int = top,
     )
 
     /**

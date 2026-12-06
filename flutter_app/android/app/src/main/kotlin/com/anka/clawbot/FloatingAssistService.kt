@@ -205,6 +205,10 @@ class FloatingAssistService : Service() {
     internal var panelMaxBodyH: Int = 0
     internal var panelModeBadge: TextView? = null
     internal var panelModelBadge: TextView? = null
+    internal var panelContextRow: LinearLayout? = null
+    internal var panelContextLabel: TextView? = null
+    internal var panelAppendPageBtn: TextView? = null
+    internal var panelMergeSummaryBtn: TextView? = null
     internal var panelNoticeBox: LinearLayout? = null
     internal var panelNoticeText: TextView? = null
     internal var panelNoticeAction: TextView? = null
@@ -237,6 +241,15 @@ class FloatingAssistService : Service() {
     internal var currentScreenText: String = ""
     internal var currentScreenImageBase64: String = ""
     internal var currentScreenImageMime: String = ""
+    internal val currentScreenImages = ArrayList<String>()
+    internal var currentCapturedPageCount: Int = 0
+    internal val longTextAccumulator = FloatingLongCaptureLogic.TextPageAccumulator()
+    internal var lastVisionFingerprint: IntArray? = null
+    internal var lastScreenshotElapsedMs: Long = 0L
+    internal var longCaptureActive: Boolean = false
+    internal var longCaptureStopRequested: Boolean = false
+    internal var longProgressRoot: FrameLayout? = null
+    internal var longProgressLabel: TextView? = null
     internal var currentSourcePackage: String = ""
     internal var includeScreenInAsk: Boolean = false
     internal var currentResponseText: String = ""
@@ -302,6 +315,13 @@ class FloatingAssistService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         mainHandler.post {
+            if (longCaptureActive) {
+                if (hasCapturedScreenContext()) {
+                    requestStopLongCaptureAndSummarize()
+                } else {
+                    cancelLongCaptureWithoutSummary()
+                }
+            }
             val (newW, newH) = displaySize()
             val (topInset, bottomInset) = safeVerticalInsets()
             val lp = ballLp
@@ -351,8 +371,8 @@ class FloatingAssistService : Service() {
 
     override fun onDestroy() {
         captureGeneration++
-        currentScreenImageBase64 = ""
-        currentScreenImageMime = ""
+        stopLongCaptureOverlayOnly()
+        resetLongCaptureBuffers()
         cancelActiveRequest(notifyDart = true)
         mainHandler.removeCallbacksAndMessages(null)
         snapAnimator?.cancel()
@@ -442,12 +462,12 @@ class FloatingAssistService : Service() {
 
     internal fun launchAskAction() {
         captureGeneration++
+        stopLongCaptureOverlayOnly()
         activeMode = "ask"
         currentPrompt = ""
         currentTurnUserLabel = ""
         currentResponseText = ""
-        currentScreenImageBase64 = ""
-        currentScreenImageMime = ""
+        resetLongCaptureBuffers()
         userScrolledOutputUp = false
         conversationTurns.clear()
         lastTurnCommitted = false
@@ -459,7 +479,12 @@ class FloatingAssistService : Service() {
             maxChars = FloatingAssistLogic.MAX_SCREEN_TEXT_CHARS,
         )
         if (capture["ok"] == true) {
-            currentScreenText = capture["text"]?.toString().orEmpty()
+            val preText = capture["text"]?.toString().orEmpty()
+            if (preText.isNotBlank()) {
+                longTextAccumulator.appendPage(preText)
+                currentScreenText = longTextAccumulator.buildText()
+                currentCapturedPageCount = longTextAccumulator.pageCount.coerceAtLeast(1)
+            }
             currentSourcePackage = capture["packageName"]?.toString().orEmpty()
         } else {
             currentScreenText = ""
@@ -481,6 +506,8 @@ class FloatingAssistService : Service() {
         history: List<Map<String, String>> = emptyList(),
         screenImageBase64: String = "",
         screenImageMime: String = "",
+        screenImages: List<String> = emptyList(),
+        pageCount: Int = 1,
     ) {
         cancelActiveRequest(notifyDart = true)
         val reqId = UUID.randomUUID().toString()
@@ -489,6 +516,15 @@ class FloatingAssistService : Service() {
         lastTurnCommitted = false
         currentResponseText = ""
 
+        val effectiveImages = if (screenImages.isNotEmpty()) {
+            screenImages
+        } else if (screenImageBase64.isNotBlank()) {
+            listOf(screenImageBase64)
+        } else {
+            emptyList()
+        }
+        val firstImage = effectiveImages.firstOrNull().orEmpty()
+
         hidePanelNotice()
         panelOutputText?.text = ""
         panelOutputText?.visibility = View.GONE
@@ -496,15 +532,18 @@ class FloatingAssistService : Service() {
         panelRetryBtn?.visibility = View.GONE
         panelFollowUpBtn?.visibility = View.GONE
         panelHandoffBtn?.visibility = View.GONE
-        setPanelLoading(true, loadingHintForMode(mode, hasImage = screenImageBase64.isNotBlank()))
+        setPanelLoading(true, loadingHintForMode(mode, hasImage = effectiveImages.isNotEmpty()))
+        refreshCapturedContextBarUi()
 
         val payload = hashMapOf<String, Any?>(
             "requestId" to reqId,
             "mode" to mode,
             "prompt" to prompt,
             "screenText" to screenText,
-            "screenImageBase64" to screenImageBase64,
+            "screenImageBase64" to firstImage,
             "screenImageMime" to screenImageMime,
+            "screenImages" to ArrayList(effectiveImages),
+            "pageCount" to pageCount.coerceAtLeast(1),
             "packageName" to packageName,
             "includeScreen" to includeScreen,
             "history" to ArrayList(history),
@@ -643,18 +682,28 @@ class FloatingAssistService : Service() {
             val wrapped = HashMap<String, Any?>(payload).apply {
                 put("kind", kind)
             }
-            // Spill screenshot base64 into private cache file so Intent extra
+            // Spill screenshot base64(s) into private cache files so Intent extra
             // never approaches Android's 1 MB Binder TransactionTooLarge limit.
-            val imageB64 = wrapped["screenImageBase64"] as? String
-            if (!imageB64.isNullOrBlank()) {
-                try {
-                    val bytes = android.util.Base64.decode(imageB64, android.util.Base64.DEFAULT)
-                    val tmpFile = java.io.File(cacheDir, "floating_pending_screen.jpg")
-                    tmpFile.writeBytes(bytes)
-                    wrapped.remove("screenImageBase64")
-                    wrapped["screenImagePath"] = tmpFile.absolutePath
-                } catch (_: Exception) {
-                    wrapped.remove("screenImageBase64")
+            val rawImages = (wrapped.remove("screenImages") as? List<*>)
+                ?.mapNotNull { it?.toString()?.takeIf { s -> s.isNotBlank() } }
+                ?.take(FloatingLongCaptureLogic.MAX_LONG_VISION_PAGES)
+                .orEmpty()
+            val singleImage = wrapped.remove("screenImageBase64")?.toString()?.takeIf { it.isNotBlank() }
+            val imagesToSpill = if (rawImages.isNotEmpty()) rawImages else listOfNotNull(singleImage)
+            if (imagesToSpill.isNotEmpty()) {
+                val spilledPaths = ArrayList<String>(imagesToSpill.size)
+                for ((idx, b64) in imagesToSpill.withIndex()) {
+                    try {
+                        val bytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT)
+                        val tmpFile = java.io.File(cacheDir, "floating_pending_screen_$idx.jpg")
+                        tmpFile.writeBytes(bytes)
+                        spilledPaths.add(tmpFile.absolutePath)
+                    } catch (_: Exception) {
+                    }
+                }
+                if (spilledPaths.isNotEmpty()) {
+                    wrapped["screenImagePath"] = spilledPaths.first()
+                    wrapped["screenImagePaths"] = spilledPaths
                 }
             }
             val intent = Intent(applicationContext, MainActivity::class.java).apply {
@@ -678,6 +727,7 @@ class FloatingAssistService : Service() {
 
     internal fun modeDisplayTitle(mode: String): String = when (mode) {
         "summarize" -> "✦ 识屏总结"
+        "long_read" -> "▤ 长读屏总结"
         "translate" -> "文 屏幕翻译"
         "vision" -> "👁 视觉识屏"
         else -> "💬 随时问 AI"
@@ -685,6 +735,7 @@ class FloatingAssistService : Service() {
 
     internal fun loadingHintForMode(mode: String, hasImage: Boolean = false): String = when (mode) {
         "summarize" -> if (hasImage) "正在视觉识别并提炼要点..." else "正在识屏并提炼要点..."
+        "long_read" -> if (hasImage) "正在综合多屏画面提炼全文要点..." else "正在综合整篇长文要点..."
         "translate" -> if (hasImage) "正在视觉识别并翻译画面..." else "正在翻译当前屏幕..."
         "vision" -> "正在视觉识别当前屏幕画面..."
         else -> "正在思考..."

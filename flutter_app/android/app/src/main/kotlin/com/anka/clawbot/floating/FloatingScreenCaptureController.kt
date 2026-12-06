@@ -1,11 +1,14 @@
 package com.anka.clawbot
 
+import android.os.SystemClock
 import android.view.View
 
 // ── Two-Layer Screen Capture Orchestration (Accessibility + Vision Fallback) ──
 
 internal fun FloatingAssistService.hasCapturedScreenContext(): Boolean =
-    currentScreenText.isNotBlank() || currentScreenImageBase64.isNotBlank()
+    currentScreenText.isNotBlank() ||
+        currentScreenImageBase64.isNotBlank() ||
+        currentScreenImages.isNotEmpty()
 
 internal fun FloatingAssistService.launchScreenAction(
     mode: String,
@@ -21,9 +24,7 @@ internal fun FloatingAssistService.launchScreenAction(
         else -> "请分析当前屏幕内容"
     }
     currentResponseText = ""
-    currentScreenText = ""
-    currentScreenImageBase64 = ""
-    currentScreenImageMime = ""
+    resetLongCaptureBuffers()
     currentSourcePackage = ""
     includeScreenInAsk = true
     userScrolledOutputUp = false
@@ -57,13 +58,16 @@ internal fun FloatingAssistService.launchScreenAction(
     )
 
     if (!shouldUseVision && extractedText.isNotBlank()) {
-        currentScreenText = extractedText
+        longTextAccumulator.appendPage(extractedText)
+        currentScreenText = longTextAccumulator.buildText()
+        currentCapturedPageCount = longTextAccumulator.pageCount.coerceAtLeast(1)
         currentSourcePackage = pkg
         openOrResetPanel(mode = mode, showInput = false)
         startStreamingRequest(
             mode = mode,
             prompt = "",
             screenText = currentScreenText,
+            pageCount = currentCapturedPageCount,
             packageName = currentSourcePackage,
             includeScreen = true,
             history = emptyList(),
@@ -92,9 +96,14 @@ internal fun FloatingAssistService.launchScreenAction(
         }
 
         if (shotOk) {
+            val b64 = shot["imageBase64"]?.toString().orEmpty()
             currentScreenText = extractedText
-            currentScreenImageBase64 = shot["imageBase64"]?.toString().orEmpty()
+            currentScreenImageBase64 = b64
             currentScreenImageMime = shot["mimeType"]?.toString().orEmpty().ifBlank { "image/jpeg" }
+            currentScreenImages.clear()
+            if (b64.isNotBlank()) currentScreenImages.add(b64)
+            currentCapturedPageCount = 1
+            lastVisionFingerprint = shot["fingerprint"] as? IntArray
             currentSourcePackage = shotPkg
             startStreamingRequest(
                 mode = mode,
@@ -102,6 +111,8 @@ internal fun FloatingAssistService.launchScreenAction(
                 screenText = currentScreenText,
                 screenImageBase64 = currentScreenImageBase64,
                 screenImageMime = currentScreenImageMime,
+                screenImages = currentScreenImages.toList(),
+                pageCount = 1,
                 packageName = currentSourcePackage,
                 includeScreen = true,
                 history = emptyList(),
@@ -112,12 +123,15 @@ internal fun FloatingAssistService.launchScreenAction(
         // Screenshot failed (e.g. Android 10 or FLAG_SECURE), but sparse
         // accessibility text is still available -> fall back to text cleanly.
         if (extractedText.isNotBlank()) {
-            currentScreenText = extractedText
+            longTextAccumulator.appendPage(extractedText)
+            currentScreenText = longTextAccumulator.buildText()
+            currentCapturedPageCount = longTextAccumulator.pageCount.coerceAtLeast(1)
             currentSourcePackage = shotPkg
             startStreamingRequest(
                 mode = mode,
                 prompt = "",
                 screenText = currentScreenText,
+                pageCount = currentCapturedPageCount,
                 packageName = currentSourcePackage,
                 includeScreen = true,
                 history = emptyList(),
@@ -157,8 +171,10 @@ internal fun FloatingAssistService.captureCleanScreenshotAsync(
         }
         ClawAccessibilityService.captureScreenImageForFloating(
             excludePackage = packageName,
+            computeFingerprint = true,
         ) { result ->
             mainHandler.post {
+                lastScreenshotElapsedMs = SystemClock.elapsedRealtime()
                 restoreOverlayVisibility()
                 if (captureGeneration == generation && FloatingAssistService.isRunning()) {
                     onDone(result)
@@ -191,11 +207,15 @@ internal fun FloatingAssistService.captureScreenForAskAttach() {
     if (!FloatingAssistLogic.shouldFallbackToScreenshot(extractedText, false, false) &&
         extractedText.isNotBlank()
     ) {
-        currentScreenText = extractedText
+        longTextAccumulator.clear()
+        longTextAccumulator.appendPage(extractedText)
+        currentScreenText = longTextAccumulator.buildText()
+        currentCapturedPageCount = longTextAccumulator.pageCount.coerceAtLeast(1)
         currentSourcePackage = pkg
         hidePanelNotice()
         includeScreenInAsk = true
         refreshAttachChipUi()
+        refreshCapturedContextBarUi()
         return
     }
 
@@ -204,19 +224,29 @@ internal fun FloatingAssistService.captureScreenForAskAttach() {
     captureCleanScreenshotAsync(generation = gen) { shot ->
         if (captureGeneration != gen || panelRoot == null) return@captureCleanScreenshotAsync
         if (shot["ok"] == true) {
+            val b64 = shot["imageBase64"]?.toString().orEmpty()
             currentScreenText = extractedText
-            currentScreenImageBase64 = shot["imageBase64"]?.toString().orEmpty()
+            currentScreenImageBase64 = b64
             currentScreenImageMime = shot["mimeType"]?.toString().orEmpty().ifBlank { "image/jpeg" }
+            currentScreenImages.clear()
+            if (b64.isNotBlank()) currentScreenImages.add(b64)
+            currentCapturedPageCount = 1
+            lastVisionFingerprint = shot["fingerprint"] as? IntArray
             currentSourcePackage = shot["packageName"]?.toString().orEmpty().ifBlank { pkg }
             hidePanelNotice()
             includeScreenInAsk = true
             refreshAttachChipUi()
+            refreshCapturedContextBarUi()
         } else if (extractedText.isNotBlank()) {
-            currentScreenText = extractedText
+            longTextAccumulator.clear()
+            longTextAccumulator.appendPage(extractedText)
+            currentScreenText = longTextAccumulator.buildText()
+            currentCapturedPageCount = longTextAccumulator.pageCount.coerceAtLeast(1)
             currentSourcePackage = pkg
             hidePanelNotice()
             includeScreenInAsk = true
             refreshAttachChipUi()
+            refreshCapturedContextBarUi()
         } else {
             showCaptureFailureNotice(
                 message = shot["error"]?.toString()
