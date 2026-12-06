@@ -1418,13 +1418,19 @@ void main() {
       sessionTitle: '待审批任务',
     );
     provider.selectSession(sRun.id);
-    unawaited(provider.sendMessage('编译项目'));
-    for (var i = 0; i < 20 && !provider.isSessionRunning(sRun.id); i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 15)),
-      );
-      await tester.pump();
-    }
+    late Future<void> sendFuture;
+    await tester.runAsync(() async {
+      sendFuture = provider.sendMessage('编译项目');
+      for (var i = 0;
+          i < 300 &&
+              (!runningController.hasListener ||
+                  !provider.isSessionRunning(sRun.id));
+          i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+      }
+    });
+    expect(runningController.hasListener, isTrue);
+    expect(provider.isSessionRunning(sRun.id), isTrue);
 
     await tester.pumpWidget(
       wrapWithProviders(
@@ -1450,6 +1456,9 @@ void main() {
     // Inline stop cancels running session directly from sidebar.
     await tester.tap(find.byKey(ValueKey('sidebar-stop-${sRun.id}')));
     await tester.pump();
+    await tester.runAsync(
+      () => sendFuture.timeout(const Duration(seconds: 5)),
+    );
     expect(provider.isSessionRunning(sRun.id), isFalse);
     expect(tester.takeException(), isNull);
   });
@@ -2048,8 +2057,8 @@ __CLAW_GIT_DIFF__
     late Future<void> sendFuture;
     await tester.runAsync(() async {
       sendFuture = provider.sendMessage('列出全部项目');
-      // Allow real disk saveSession I/O to complete so eventStream subscribes.
-      for (var tries = 0; tries < 20 && !streamController.hasListener; tries++) {
+      // Allow real disk saveSession I/O and CodexToolBridge startup to complete.
+      for (var tries = 0; tries < 300 && !streamController.hasListener; tries++) {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
     });
