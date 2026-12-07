@@ -18,6 +18,12 @@ String? _formatApprovalNotificationDetail(
   ToolApprovalRequest request,
   Map<String, String> secretValues,
 ) {
+  if (request.forcePromptOnce &&
+      request.preview != null &&
+      request.preview!.detail.trim().isNotEmpty) {
+    final text = '${request.preview!.title}：${request.preview!.detail}';
+    return _redactNotificationText(text, secretValues, maxLength: 180);
+  }
   final webDetail = UntrustedDataPolicy.approvalDetailFor(request);
   if (webDetail != null && webDetail.isNotEmpty) {
     return _redactNotificationText(webDetail, secretValues, maxLength: 180);
@@ -112,6 +118,8 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
         return '正在滑动屏幕…';
       case 'global':
         return '正在执行系统导航…';
+      case 'request_takeover':
+        return '等待你手动处理…';
       default:
         return null;
     }
@@ -165,6 +173,12 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
     ToolApprovalRequest request,
     _SessionRunState run,
   ) {
+    if (request.forcePromptOnce) return false;
+    if (request.toolName == 'android_ui' &&
+        (request.arguments['action']?.toString().trim().toLowerCase() ==
+            'request_takeover')) {
+      return true;
+    }
     final policyMode = _prefs.toolApprovalPolicy;
     if (policyMode == PreferencesService.toolApprovalSandboxAuto &&
         !_sandboxAutoProtectedTools.contains(request.toolName)) {
@@ -206,6 +220,7 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
     run.pendingApproval = null;
     if (approved &&
         allowForSession &&
+        !pending.request.forcePromptOnce &&
         !_neverSessionApproveTools.contains(pending.toolName)) {
       run.sessionApprovedTools.add(pending.toolName);
     }
@@ -246,6 +261,7 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
       return false;
     }
     final rememberForSession = approved &&
+        !pending.request.forcePromptOnce &&
         _prefs.toolApprovalPolicy != PreferencesService.toolApprovalAlways &&
         !_neverSessionApproveTools.contains(pending.toolName);
     respondToToolApproval(
@@ -255,6 +271,37 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
       fromNative: true,
     );
     return true;
+  }
+
+  @override
+  void _setPhoneTakeoverPrompt(String? sessionId, PhoneTakeoverPrompt? prompt) {
+    final targetId = (sessionId != null && sessionId.isNotEmpty)
+        ? sessionId
+        : _currentSessionId;
+    if (targetId == null) return;
+    final run = prompt != null
+        ? _runStateFor(targetId)
+        : _existingRunState(targetId);
+    if (run == null) return;
+    if (run.pendingPhoneTakeover?.requestId == prompt?.requestId) return;
+    run.pendingPhoneTakeover = prompt;
+    _safeNotify();
+  }
+
+  @override
+  void resolvePhoneTakeover(String decision, {String? sessionId}) {
+    final targetId = sessionId ?? _currentSessionId;
+    final run = _existingRunState(targetId);
+    final pending = run?.pendingPhoneTakeover;
+    if (run == null || pending == null) return;
+    run.pendingPhoneTakeover = null;
+    unawaited(
+      NativeBridge.accessibilityAction('takeover_resolve', {
+        'requestId': pending.requestId,
+        'decision': decision,
+      }).catchError((_) => const <String, dynamic>{}),
+    );
+    _safeNotify();
   }
 
   @override

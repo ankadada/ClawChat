@@ -216,16 +216,18 @@ class _ToolApprovalBannerState extends State<ToolApprovalBanner> {
     final policyMode = widget.policyMode;
     final onRespond = widget.onRespond;
     final cs = Theme.of(context).colorScheme;
-    final isDanger = approval.risk == ToolRisk.dangerous;
+    final forcePromptOnce = approval.request.forcePromptOnce;
+    final isDanger = forcePromptOnce || approval.risk == ToolRisk.dangerous;
     final badgeColor = isDanger ? AppColors.statusRed : AppColors.statusAmber;
     final preview = approval.preview;
     final hasDiff = preview?.diff != null && preview!.diff!.trim().isNotEmpty;
     final prettyArgs = const JsonEncoder.withIndent('  ')
         .convert(approval.arguments);
-    final allowSessionOption = approval.toolName != 'phone_send';
+    final allowSessionOption =
+        !forcePromptOnce && approval.toolName != 'phone_send';
     final preferSessionPrimary = allowSessionOption &&
         policyMode != PreferencesService.toolApprovalAlways;
-    final safeBashPrefix = approval.toolName == 'bash'
+    final safeBashPrefix = (!forcePromptOnce && approval.toolName == 'bash')
         ? ToolPolicy.extractAllowableBashPrefix(
             approval.arguments['command']?.toString() ?? '',
           )
@@ -249,7 +251,13 @@ class _ToolApprovalBannerState extends State<ToolApprovalBanner> {
         children: [
           Row(
             children: [
-              Icon(Icons.shield_outlined, size: 18, color: badgeColor),
+              Icon(
+                forcePromptOnce
+                    ? Icons.gpp_maybe_outlined
+                    : Icons.shield_outlined,
+                size: 18,
+                color: badgeColor,
+              ),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
@@ -260,38 +268,57 @@ class _ToolApprovalBannerState extends State<ToolApprovalBanner> {
                   ),
                 ),
               ),
-              InkWell(
-                key: const ValueKey('approval-policy-pill'),
-                borderRadius: BorderRadius.circular(999),
-                onTap: () => _showPolicyPicker(context),
-                child: Container(
+              if (forcePromptOnce)
+                Container(
+                  key: const ValueKey('approval-irreversible-badge'),
                   padding:
                       const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: BoxDecoration(
-                    color: cs.surfaceContainerHighest.withValues(alpha: 0.7),
+                    color: AppColors.statusRed.withValues(alpha: 0.14),
                     borderRadius: BorderRadius.circular(999),
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        _policyShortLabel(policyMode),
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w600,
+                  child: const Text(
+                    '高危不可逆 · 仅单次',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.statusRed,
+                    ),
+                  ),
+                )
+              else
+                InkWell(
+                  key: const ValueKey('approval-policy-pill'),
+                  borderRadius: BorderRadius.circular(999),
+                  onTap: () => _showPolicyPicker(context),
+                  child: Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: cs.surfaceContainerHighest.withValues(alpha: 0.7),
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _policyShortLabel(policyMode),
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w600,
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(width: 2),
+                        Icon(
+                          Icons.keyboard_arrow_down_rounded,
+                          size: 14,
                           color: cs.onSurfaceVariant,
                         ),
-                      ),
-                      const SizedBox(width: 2),
-                      Icon(
-                        Icons.keyboard_arrow_down_rounded,
-                        size: 14,
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
-              ),
             ],
           ),
           if (preview != null && preview.detail.isNotEmpty) ...[

@@ -54,6 +54,9 @@ internal object NotificationPrivacy {
 
     fun toolAutoApproved(): PublicNotificationCopy =
         PublicNotificationCopy(APP_NAME, "有工具已自动允许执行，请在应用内查看")
+
+    fun takeoverNeeded(): PublicNotificationCopy =
+        PublicNotificationCopy(APP_NAME, "手机操作暂停，需要你处理一步")
 }
 
 /**

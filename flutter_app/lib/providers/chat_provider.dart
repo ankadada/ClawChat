@@ -33,6 +33,7 @@ import '../services/session_storage.dart';
 import '../services/shared_content.dart';
 import '../services/skill_service.dart';
 import '../services/stream_flush_scheduler.dart';
+import '../services/tools/android_ui_tool.dart';
 import '../services/tools/media_tools.dart';
 import '../services/tools/todo_write_tool.dart';
 import '../services/tools/tool_policy.dart';
@@ -40,6 +41,7 @@ import '../services/tools/tool_registry.dart';
 import '../services/tools/untrusted_data_policy.dart';
 
 export '../models/agent_state.dart' show AgentStatus, QueuedMessage;
+export '../services/tools/android_ui_tool.dart' show PhoneTakeoverPrompt;
 export '../services/tools/tool_policy.dart' show AgentMode;
 
 /// Estimated context window composition plus actual last-turn token & prompt
@@ -169,6 +171,8 @@ abstract class _ChatProviderBase extends ChangeNotifier {
       _existingRunState(_currentSessionId)?.activeToolBackgrounded ?? false;
   PendingToolApproval? get pendingApproval =>
       _existingRunState(_currentSessionId)?.pendingApproval;
+  PhoneTakeoverPrompt? get pendingPhoneTakeover =>
+      _existingRunState(_currentSessionId)?.pendingPhoneTakeover;
 
   AgentStatus statusForSession(String sessionId) =>
       _sessionRuns[sessionId]?.status ?? AgentStatus.idle;
@@ -178,6 +182,9 @@ abstract class _ChatProviderBase extends ChangeNotifier {
 
   PendingToolApproval? pendingApprovalForSession(String sessionId) =>
       _sessionRuns[sessionId]?.pendingApproval;
+
+  PhoneTakeoverPrompt? pendingPhoneTakeoverForSession(String sessionId) =>
+      _sessionRuns[sessionId]?.pendingPhoneTakeover;
 
   String? errorForSession(String sessionId) =>
       _sessionRuns[sessionId]?.errorMessage;
@@ -191,7 +198,9 @@ abstract class _ChatProviderBase extends ChangeNotifier {
   bool sessionNeedsAttention(String sessionId) {
     final run = _sessionRuns[sessionId];
     if (run == null) return false;
-    return run.pendingApproval != null || run.status == AgentStatus.error;
+    return run.pendingApproval != null ||
+        run.pendingPhoneTakeover != null ||
+        run.status == AgentStatus.error;
   }
 
   int get runningSessionCount =>
@@ -377,6 +386,8 @@ abstract class _ChatProviderBase extends ChangeNotifier {
     required String approvalId,
     required bool approved,
   });
+  void _setPhoneTakeoverPrompt(String? sessionId, PhoneTakeoverPrompt? prompt);
+  void resolvePhoneTakeover(String decision, {String? sessionId});
   Map<String, String> _secretValuesForRedaction();
   String _formatToolProgressPreview(
     String toolName,

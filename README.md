@@ -8,7 +8,7 @@
   <img src="assets/ic_launcher.png" alt="ClawChat" width="128"/>
 </p>
 
-> **ClawChat v3.5** — 轻量、本地优先的 Android 口袋 AI Agent 客户端：内置 Alpine Linux（PRoot）沙箱与 Codex CLI、精确文件编辑与差异审批、`Plan / Action` 只读规划硬闸门、工作区规则自动加载、内置可交互 WebView 浏览器、系统悬浮球、定时任务、Android 原生与无障碍自动化、按需加载 `SKILL.md` 与本地持久记忆。
+> **ClawChat v3.9** — 轻量、本地优先的 Android 口袋 AI Agent 客户端：内置 Alpine Linux（PRoot）沙箱与 Codex CLI、精确文件编辑与差异审批、`Plan / Action` 只读规划硬闸门、工作区规则自动加载、内置可交互 WebView 浏览器、系统悬浮球长读屏总结、定时任务、免 Root 手机操控（不可逆硬拦截 + 增量 Diff + 自适应判效 + 人工接管续跑）、按需加载 `SKILL.md` 与本地持久记忆。
 
 ---
 
@@ -26,7 +26,7 @@
 - **内置 WebView 浏览器自动化（`browser` + `BrowserScreen`）** — 打开网页、提取正文与 `[1..60]` 编号可交互元素、点击、输入、滚动、执行 JS 与截图；用户可随时点开「浏览器」实时观看或手动接管登录/验证
 - **Web Fetch / Web Search 与多模态生成** — 轻量网页抓取与搜索；配置后支持文生图（`generate_image`）、语音合成（`text_to_speech`）、语音转写（`transcribe_audio`）与视频生成（`generate_video`）
 - **扩展手机原生能力（`phone_read` / `phone_act` / `phone_send`）** — 读取日历、短信、联系人、剪贴板、已安装应用与设备状态；执行闹钟、分享、导航、写入剪贴板、启动应用、日历操作；直接拨号/发短信默认关闭且需显式确认
-- **Android 无障碍 UI 自动化（`android_ui`，默认关闭）** — 需用户同时开启应用内开关与 Android 系统无障碍服务；支持导出当前前台 App 紧凑 UI 节点树，执行点击、长按、输入、滑动与系统返回/主页操作
+- **Android 无障碍 UI 自动化（`android_ui`，默认关闭）** — 需用户同时开启应用内开关与 Android 系统无障碍服务；支持跨帧稳定编号与增量 `delta` 节点树、Set-of-Mark 视觉截屏定位、自适应等待与频控感知、支付/发送/删除等不可逆操作单次硬确认拦截，以及验证码/登录/支付场景的人工接管暂停续跑（`request_takeover`）与悬浮球三层长读屏总结
 - **轻量本地 Skills（`SKILL.md`）** — 兼容 OpenMinis / Claude Code 风格的 `SKILL.md`（YAML frontmatter），支持内置与工作区 `.skills/` 自动发现、按需 `load_skill` 注入与一键开关/导入
 - **不可信数据隔离与分级审批** — 来自外部网页、短信、日历、联系人和其他 App 的文本默认标记为不可信数据；支持 4 档审批策略（每次询问 / 会话首次 / 仅高危 / 沙盒自动）及安全 bash 命令前缀一键放行
 

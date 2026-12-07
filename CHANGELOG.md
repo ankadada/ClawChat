@@ -1,5 +1,21 @@
 # Changelog
 
+## v3.9.0 — 手机控屏安全与可靠性升级（不可逆硬拦截 + 稳定增量 Diff + 自适应判效 + 人工接管续跑）
+
+在保持 100% 免 Root / 免 Shizuku / 零新增 MethodChannel 的前提下，全面升级无障碍手机控屏的安全性、Token 效率与复杂页面容错能力：
+
+- **原生不可逆操作语义硬拦截门（`IrreversibleActionGuard.kt` + 单次强制确认）**
+  - 在 `click` / `long_click` / `type(submit=true)` / `swipe` 真正下发手势前进行中英文语义、控件 `resourceId` 与屏幕上下文判别，硬拦截支付/付款/红包、下单/结算、发送/发布、删除/撤回、提交/投递、非搜索框回车提交以及列表行长距离横滑删除；识别到支付收银台金额线索时连通用「确认/确定」按钮也会升级为强确认，同时豁免「待支付/已付款/支付记录/花呗分期」及输入框清空按钮，并在裸坐标点击、滑动或无 `node_id` 回车时读取实时界面树杜绝陈旧快照绕过。
+  - `AndroidUiTool` 强制剥离模型可能伪造的 `confirmed_irreversible` 字段；升级确认通过 `ToolApprovalRequest.forcePromptOnce` 绕过所有自动允许策略与会话白名单，审批卡片隐藏「本会话允许」与策略切换胶囊，仅支持「仅本次允许 / 拒绝」，后台控屏时同步通过高优先级锁屏隐私安全通知确认。
+- **跨帧稳定编号与增量 Screen Diff（`UiScreenDiff.kt`）**
+  - `UiSnapshotRefStabilizer` 在同一应用与会话内跨滚动、文本编辑保持 `node_id` 稳定，切应用/切会话自动重置；`UiScreenDiff` 自动计算并扣减主滚动偏移 `(shiftX, shiftY)`，后续 `dump` 默认输出紧凑的 `unchanged` 或 `delta`（`+ / - / ~`），超过 60% 变化、超过 60 秒或传入 `full: true` 自动回退全量树，大幅降低多步控屏 Token 消耗。
+- **自适应稳定等待、动作判效与频控刹车（`UiActionSettlement.kt`）**
+  - 扩展无障碍事件监听至窗口/内容/点击/滚动事件（刻意排除文字输入事件且绝不读取 `event.text`），仅在窗口切换与滚动时推进快照新鲜度代次，避免播放进度条/轮播图误报 `stale_snapshot`。
+  - 交互动作后自动基于「250ms 事件静默 + 轻量只读树哈希」动态收敛，无效点击 900ms 快速失败、自绘盲区页面 450ms 提前返回，显式反馈 `effect`（`done` / `place_changed` / `no_effect`）与 `treeBlind`；内置 `LimitNoticeDetector` 自动捕捉「操作过于频繁 / 次数已用完 / daily limit」等频控提示并通知模型停止重试。
+- **免 Root 人工接管暂停与自动续跑（`PhoneTakeoverCoordinator.kt` + `PhoneTakeoverBanner`）**
+  - `android_ui` 新增 `action="request_takeover"`：遇到滑块验证码、登录/2FA、密码或支付页时暂停自动化，顶部无障碍浮条切换为琥珀色双行卡片（适配 360dp 窄屏，提供「处理好了 / 跳过 / 停止」），同步发出锁屏隐私安全通知与应用内接管横幅；用户手动完成后自动等待通知栏收起并重新全量 `dump` 续跑。
+- **模块化精简**：将动作执行逻辑抽离至 `AccessibilityActionDelegate.kt`，`ClawAccessibilityService.kt` 由 815 行精简至 502 行。
+
 ## v3.8.0 — 悬浮球三层「长读屏总结」与手动续读（整页嗅探 + 自动滚屏 + 续读拼合）
 
 解决阅读长文章、公众号/知乎长帖或长聊天记录时单屏识屏只能覆盖当前视口的问题，零新增系统权限、零新增 MethodChannel：

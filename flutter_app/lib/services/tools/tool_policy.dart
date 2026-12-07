@@ -30,6 +30,7 @@ class ToolApprovalRequest {
   final String? runAttemptId;
   final String operationId;
   final ToolApprovalPreview? preview;
+  final bool forcePromptOnce;
 
   const ToolApprovalRequest({
     required this.toolName,
@@ -38,10 +39,12 @@ class ToolApprovalRequest {
     required this.operationId,
     this.runAttemptId,
     this.preview,
+    this.forcePromptOnce = false,
   });
 
   ToolApprovalRequest copyWith({
     ToolApprovalPreview? preview,
+    bool? forcePromptOnce,
   }) {
     return ToolApprovalRequest(
       toolName: toolName,
@@ -50,6 +53,7 @@ class ToolApprovalRequest {
       operationId: operationId,
       runAttemptId: runAttemptId,
       preview: preview ?? this.preview,
+      forcePromptOnce: forcePromptOnce ?? this.forcePromptOnce,
     );
   }
 }
@@ -411,10 +415,13 @@ class ToolPolicy {
   }) async {
     // Deny rules and untrusted-data policy always beat any allowlist.
     if (denyFor(request, isMutating: isMutating) != null) return false;
-    if (!requiresApproval(request.risk)) return true;
+    if (!request.forcePromptOnce && !requiresApproval(request.risk)) {
+      return true;
+    }
 
     final command = _shellLikeCommand(request);
-    if (command != null &&
+    if (!request.forcePromptOnce &&
+        command != null &&
         isCommandAllowedByPrefix(command, bashCommandAllowPrefixes)) {
       return true;
     }

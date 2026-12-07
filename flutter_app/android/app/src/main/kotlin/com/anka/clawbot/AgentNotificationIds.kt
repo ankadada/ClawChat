@@ -15,4 +15,8 @@ internal object AgentNotificationIds {
     /** Completion notification id for one session. */
     fun completion(sessionId: String): Int =
         (sessionId.hashCode() and 0x7FFFFFFF) % 100000 + 110000
+
+    /** Human-in-the-loop takeover notification id for one session. */
+    fun takeover(sessionId: String): Int =
+        (sessionId.hashCode() and 0x7FFFFFFF) % 100000 + 210000
 }

@@ -532,6 +532,16 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
       }
     }
     run.pendingApproval = null;
+    final pendingTakeover = run.pendingPhoneTakeover;
+    if (pendingTakeover != null) {
+      unawaited(
+        NativeBridge.accessibilityAction('takeover_resolve', {
+          'requestId': pendingTakeover.requestId,
+          'decision': 'cancelled',
+        }).catchError((_) => const <String, dynamic>{}),
+      );
+    }
+    run.pendingPhoneTakeover = null;
     run.status = AgentStatus.idle;
     run.activeToolName = null;
     if (run.phoneAutomationOverlayActive) {

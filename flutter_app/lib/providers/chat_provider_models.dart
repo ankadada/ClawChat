@@ -110,6 +110,7 @@ class _SessionRunState {
   CodexCliRunner? activeCodexRunner;
   ToolCancellationSignal? activeDirectMediaSignal;
   PendingToolApproval? pendingApproval;
+  PhoneTakeoverPrompt? pendingPhoneTakeover;
   final Set<String> sessionApprovedTools = {};
   final Map<String, DateTime> toolStartedAt = {};
 
@@ -144,6 +145,16 @@ class _SessionRunState {
       pending.completer.complete(false);
     }
     pendingApproval = null;
+    final takeover = pendingPhoneTakeover;
+    if (takeover != null) {
+      unawaited(
+        NativeBridge.accessibilityAction('takeover_resolve', {
+          'requestId': takeover.requestId,
+          'decision': 'cancelled',
+        }).catchError((_) => const <String, dynamic>{}),
+      );
+    }
+    pendingPhoneTakeover = null;
   }
 }
 

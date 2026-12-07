@@ -152,6 +152,8 @@ class ToolRegistry {
     SkillService? skillService,
     BrowserService? browserService,
     String? workspaceRoot,
+    ToolApprovalCallback? onEscalateConfirmation,
+    PhoneTakeoverStateCallback? onTakeoverStateChanged,
   }) {
     final registry = ToolRegistry();
     final resolvedPrefs = prefs ?? PreferencesService();
@@ -198,7 +200,11 @@ class ToolRegistry {
         visibleWhen: () => prefs.allowPhoneCall || prefs.allowSms,
       );
       registry.register(
-        AndroidUiTool(prefs: prefs),
+        AndroidUiTool(
+          prefs: prefs,
+          onEscalateConfirmation: onEscalateConfirmation,
+          onTakeoverStateChanged: onTakeoverStateChanged,
+        ),
         risk: ToolRisk.dangerous,
         visibleWhen: () => prefs.allowAccessibilityUi,
       );

@@ -123,6 +123,12 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
       skillService: _skillService,
       browserService: _browserService,
       workspaceRoot: workspaceRoot,
+      onEscalateConfirmation: (req) => _requestToolApproval(
+        req,
+        sessionId: session.id,
+        sessionTitle: session.title,
+      ),
+      onTakeoverStateChanged: _setPhoneTakeoverPrompt,
     );
 
     final policy = ToolPolicy(

@@ -1,4 +1,4 @@
-# ClawChat Architecture (v3.5)
+# ClawChat Architecture (v3.9)
 
 ClawChat is a local-first Android AI chat and agent application. Chat is the normal home; Workspace, Terminal, Built-in Browser, Schedules, and Settings are secondary surfaces.
 
@@ -6,7 +6,7 @@ ClawChat is a local-first Android AI chat and agent application. Chat is the nor
 
 - **Flutter UI & State (`flutter_app/lib/`)**:
   - `providers/chat_provider.dart` + cohesive `part` modules (`chat_provider_models`, `init`, `sessions`, `approval`, `aux`, `execution`, `runner`) coordinate multi-session chat state, streaming, approvals, workspaces, drafts, and schedules.
-  - `screens/chat_screen.dart` + `widgets/chat/` (`tool_approval_banner` with unified diff rendering, `chat_composer_bar` with `Plan / Action` mode toggle, `message_bubble`, `chat_body_sections`, `chat_screen_actions`, `chat_model_picker_sheet`).
+  - `screens/chat_screen.dart` + `widgets/chat/` (`tool_approval_banner` with unified diff & single-use irreversible confirmation mode, `phone_takeover_banner`, `chat_composer_bar` with `Plan / Action` mode toggle, `message_bubble`, `chat_body_sections`, `chat_screen_actions`, `chat_model_picker_sheet`).
   - `screens/settings/` & `screens/settings/model_api/` modularize settings subpages (permissions, environment, skills, appearance, provider profiles, Codex CLI, multimodal media models).
   - `widgets/charts/` renders inline Cartesian, horizontal bar, and pie/donut charts; `widgets/streaming_text.dart` renders Markdown, tables, math, and Mermaid diagrams.
 - **Agent Loop & Tools (`flutter_app/lib/services/`)**:
@@ -16,7 +16,8 @@ ClawChat is a local-first Android AI chat and agent application. Chat is the nor
   - **Codex CLI bridge**: `CodexCliRunner` executes OpenAI Codex CLI inside Alpine PRoot and exposes non-native ClawChat tools over an ephemeral loopback-only Bearer-authenticated Streamable HTTP MCP server (`CodexToolBridge`).
 - **Android Native Layer (`flutter_app/android/app/src/main/`)**:
   - `MainActivity.kt` dispatches MethodChannel requests to modular extension handlers under `kotlin/com/anka/clawbot/handlers/` (`ProotChannelHandler`, `RootfsImportChannelHandler`, `AudioSpeechChannelHandler`, `NotificationScheduleChannelHandler`, `UpdateChannelHandler`, `FloatingAndPhoneChannelHandler`, `ShareIntentDelegate`).
-  - `FloatingAssistService.kt` + `floating/` (`FloatingAssistTheme`, `FloatingBallController`, `FloatingQuickMenuController`, `FloatingAnswerPanelController`) power the optional global floating assistant ball.
+  - `FloatingAssistService.kt` + `floating/` (`FloatingAssistTheme`, `FloatingBallController`, `FloatingQuickMenuController`, `FloatingAnswerPanelController`, `FloatingLongCaptureController`) power the optional global floating assistant ball and 3-layer long screen reading.
+  - `ClawAccessibilityService.kt` + `AccessibilityActionDelegate.kt` + `IrreversibleActionGuard.kt` + `UiScreenDiff.kt` + `UiActionSettlement.kt` + `PhoneTakeoverCoordinator.kt` + `AgentAutomationOverlay.kt` implement rootless Accessibility UI automation with irreversible confirmation, stable incremental diffs, adaptive settlement, and human takeover.
   - `ProcessManager.kt`, `BootstrapManager.kt`, `AgentTaskService.kt`, `CommandCleanupCoordinator.kt`, and JNI/C++ (`secure_import.cpp`, `rootfs_browser_io.cpp`) enforce rootfs security boundaries, foreground wake-locks, and crash cleanup.
 - **Storage, HTTP & Updates**:
   - `SessionStorage` is authoritative for local chat history and recovery; `AppHttpClientRegistry` owns shared HTTP transports; `AppUpdateService` verifies GitHub Release SHA-256 checksums and production APK signing before handing off to Android's package installer.

@@ -45,7 +45,12 @@ One-line filter for every feature:
 - `phone_send` — `callPhone`, `sendSms`. Registered but **disabled** until the
   matching outbound setting is on; read access never implies send access.
 - `android_ui` — opt-in Android Accessibility UI inspection and actions; requires
-  both the in-app toggle and the system Accessibility Service.
+  both the in-app toggle and the system Accessibility Service. Features stable
+  cross-frame `node_id`s with incremental `delta` dumps, Set-of-Mark annotated
+  screenshots, adaptive post-action settlement & rate-limit detection, a native
+  hard confirmation gate for irreversible actions (pay/order/send/delete/submit),
+  and rootless human-in-the-loop takeover (`request_takeover`) for CAPTCHA,
+  login, or payment flows.
 
 ## Non-goals
 

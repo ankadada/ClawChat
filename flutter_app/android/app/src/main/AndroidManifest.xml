@@ -142,6 +142,10 @@
         </receiver>
 
         <receiver
+            android:name=".PhoneTakeoverActionReceiver"
+            android:exported="false" />
+
+        <receiver
             android:name=".ScheduleBootReceiver"
             android:exported="true">
             <intent-filter>

@@ -1,6 +1,7 @@
 package com.anka.clawbot
 
 import android.graphics.Rect
+import android.os.Build
 import android.view.accessibility.AccessibilityNodeInfo
 
 /**
@@ -277,6 +278,16 @@ internal object AccessibilityTreeCollector {
             (clickable || editable || scrollable || text.isNotEmpty() || desc.isNotEmpty())
         if (meaningful) {
             val simpleClass = (node.className?.toString() ?: "View").substringAfterLast('.')
+            val resourceId = node.viewIdResourceName?.trim()?.take(80).orEmpty()
+            val focused = node.isFocused
+            val enabled = node.isEnabled
+            val selected = node.isSelected
+            val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
+            val hintText = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                node.hintText?.toString()?.trim()?.take(80).orEmpty()
+            } else {
+                ""
+            }
             out.add(
                 ClawAccessibilityService.SnapshotNode(
                     id = out.size + 1,
@@ -288,6 +299,12 @@ internal object AccessibilityTreeCollector {
                     editable = editable,
                     scrollable = scrollable,
                     checked = checked,
+                    resourceId = resourceId,
+                    focused = focused,
+                    enabled = enabled,
+                    selected = selected,
+                    showingHint = showingHint,
+                    hintText = hintText,
                 ),
             )
         }

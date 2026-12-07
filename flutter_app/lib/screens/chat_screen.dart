@@ -33,6 +33,7 @@ import 'terminal_screen.dart';
 import 'workspace_browser_screen.dart';
 
 /// Minimalist pocket-agent Chat screen inspired by OpenMinis.
+import '../widgets/chat/phone_takeover_banner.dart';
 import '../widgets/chat/tool_approval_banner.dart';
 
 part '../widgets/chat/chat_screen_actions.dart';
@@ -586,6 +587,12 @@ class _ChatScreenState extends State<ChatScreen> {
                     ? _buildEmptyState(context, provider, cs)
                     : _buildMessageList(context, provider, messages),
               ),
+              if (provider.pendingPhoneTakeover != null)
+                PhoneTakeoverBanner(
+                  prompt: provider.pendingPhoneTakeover!,
+                  onDone: () => provider.resolvePhoneTakeover('done'),
+                  onSkip: () => provider.resolvePhoneTakeover('skipped'),
+                ),
               if (provider.pendingApproval != null)
                 ToolApprovalBanner(
                   approval: provider.pendingApproval!,

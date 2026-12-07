@@ -23,9 +23,12 @@ void main() {
   final terminalService = File(
     'android/app/src/main/kotlin/com/anka/clawbot/TerminalSessionService.kt',
   );
+  final phoneTakeover = File(
+    'android/app/src/main/kotlin/com/anka/clawbot/PhoneTakeoverCoordinator.kt',
+  );
 
   test('every agent notification keeps the lock screen generic', () {
-    for (final file in [agentTaskService, notificationHandler]) {
+    for (final file in [agentTaskService, notificationHandler, phoneTakeover]) {
       // The pre-Android-O fallback opens a second builder inside the `else`
       // branch; fold it so one notification is one logical chunk.
       final source = file
@@ -98,6 +101,7 @@ void main() {
       mainActivity,
       notificationHandler,
       terminalService,
+      phoneTakeover,
     ]) {
       final source = file.readAsStringSync();
       expect(source, isNot(contains('setBypassDnd(true)')));

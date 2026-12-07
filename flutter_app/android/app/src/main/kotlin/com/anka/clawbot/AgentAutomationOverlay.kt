@@ -29,16 +29,21 @@ internal class AgentAutomationOverlay(
     companion object {
         private const val TAG = "AgentAutomationOverlay"
         private const val WATCHDOG_TIMEOUT_MS = 45_000L
+        private const val TAKEOVER_WATCHDOG_TIMEOUT_MS = 11 * 60_000L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
 
     private var rootView: LinearLayout? = null
+    private var dotView: View? = null
     private var statusTextView: TextView? = null
+    private var takeoverActionRow: LinearLayout? = null
     private var lastAppliedSeq: Long = -1L
     @Volatile
     private var currentSessionId: String? = null
+    @Volatile
+    private var takeoverRequestId: String? = null
     @Volatile
     private var shown: Boolean = false
     @Volatile
@@ -54,6 +59,7 @@ internal class AgentAutomationOverlay(
         val cleanText = text.trim().ifEmpty { "正在操控手机…" }.take(64)
         val cleanSid = sessionId?.takeIf { it.isNotBlank() }
         runOnMain {
+            if (takeoverRequestId != null) return@runOnMain
             if (seq >= 0L && seq < lastAppliedSeq) return@runOnMain
             if (seq >= 0L) lastAppliedSeq = seq
             currentSessionId = cleanSid
@@ -62,14 +68,50 @@ internal class AgentAutomationOverlay(
 
             val view = ensureView()
             if (view == null) return@runOnMain
-            statusTextView?.text = "ClawChat · $cleanText"
+            applyNormalModeVisuals("ClawChat · $cleanText")
             shown = true
             view.visibility = if (temporarilyHidden) View.INVISIBLE else View.VISIBLE
         }
     }
 
+    fun showTakeover(requestId: String, sessionId: String?, reason: String) {
+        val cleanReq = requestId.trim()
+        if (cleanReq.isEmpty()) return
+        val cleanReason = reason.trim().ifEmpty { "请完成当前手动步骤" }.take(36)
+        val cleanSid = sessionId?.takeIf { it.isNotBlank() }
+        runOnMain {
+            takeoverRequestId = cleanReq
+            currentSessionId = cleanSid
+            mainHandler.removeCallbacks(watchdogHideRunnable)
+            mainHandler.postDelayed(watchdogHideRunnable, TAKEOVER_WATCHDOG_TIMEOUT_MS)
+
+            val view = ensureView()
+            if (view == null) return@runOnMain
+            applyTakeoverModeVisuals("需你处理 · $cleanReason")
+            shown = true
+            view.visibility = if (temporarilyHidden) View.INVISIBLE else View.VISIBLE
+        }
+    }
+
+    fun clearTakeover(requestId: String, hideOverlay: Boolean = false) {
+        val cleanReq = requestId.trim()
+        runOnMain {
+            if (takeoverRequestId != cleanReq) return@runOnMain
+            if (hideOverlay) {
+                hideOnMain()
+                return@runOnMain
+            }
+            takeoverRequestId = null
+            if (rootView == null) return@runOnMain
+            mainHandler.removeCallbacks(watchdogHideRunnable)
+            mainHandler.postDelayed(watchdogHideRunnable, WATCHDOG_TIMEOUT_MS)
+            applyNormalModeVisuals("ClawChat · 正在恢复读取界面…")
+        }
+    }
+
     fun hide(seq: Long = -1L) {
         runOnMain {
+            if (takeoverRequestId != null) return@runOnMain
             if (seq >= 0L && seq < lastAppliedSeq) return@runOnMain
             if (seq >= 0L) lastAppliedSeq = seq
             hideOnMain()
@@ -87,19 +129,7 @@ internal class AgentAutomationOverlay(
 
     fun destroy() {
         runOnMain {
-            mainHandler.removeCallbacks(watchdogHideRunnable)
-            shown = false
-            temporarilyHidden = false
-            currentSessionId = null
-            val view = rootView
-            rootView = null
-            statusTextView = null
-            if (view != null) {
-                try {
-                    windowManager?.removeViewImmediate(view)
-                } catch (_: Exception) {
-                }
-            }
+            hideOnMain()
         }
     }
 
@@ -108,9 +138,12 @@ internal class AgentAutomationOverlay(
         shown = false
         temporarilyHidden = false
         currentSessionId = null
+        takeoverRequestId = null
         val view = rootView
         rootView = null
+        dotView = null
         statusTextView = null
+        takeoverActionRow = null
         if (view != null) {
             try {
                 windowManager?.removeViewImmediate(view)
@@ -119,21 +152,41 @@ internal class AgentAutomationOverlay(
         }
     }
 
+    private fun applyNormalModeVisuals(label: String) {
+        (dotView?.background as? GradientDrawable)?.setColor(Color.rgb(52, 211, 153))
+        statusTextView?.maxLines = 1
+        statusTextView?.maxWidth = dp(220)
+        statusTextView?.text = label
+        takeoverActionRow?.visibility = View.GONE
+    }
+
+    private fun applyTakeoverModeVisuals(label: String) {
+        (dotView?.background as? GradientDrawable)?.setColor(Color.rgb(245, 158, 11))
+        statusTextView?.maxLines = 2
+        statusTextView?.maxWidth = dp(210)
+        statusTextView?.text = label
+        takeoverActionRow?.visibility = View.VISIBLE
+    }
+
     private fun ensureView(): LinearLayout? {
         rootView?.let { return it }
         val wm = windowManager ?: return null
 
         val container = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             setPadding(dp(12), dp(7), dp(8), dp(7))
             elevation = dp(8).toFloat()
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(20).toFloat()
-                setColor(Color.argb(232, 17, 24, 39))
+                cornerRadius = dp(18).toFloat()
+                setColor(Color.argb(236, 17, 24, 39))
                 setStroke(dp(1), Color.argb(80, 148, 163, 184))
             }
+        }
+
+        val topRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
 
         val dot = View(context).apply {
@@ -142,7 +195,8 @@ internal class AgentAutomationOverlay(
                 setColor(Color.rgb(52, 211, 153))
             }
         }
-        container.addView(
+        dotView = dot
+        topRow.addView(
             dot,
             LinearLayout.LayoutParams(dp(8), dp(8)).apply {
                 marginEnd = dp(8)
@@ -158,43 +212,76 @@ internal class AgentAutomationOverlay(
             text = "ClawChat · 正在操控手机…"
         }
         statusTextView = label
-        container.addView(
+        topRow.addView(
             label,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                marginEnd = dp(10)
+                marginEnd = dp(8)
             },
         )
 
-        val stopBtn = TextView(context).apply {
-            text = "停止"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(12).toFloat()
-                setColor(Color.rgb(220, 38, 38))
+        val stopBtn = makePillButton("停止", Color.rgb(220, 38, 38)) {
+            val reqId = takeoverRequestId
+            val sid = currentSessionId
+            hideOnMain()
+            if (reqId != null) {
+                PhoneTakeoverCoordinator.resolve(reqId, TakeoverRegistry.DECISION_CANCELLED)
             }
-            setOnClickListener {
-                val sid = currentSessionId
-                hideOnMain()
-                try {
-                    AgentTaskService.requestStopFromNotification(sid)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to dispatch emergency stop", e)
-                }
+            try {
+                AgentTaskService.requestStopFromNotification(sid)
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to dispatch emergency stop", e)
             }
         }
-        container.addView(
+        topRow.addView(
             stopBtn,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ),
+        )
+        container.addView(topRow)
+
+        val actionRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END
+            visibility = View.GONE
+        }
+        val doneBtn = makePillButton("处理好了", Color.rgb(22, 163, 74)) {
+            val reqId = takeoverRequestId ?: return@makePillButton
+            PhoneTakeoverCoordinator.resolve(reqId, TakeoverRegistry.DECISION_DONE)
+        }
+        actionRow.addView(
+            doneBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                marginEnd = dp(8)
+            },
+        )
+        val skipBtn = makePillButton("跳过", Color.rgb(71, 85, 105)) {
+            val reqId = takeoverRequestId ?: return@makePillButton
+            PhoneTakeoverCoordinator.resolve(reqId, TakeoverRegistry.DECISION_SKIPPED)
+        }
+        actionRow.addView(
+            skipBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        takeoverActionRow = actionRow
+        container.addView(
+            actionRow,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(6)
+            },
         )
 
         val statusBarH = resolveStatusBarHeight()
@@ -217,10 +304,27 @@ internal class AgentAutomationOverlay(
             container
         } catch (e: Exception) {
             Log.w(TAG, "Unable to attach automation status overlay", e)
+            dotView = null
             statusTextView = null
+            takeoverActionRow = null
             null
         }
     }
+
+    private fun makePillButton(label: String, bgColor: Int, onClick: () -> Unit): TextView =
+        TextView(context).apply {
+            text = label
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(9), dp(4), dp(9), dp(4))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(12).toFloat()
+                setColor(bgColor)
+            }
+            setOnClickListener { onClick() }
+        }
 
     private fun resolveStatusBarHeight(): Int {
         val resId = context.resources.getIdentifier("status_bar_height", "dimen", "android")
