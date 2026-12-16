@@ -7,11 +7,13 @@ import 'package:uuid/uuid.dart';
 
 import '../constants.dart';
 import 'agent_service.dart';
+import 'codex_run_guard.dart';
 import 'codex_tool_bridge.dart';
 import 'llm_service.dart';
 import 'native_bridge.dart';
 import 'privacy_filter.dart';
 import 'terminal_service.dart';
+import 'tools/tool_policy.dart';
 
 /// Installation status of the official OpenAI Codex CLI inside the Alpine
 /// Linux PRoot sandbox.
@@ -149,6 +151,7 @@ class CodexCliService {
     String mcpBearerTokenEnvVar = CodexToolBridge.mcpEnvVarName,
     String? developerInstructions,
     String codexHomeGuest = managedCodexHomeGuest,
+    AgentMode agentMode = AgentMode.action,
   }) {
     final normalizedModel = model.trim();
     final normalizedUrl = normalizeBaseUrl(baseUrl);
@@ -167,7 +170,7 @@ class CodexCliService {
       buf.writeln('model_reasoning_effort = "$effort"');
     }
     buf
-      ..writeln('sandbox_mode = "danger-full-access"')
+      ..writeln('sandbox_mode = "${CodexPlanModeGuard.sandboxModeFor(agentMode)}"')
       ..writeln('approval_policy = "never"');
 
     if (normalizedDevInstructions.isNotEmpty) {
@@ -402,31 +405,14 @@ class CodexCliService {
     required String cwd,
     String? threadId,
     String codexBinary = 'codex',
-  }) {
-    final cleanThread = threadId?.trim();
-    if (cleanThread != null && cleanThread.isNotEmpty) {
-      return [
-        codexBinary,
-        'exec',
-        'resume',
-        cleanThread,
-        '--json',
-        '--skip-git-repo-check',
-        '--dangerously-bypass-approvals-and-sandbox',
-        '-',
-      ];
-    }
-    return [
-      codexBinary,
-      'exec',
-      '--json',
-      '--skip-git-repo-check',
-      '--dangerously-bypass-approvals-and-sandbox',
-      '-C',
-      cwd,
-      '-',
-    ];
-  }
+    AgentMode agentMode = AgentMode.action,
+  }) =>
+      CodexPlanModeGuard.buildExecArgs(
+        cwd: cwd,
+        threadId: threadId,
+        codexBinary: codexBinary,
+        agentMode: agentMode,
+      );
 
   /// Checks whether the official `codex` binary (and sibling
   /// `codex-code-mode-host` companion binary) is installed inside Alpine.
@@ -1055,6 +1041,8 @@ class CodexCliRunner {
     CodexProcessStarter? processStarter,
     Future<Map<String, String>> Function()? prootConfigProvider,
     this.mountStorage = false,
+    this.agentMode = AgentMode.action,
+    this.readOnlySandboxSupported = false,
   })  : _processStarter = processStarter ?? _defaultProcessStarter,
         _prootConfigProvider = prootConfigProvider ??
             (() => TerminalService.getProotShellConfig(
@@ -1062,6 +1050,9 @@ class CodexCliRunner {
                 ));
 
   final bool mountStorage;
+  AgentMode agentMode;
+  final bool readOnlySandboxSupported;
+  bool get supportsReadOnlyPlanMode => readOnlySandboxSupported;
 
   static Future<CodexManagedProcess> _defaultProcessStarter(
     String executable,
@@ -1078,24 +1069,12 @@ class CodexCliRunner {
 
   final CodexProcessStarter _processStarter;
   final Future<Map<String, String>> Function() _prootConfigProvider;
-  CodexManagedProcess? _activeProcess;
-  CodexToolBridge? _activeToolBridge;
-  bool _cancelled = false;
+  final Set<CodexRunCancelToken> _activeTokens = {};
   static const _uuid = Uuid();
 
   void cancel() {
-    _cancelled = true;
-    _activeToolBridge?.cancelActiveTools();
-    final proc = _activeProcess;
-    if (proc != null) {
-      try {
-        proc.kill(ProcessSignal.sigterm);
-      } catch (_) {}
-      Future<void>.delayed(const Duration(milliseconds: 600), () {
-        try {
-          proc.kill(ProcessSignal.sigkill);
-        } catch (_) {}
-      });
+    for (final token in _activeTokens.toList(growable: false)) {
+      token.cancel();
     }
   }
 
@@ -1112,8 +1091,17 @@ class CodexCliRunner {
     void Function(String threadId)? onThreadId,
     String? codexHomeGuest,
   }) async* {
-    _cancelled = false;
-    _activeToolBridge = toolBridge;
+    final effectiveMode = (agentMode == AgentMode.plan ||
+            toolBridge?.agentMode == AgentMode.plan)
+        ? AgentMode.plan
+        : AgentMode.action;
+    if (effectiveMode == AgentMode.plan && !readOnlySandboxSupported) {
+      yield AgentError(CodexPlanModeGuard.unsupportedMessage);
+      return;
+    }
+
+    final cancelToken = CodexRunCancelToken()..attachToolBridge(toolBridge);
+    _activeTokens.add(cancelToken);
     final effectiveCodexHome =
         (codexHomeGuest != null && codexHomeGuest.trim().isNotEmpty)
             ? codexHomeGuest.trim()
@@ -1127,235 +1115,248 @@ class CodexCliRunner {
     String redact(String text) =>
         PrivacyFilter.maskEnvVarValues(text, secretValues);
 
-    yield AgentThinking();
-
-    final Map<String, String> prootConfig;
+    void Function()? releaseHomeLock;
     try {
-      prootConfig = await _prootConfigProvider();
-    } catch (e) {
-      yield AgentError('无法获取本地 Alpine Linux 环境：${redact(e.toString())}');
-      return;
-    }
+      yield AgentThinking();
+      if (cancelToken.isCancelled) return;
 
-    final rootfsDir = prootConfig['rootfsDir'] ?? '';
-    if (rootfsDir.isNotEmpty) {
+      releaseHomeLock = await CodexHomeCoordinator.acquire(
+        effectiveCodexHome,
+        cancelToken: cancelToken,
+      );
+      if (releaseHomeLock == null || cancelToken.isCancelled) return;
+
+      final Map<String, String> prootConfig;
       try {
-        final codexHomeHost = Directory('$rootfsDir$effectiveCodexHome');
-        if (!codexHomeHost.existsSync()) {
-          codexHomeHost.createSync(recursive: true);
+        prootConfig = await _prootConfigProvider();
+      } catch (e) {
+        if (!cancelToken.isCancelled) {
+          yield AgentError('无法获取本地 Alpine Linux 环境：${redact(e.toString())}');
         }
-        // When running in an isolated CODEX_HOME (e.g. floating assist overlay),
-        // mirror OAuth credential files from the primary CODEX_HOME without
-        // mutating the primary session's config.toml or AGENTS.md.
-        if (effectiveCodexHome != CodexCliService.managedCodexHomeGuest) {
-          final primaryHomePath =
-              '$rootfsDir${CodexCliService.managedCodexHomeGuest}';
-          for (final credName in const ['auth.json', 'credentials.json']) {
-            final src = File('$primaryHomePath/$credName');
-            if (src.existsSync() && !FileSystemEntity.isLinkSync(src.path)) {
-              try {
-                await src.copy('${codexHomeHost.path}/$credName');
-              } catch (_) {}
+        return;
+      }
+      if (cancelToken.isCancelled) return;
+
+      final rootfsDir = prootConfig['rootfsDir'] ?? '';
+      if (rootfsDir.isNotEmpty) {
+        try {
+          final codexHomeHost = Directory('$rootfsDir$effectiveCodexHome');
+          if (!codexHomeHost.existsSync()) {
+            codexHomeHost.createSync(recursive: true);
+          }
+          if (effectiveCodexHome != CodexCliService.managedCodexHomeGuest) {
+            final primaryHomePath =
+                '$rootfsDir${CodexCliService.managedCodexHomeGuest}';
+            for (final credName in const ['auth.json', 'credentials.json']) {
+              final src = File('$primaryHomePath/$credName');
+              if (src.existsSync() && !FileSystemEntity.isLinkSync(src.path)) {
+                try {
+                  await src.copy('${codexHomeHost.path}/$credName');
+                } catch (_) {}
+              }
             }
           }
-        }
-        final defs = toolBridge?.exposedToolDefinitions ?? const [];
-        final exposedNames = defs.map((d) => d.name).toList(growable: false);
-        final toolDescMap = {
-          for (final d in defs) d.name: d.description,
-        };
-        final envVarNames = envVars.keys.toList()..sort();
-        final toml = CodexCliService.buildManagedConfigToml(
-          model: model,
-          baseUrl: baseUrl,
-          thinkingBudget: thinkingBudget,
-          mcpServerUrl: toolBridge?.endpointUrl,
-          codexHomeGuest: effectiveCodexHome,
-          developerInstructions: toolBridge != null
-              ? CodexCliService.buildManagedDeveloperInstructions(
-                  exposedNames,
-                  toolDescriptions: toolDescMap,
-                  configuredEnvVarNames: envVarNames,
-                )
-              : null,
-        );
-        await File('${codexHomeHost.path}/config.toml').writeAsString(toml);
-
-        final agentsMdFile = File('${codexHomeHost.path}/AGENTS.md');
-        if (toolBridge != null) {
-          final agentsMd = CodexCliService.buildManagedAgentsMd(
-            exposedNames,
-            toolDescriptions: toolDescMap,
+          final defs = toolBridge?.exposedToolDefinitions ?? const [];
+          final exposedNames = defs.map((d) => d.name).toList(growable: false);
+          final toolDescMap = {for (final d in defs) d.name: d.description};
+          final envVarNames = envVars.keys.toList()..sort();
+          final toml = CodexCliService.buildManagedConfigToml(
+            model: model,
+            baseUrl: baseUrl,
+            thinkingBudget: thinkingBudget,
+            mcpServerUrl: toolBridge?.endpointUrl,
+            codexHomeGuest: effectiveCodexHome,
+            agentMode: effectiveMode,
+            developerInstructions: toolBridge != null
+                ? CodexCliService.buildManagedDeveloperInstructions(
+                    exposedNames,
+                    toolDescriptions: toolDescMap,
+                    configuredEnvVarNames: envVarNames,
+                  )
+                : null,
           );
-          await agentsMdFile.writeAsString(agentsMd);
-        } else if (agentsMdFile.existsSync()) {
-          await agentsMdFile.delete();
-        }
+          await File('${codexHomeHost.path}/config.toml').writeAsString(toml);
 
-        final cwdHost = Directory('$rootfsDir$cwd');
-        if (!cwdHost.existsSync()) {
-          cwdHost.createSync(recursive: true);
+          final agentsMdFile = File('${codexHomeHost.path}/AGENTS.md');
+          if (toolBridge != null) {
+            final agentsMd = CodexCliService.buildManagedAgentsMd(
+              exposedNames,
+              toolDescriptions: toolDescMap,
+            );
+            await agentsMdFile.writeAsString(agentsMd);
+          } else if (agentsMdFile.existsSync()) {
+            await agentsMdFile.delete();
+          }
+
+          final cwdHost = Directory('$rootfsDir$cwd');
+          if (!cwdHost.existsSync()) {
+            cwdHost.createSync(recursive: true);
+          }
+        } catch (e) {
+          if (!cancelToken.isCancelled) {
+            yield AgentError('无法写入 Codex 托管配置：${redact(e.toString())}');
+          }
+          return;
         }
-      } catch (e) {
-        yield AgentError(
-          '无法写入 Codex 托管配置：${redact(e.toString())}',
+        if (cancelToken.isCancelled) return;
+
+        final codexBinHost =
+            File('$rootfsDir${CodexCliService.defaultInstallBinary}');
+        final codeModeHostBin =
+            File('$rootfsDir${CodexCliService.defaultCodeModeHostBinary}');
+        if (codexBinHost.existsSync() && !codeModeHostBin.existsSync()) {
+          NativeBridge.logDiagnostic('code_mode_host_autofix start');
+          final ok = await CodexCliService.ensureCodeModeHostInstalled();
+          NativeBridge.logDiagnostic('code_mode_host_autofix ok=$ok');
+          if (cancelToken.isCancelled) return;
+        }
+      }
+
+      final codexCmd = CodexCliService.buildExecCommand(
+        cwd: cwd,
+        threadId: threadId,
+        agentMode: effectiveMode,
+      );
+      final noProxyValue = _mergeLoopbackNoProxy(envVars);
+      final args = TerminalService.buildProotExecArgs(
+        prootConfig,
+        command: codexCmd,
+        cwd: cwd,
+        mountStorage: mountStorage,
+        guestEnv: {
+          'CODEX_HOME': effectiveCodexHome,
+          'SHELL': '/bin/bash',
+          'NO_PROXY': noProxyValue,
+          'no_proxy': noProxyValue,
+        },
+      );
+
+      final trimmedKey = apiKey.trim();
+      final extraEnv = <String, String>{
+        ...envVars,
+        'CODEX_HOME': effectiveCodexHome,
+        'NO_PROXY': noProxyValue,
+        'no_proxy': noProxyValue,
+        if (trimmedKey.isNotEmpty) ...{
+          CodexCliService.managedApiKeyEnvName: trimmedKey,
+          'CODEX_API_KEY': trimmedKey,
+          'OPENAI_API_KEY': trimmedKey,
+        },
+        if (toolBridge != null && toolBridge.bearerToken.isNotEmpty)
+          CodexToolBridge.mcpEnvVarName: toolBridge.bearerToken,
+      };
+      final hostEnv = TerminalService.buildProotExecHostEnv(
+        prootConfig,
+        extraEnv: extraEnv,
+      );
+
+      NativeBridge.logDiagnostic(
+        'codex_launch model=$model mode=${effectiveMode.name} '
+        'thread=${threadId != null && threadId.isNotEmpty ? 'resume' : 'new'} '
+        'cwd=$cwd mcp=${toolBridge?.endpointUrl ?? 'none'} '
+        'exposed=[${(toolBridge?.exposedToolNames ?? const []).join(',')}]',
+      );
+      if (cancelToken.isCancelled) return;
+
+      final CodexManagedProcess process;
+      try {
+        process = await _processStarter(
+          prootConfig['executable'] ?? 'proot',
+          args,
+          hostEnv,
         );
+      } catch (e) {
+        if (!cancelToken.isCancelled) {
+          NativeBridge.logDiagnostic(
+            'codex_spawn_failed err=${redact(e.toString())}',
+          );
+          yield AgentError('启动官方 Codex CLI 失败：${redact(e.toString())}');
+        }
+        return;
+      }
+      if (!cancelToken.attachProcess(process)) {
         return;
       }
 
-      // Auto-heal missing `codex-code-mode-host` for existing installations
-      // (required by Code-Mode-native models such as gpt-6.2-sol).
-      final codexBinHost =
-          File('$rootfsDir${CodexCliService.defaultInstallBinary}');
-      final codeModeHostBin =
-          File('$rootfsDir${CodexCliService.defaultCodeModeHostBinary}');
-      if (codexBinHost.existsSync() && !codeModeHostBin.existsSync()) {
-        NativeBridge.logDiagnostic('code_mode_host_autofix start');
-        final ok = await CodexCliService.ensureCodeModeHostInstalled();
-        NativeBridge.logDiagnostic('code_mode_host_autofix ok=$ok');
-        if (_cancelled) return;
-      }
-    }
-
-    final codexCmd = CodexCliService.buildExecCommand(
-      cwd: cwd,
-      threadId: threadId,
-    );
-    final noProxyValue = _mergeLoopbackNoProxy(envVars);
-    final args = TerminalService.buildProotExecArgs(
-      prootConfig,
-      command: codexCmd,
-      cwd: cwd,
-      mountStorage: mountStorage,
-      guestEnv: {
-        'CODEX_HOME': effectiveCodexHome,
-        'SHELL': '/bin/bash',
-        'NO_PROXY': noProxyValue,
-        'no_proxy': noProxyValue,
-      },
-    );
-
-    final trimmedKey = apiKey.trim();
-    final extraEnv = <String, String>{
-      ...envVars,
-      'CODEX_HOME': effectiveCodexHome,
-      'NO_PROXY': noProxyValue,
-      'no_proxy': noProxyValue,
-      if (trimmedKey.isNotEmpty) ...{
-        CodexCliService.managedApiKeyEnvName: trimmedKey,
-        'CODEX_API_KEY': trimmedKey,
-        'OPENAI_API_KEY': trimmedKey,
-      },
-      if (toolBridge != null && toolBridge.bearerToken.isNotEmpty)
-        CodexToolBridge.mcpEnvVarName: toolBridge.bearerToken,
-    };
-    final hostEnv = TerminalService.buildProotExecHostEnv(
-      prootConfig,
-      extraEnv: extraEnv,
-    );
-
-    NativeBridge.logDiagnostic(
-      'codex_launch model=$model thread=${threadId != null && threadId.isNotEmpty ? 'resume' : 'new'} '
-      'cwd=$cwd mcp=${toolBridge?.endpointUrl ?? 'none'} '
-      'exposed=[${(toolBridge?.exposedToolNames ?? const []).join(',')}]',
-    );
-
-    final CodexManagedProcess process;
-    try {
-      process = await _processStarter(
-        prootConfig['executable'] ?? 'proot',
-        args,
-        hostEnv,
-      );
-      _activeProcess = process;
-    } catch (e) {
-      NativeBridge.logDiagnostic(
-        'codex_spawn_failed err=${redact(e.toString())}',
-      );
-      yield AgentError('启动官方 Codex CLI 失败：${redact(e.toString())}');
-      return;
-    }
-
-    final stderrBuf = StringBuffer();
-    final stderrSub = process.stderr
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .listen((chunk) {
-      if (stderrBuf.length < 16384) {
-        stderrBuf.write(chunk);
-      }
-    });
-
-    final parser = CodexJsonlParser();
-    final controller = StreamController<AgentEvent>();
-    var reportedThreadId = false;
-    final eventTrace = <String>[];
-
-    final stdoutSub = process.stdout
-        .transform(const Utf8Decoder(allowMalformed: true))
-        .transform(const LineSplitter())
-        .listen(
-      (line) {
-        if (_cancelled) return;
-        _recordDiagEvent(line, eventTrace, redact);
-        final events = parser.parseLine(line);
-        if (!reportedThreadId && parser.threadId != null) {
-          reportedThreadId = true;
-          onThreadId?.call(parser.threadId!);
+      final stderrBuf = StringBuffer();
+      final stderrSub = process.stderr
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .listen((chunk) {
+        if (stderrBuf.length < 16384) {
+          stderrBuf.write(chunk);
         }
-        for (final evt in events) {
-          if (!controller.isClosed) {
-            if (evt is AgentError) {
-              controller.add(AgentError(redact(evt.message), cause: evt.cause));
-            } else if (evt is AgentToolDone) {
-              controller.add(AgentToolDone(
-                evt.toolUseId,
-                redact(evt.output),
-                operationId: evt.operationId,
-                isError: evt.isError,
-                metadata: evt.metadata,
-              ));
-            } else {
-              controller.add(evt);
+      });
+
+      final parser = CodexJsonlParser();
+      final controller = StreamController<AgentEvent>();
+      var reportedThreadId = false;
+      final eventTrace = <String>[];
+
+      final stdoutSub = process.stdout
+          .transform(const Utf8Decoder(allowMalformed: true))
+          .transform(const LineSplitter())
+          .listen(
+        (line) {
+          if (cancelToken.isCancelled) return;
+          _recordDiagEvent(line, eventTrace, redact);
+          final events = parser.parseLine(line);
+          if (!reportedThreadId && parser.threadId != null) {
+            reportedThreadId = true;
+            onThreadId?.call(parser.threadId!);
+          }
+          for (final evt in events) {
+            if (!controller.isClosed) {
+              if (evt is AgentError) {
+                controller.add(AgentError(redact(evt.message), cause: evt.cause));
+              } else if (evt is AgentToolDone) {
+                controller.add(AgentToolDone(
+                  evt.toolUseId,
+                  redact(evt.output),
+                  operationId: evt.operationId,
+                  isError: evt.isError,
+                  metadata: evt.metadata,
+                ));
+              } else {
+                controller.add(evt);
+              }
             }
           }
-        }
-      },
-      onError: (Object err) {
-        if (!controller.isClosed && !_cancelled) {
-          controller.add(AgentError('Codex 输出流异常：${redact(err.toString())}'));
-        }
-      },
-      onDone: () async {
-        final code = await process.exitCode;
-        await stderrSub.cancel();
-        final stderrText = redact(stderrBuf.toString().trim());
-        final stderrPreview = stderrText.length > 900
-            ? '${stderrText.substring(0, 900)}...'
-            : stderrText;
-        NativeBridge.logDiagnostic(
-          'codex_done exit=$code bridgeReqs=${toolBridge?.requestCount ?? -1} '
-          'init=${toolBridge?.initialized ?? false} '
-          'listed=${toolBridge?.toolsListed ?? false} '
-          'calls=${toolBridge?.toolCallCount ?? 0} '
-          'hadTools=${parser.hadToolCalls} '
-          'events=[${eventTrace.join(',')}] '
-          'stderr=${stderrPreview.replaceAll('\n', ' | ')}',
-        );
-        if (!_cancelled && !controller.isClosed) {
-          if (code != 0) {
-            if (parser.lastError == null) {
-              final missing = stderrText.contains('No such file') ||
-                  stderrText.contains('not found') ||
-                  code == 127;
-              final msg = missing
-                  ? '未检测到官方 Codex CLI。请前往「设置 → 模型与 API」点击「一键安装官方 Codex CLI」。'
-                  : (stderrText.isNotEmpty
-                      ? 'Codex CLI 执行失败（退出码 $code）：$stderrText'
-                      : 'Codex CLI 执行失败（退出码 $code）');
-              controller.add(AgentError(msg));
-            }
-          } else {
-            if (parser.lastError == null) {
+        },
+        onError: (Object err) {
+          if (!controller.isClosed && !cancelToken.isCancelled) {
+            controller.add(AgentError('Codex 输出流异常：${redact(err.toString())}'));
+          }
+        },
+        onDone: () async {
+          final code = await process.exitCode;
+          await stderrSub.cancel();
+          final stderrText = redact(stderrBuf.toString().trim());
+          final stderrPreview = stderrText.length > 900
+              ? '${stderrText.substring(0, 900)}...'
+              : stderrText;
+          NativeBridge.logDiagnostic(
+            'codex_done exit=$code bridgeReqs=${toolBridge?.requestCount ?? -1} '
+            'init=${toolBridge?.initialized ?? false} '
+            'listed=${toolBridge?.toolsListed ?? false} '
+            'calls=${toolBridge?.toolCallCount ?? 0} '
+            'hadTools=${parser.hadToolCalls} '
+            'events=[${eventTrace.join(',')}] '
+            'stderr=${stderrPreview.replaceAll('\n', ' | ')}',
+          );
+          if (!cancelToken.isCancelled && !controller.isClosed) {
+            if (code != 0) {
+              if (parser.lastError == null) {
+                final missing = stderrText.contains('No such file') ||
+                    stderrText.contains('not found') ||
+                    code == 127;
+                final msg = missing
+                    ? '未检测到官方 Codex CLI。请前往「设置 → 模型与 API」点击「一键安装官方 Codex CLI」。'
+                    : (stderrText.isNotEmpty
+                        ? 'Codex CLI 执行失败（退出码 $code）：$stderrText'
+                        : 'Codex CLI 执行失败（退出码 $code）');
+                controller.add(AgentError(msg));
+              }
+            } else if (parser.lastError == null) {
               controller.add(AgentComplete(
                 parser.finalText,
                 inputTokens: parser.usage?.inputTokens,
@@ -1365,44 +1366,42 @@ class CodexCliRunner {
               ));
             }
           }
+          if (!controller.isClosed) {
+            await controller.close();
+          }
+        },
+      );
+
+      // Feed prompt cleanly over stdin only if still active.
+      if (!cancelToken.isCancelled) {
+        try {
+          process.stdin.write(prompt);
+          await process.stdin.flush();
+          await process.stdin.close();
+        } catch (_) {}
+      }
+
+      try {
+        await for (final evt in controller.stream) {
+          if (cancelToken.isCancelled) break;
+          yield evt;
         }
+      } finally {
+        await stdoutSub.cancel();
+        await stderrSub.cancel();
+        if (cancelToken.isCancelled) {
+          try {
+            process.kill(ProcessSignal.sigkill);
+          } catch (_) {}
+        }
+        cancelToken.detachProcess(process);
         if (!controller.isClosed) {
           await controller.close();
         }
-      },
-    );
-
-    // Feed prompt cleanly over stdin and close EOF.
-    try {
-      process.stdin.write(prompt);
-      await process.stdin.flush();
-      await process.stdin.close();
-    } catch (_) {
-      // Process may have exited immediately (e.g. missing binary).
-    }
-
-    try {
-      await for (final evt in controller.stream) {
-        if (_cancelled) break;
-        yield evt;
       }
     } finally {
-      await stdoutSub.cancel();
-      await stderrSub.cancel();
-      if (_cancelled) {
-        try {
-          process.kill(ProcessSignal.sigkill);
-        } catch (_) {}
-      }
-      if (identical(_activeProcess, process)) {
-        _activeProcess = null;
-      }
-      if (identical(_activeToolBridge, toolBridge)) {
-        _activeToolBridge = null;
-      }
-      if (!controller.isClosed) {
-        await controller.close();
-      }
+      _activeTokens.remove(cancelToken);
+      releaseHomeLock?.call();
     }
   }
 

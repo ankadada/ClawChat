@@ -405,12 +405,34 @@ extension _ChatScreenActions on _ChatScreenState {
   Future<void> _send(ChatProvider provider, [String? presetText]) async {
     final text = presetText ?? _inputController.text;
     if (text.trim().isEmpty && provider.pendingAttachments.isEmpty) return;
-    if (presetText == null) {
+    final sentText = text;
+    var clearedOnAdmission = false;
+    final status = await provider.sendMessage(
+      text,
+      onAdmission: (admitted) {
+        if (admitted == SendMessageStatus.accepted ||
+            admitted == SendMessageStatus.queued) {
+          if (presetText == null &&
+              mounted &&
+              _inputController.text == sentText) {
+            _inputController.clear();
+            clearedOnAdmission = true;
+          }
+          _scrollToBottom(resetUserScroll: true);
+        }
+      },
+    );
+    if (!clearedOnAdmission &&
+        presetText == null &&
+        (status == SendMessageStatus.accepted ||
+            status == SendMessageStatus.queued) &&
+        mounted &&
+        _inputController.text == sentText) {
       _inputController.clear();
     }
-    _scrollToBottom(resetUserScroll: true);
-    await provider.sendMessage(text);
-    if (!_userScrolledUp) {
+    if ((status == SendMessageStatus.accepted ||
+            status == SendMessageStatus.queued) &&
+        !_userScrolledUp) {
       _followStreamingBottom();
     }
   }

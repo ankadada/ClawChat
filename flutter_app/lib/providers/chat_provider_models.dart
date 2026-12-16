@@ -75,6 +75,23 @@ class PendingToolApproval {
   ToolApprovalPreview? get preview => request.preview;
 }
 
+/// Admission result returned by [ChatProvider.sendMessage].
+enum SendMessageStatus {
+  accepted,
+  queued,
+  rejected,
+}
+
+/// Terminal outcome for a session execution turn (used by scheduled tasks and
+/// diagnostics to distinguish cancellation and errors from success).
+enum SessionRunOutcome {
+  ok,
+  cancelled,
+  error,
+  quiet,
+  interrupted,
+}
+
 /// Lightweight notice surfaced inside the app when a background session or
 /// scheduled task finishes while the user is viewing a different session.
 class BackgroundSessionNotice {
@@ -109,8 +126,15 @@ class _SessionRunState {
   LlmService? activeLlm;
   CodexCliRunner? activeCodexRunner;
   ToolCancellationSignal? activeDirectMediaSignal;
-  PendingToolApproval? pendingApproval;
+  final ListQueue<PendingToolApproval> pendingApprovals =
+      ListQueue<PendingToolApproval>();
+  PendingToolApproval? get pendingApproval =>
+      pendingApprovals.isEmpty ? null : pendingApprovals.first;
   PhoneTakeoverPrompt? pendingPhoneTakeover;
+  AgentMode? activeTurnAgentMode;
+  String? activeRunAttemptId;
+  SessionRunOutcome? lastRunOutcome;
+  String? lastRunOutcomeSummary;
   final Set<String> sessionApprovedTools = {};
   final Map<String, DateTime> toolStartedAt = {};
 
@@ -140,11 +164,14 @@ class _SessionRunState {
     activeLlm?.dispose();
     activeCodexRunner?.cancel();
     activeDirectMediaSignal?.cancel();
-    final pending = pendingApproval;
-    if (pending != null && !pending.completer.isCompleted) {
-      pending.completer.complete(false);
+    while (pendingApprovals.isNotEmpty) {
+      final pending = pendingApprovals.removeFirst();
+      if (!pending.completer.isCompleted) {
+        pending.completer.complete(false);
+      }
     }
-    pendingApproval = null;
+    activeTurnAgentMode = null;
+    activeRunAttemptId = null;
     final takeover = pendingPhoneTakeover;
     if (takeover != null) {
       unawaited(

@@ -10,12 +10,15 @@ Future<String> _defaultRootfsDirProvider() async {
 /// Shared credential resolution, multi-model fallback queue, workspace path
 /// safety, and HTTP helpers for ClawChat's multimodal media tools.
 class _MediaToolSupport {
+  static const Object _cancellationSignalZoneKey = #clawchatMediaCancelSignal;
   static const String workspaceRoot = '/root/workspace';
   static const String generatedDir = '/root/workspace/generated';
   static const int maxImageDownloadBytes = 20 * 1024 * 1024;
   static const int maxAudioUploadBytes = 25 * 1024 * 1024;
   static const int maxAudioDownloadBytes = 30 * 1024 * 1024;
   static const int maxVideoDownloadBytes = 100 * 1024 * 1024;
+  static const int maxJsonResponseBytes = 32 * 1024 * 1024;
+  static const int maxErrorBodyBytes = 64 * 1024;
 
   static String formatCandidatesHint(List<String> models) {
     if (models.isEmpty) return '';
@@ -117,7 +120,12 @@ class _MediaToolSupport {
       );
       final model = candidates[i];
       try {
-        final value = await attempt(model);
+        final value = await runZoned(
+          () => attempt(model),
+          zoneValues: cancellationSignal != null
+              ? {_cancellationSignalZoneKey: cancellationSignal}
+              : null,
+        );
         return (
           value: value,
           usedModel: model,
@@ -219,6 +227,38 @@ class _MediaToolSupport {
     return (hostFile: hostFile, guestPath: normalized);
   }
 
+  static ToolCancellationSignal? _resolveSignal(
+    ToolCancellationSignal? explicit,
+  ) =>
+      explicit ??
+      Zone.current[_cancellationSignalZoneKey] as ToolCancellationSignal?;
+
+  static Future<Uint8List> _readBoundedStream(
+    Stream<List<int>> stream, {
+    required int maxBytes,
+    required Duration timeout,
+    required String limitLabel,
+    ToolCancellationSignal? signal,
+    bool truncateOnLimit = false,
+  }) async {
+    final builder = BytesBuilder(copy: false);
+    await for (final chunk in stream.timeout(timeout)) {
+      signal?.throwIfCancellationRequested(sideEffectsPrevented: false);
+      if (builder.length + chunk.length > maxBytes) {
+        if (truncateOnLimit) {
+          final remaining = maxBytes - builder.length;
+          if (remaining > 0) {
+            builder.add(chunk.sublist(0, remaining));
+          }
+          break;
+        }
+        throw Exception(limitLabel);
+      }
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  }
+
   static Future<http.Response> sendJson({
     required http.Client client,
     required String method,
@@ -226,15 +266,73 @@ class _MediaToolSupport {
     required String apiKey,
     Map<String, dynamic>? body,
     Duration timeout = const Duration(seconds: 90),
+    ToolCancellationSignal? cancellationSignal,
+    int maxResponseBytes = maxJsonResponseBytes,
   }) async {
-    final request = http.Request(method, uri);
+    final signal = _resolveSignal(cancellationSignal);
+    signal?.throwIfCancellationRequested(sideEffectsPrevented: true);
+
+    final abort = Completer<void>();
+    final timer = Timer(timeout, () {
+      if (!abort.isCompleted) abort.complete();
+    });
+    if (signal != null) {
+      unawaited(signal.whenCancelled.then((_) {
+        if (!abort.isCompleted) abort.complete();
+      }));
+    }
+
+    final request = http.AbortableRequest(
+      method,
+      uri,
+      abortTrigger: abort.future,
+    );
     request.headers['Authorization'] = 'Bearer $apiKey';
     if (body != null) {
       request.headers['Content-Type'] = 'application/json';
       request.body = jsonEncode(body);
     }
-    final streamed = await client.send(request).timeout(timeout);
-    return http.Response.fromStream(streamed).timeout(timeout);
+
+    try {
+      final streamed = await client.send(request).timeout(timeout);
+      signal?.throwIfCancellationRequested(sideEffectsPrevented: false);
+      final isErrorStatus = streamed.statusCode < 200 || streamed.statusCode >= 300;
+      final isAudioBinary =
+          (streamed.headers['content-type'] ?? '').toLowerCase().startsWith('audio/');
+      final limit = isErrorStatus
+          ? maxErrorBodyBytes
+          : (isAudioBinary ? maxAudioDownloadBytes : maxResponseBytes);
+      final bytes = await _readBoundedStream(
+        streamed.stream,
+        maxBytes: limit,
+        timeout: timeout,
+        signal: signal,
+        truncateOnLimit: isErrorStatus,
+        limitLabel:
+            '媒体接口响应超过大小限制（最大 ${(limit / (1024 * 1024)).round()} MB）。',
+      );
+      signal?.throwIfCancellationRequested(sideEffectsPrevented: false);
+      return http.Response.bytes(
+        bytes,
+        streamed.statusCode,
+        request: streamed.request,
+        headers: streamed.headers,
+        isRedirect: streamed.isRedirect,
+        persistentConnection: streamed.persistentConnection,
+        reasonPhrase: streamed.reasonPhrase,
+      );
+    } on ToolExecutionCancelledException {
+      rethrow;
+    } catch (_) {
+      if (signal?.isCancellationRequested == true) {
+        throw const ToolExecutionCancelledException(
+          sideEffectsPrevented: false,
+        );
+      }
+      rethrow;
+    } finally {
+      timer.cancel();
+    }
   }
 
   /// Downloads media bytes from [rawUrl]. Only forwards [apiKey] if the
@@ -246,34 +344,73 @@ class _MediaToolSupport {
     required String apiKey,
     required int maxBytes,
     Duration timeout = const Duration(seconds: 90),
+    ToolCancellationSignal? cancellationSignal,
   }) async {
+    final signal = _resolveSignal(cancellationSignal);
+    signal?.throwIfCancellationRequested(sideEffectsPrevented: false);
+
     final uri = ApiValidator.validateBearerUrl(
       rawUrl,
       context: 'Media download URL',
     );
-    final request = http.Request('GET', uri);
+    final abort = Completer<void>();
+    final timer = Timer(timeout, () {
+      if (!abort.isCompleted) abort.complete();
+    });
+    if (signal != null) {
+      unawaited(signal.whenCancelled.then((_) {
+        if (!abort.isCompleted) abort.complete();
+      }));
+    }
+
+    final request = http.AbortableRequest(
+      'GET',
+      uri,
+      abortTrigger: abort.future,
+    );
     if (uri.host.toLowerCase() == apiBaseUri.host.toLowerCase() &&
         uri.port == apiBaseUri.port &&
         apiKey.isNotEmpty) {
       request.headers['Authorization'] = 'Bearer $apiKey';
     }
-    final streamed = await client.send(request).timeout(timeout);
-    if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
-      final errBody = await streamed.stream.bytesToString();
-      throw Exception(
-        '下载媒体文件失败（HTTP ${streamed.statusCode}）：${truncateError(errBody, apiKey)}',
-      );
-    }
-    final builder = BytesBuilder(copy: false);
-    await for (final chunk in streamed.stream.timeout(timeout)) {
-      builder.add(chunk);
-      if (builder.length > maxBytes) {
+
+    try {
+      final streamed = await client.send(request).timeout(timeout);
+      signal?.throwIfCancellationRequested(sideEffectsPrevented: false);
+      if (streamed.statusCode < 200 || streamed.statusCode >= 300) {
+        final errBytes = await _readBoundedStream(
+          streamed.stream,
+          maxBytes: maxErrorBodyBytes,
+          timeout: timeout,
+          signal: signal,
+          truncateOnLimit: true,
+          limitLabel: '错误响应过大',
+        );
+        final errBody = utf8.decode(errBytes, allowMalformed: true);
         throw Exception(
-          '媒体文件超过大小限制（最大 ${(maxBytes / (1024 * 1024)).round()} MB）。',
+          '下载媒体文件失败（HTTP ${streamed.statusCode}）：${truncateError(errBody, apiKey)}',
         );
       }
+      return await _readBoundedStream(
+        streamed.stream,
+        maxBytes: maxBytes,
+        timeout: timeout,
+        signal: signal,
+        limitLabel:
+            '媒体文件超过大小限制（最大 ${(maxBytes / (1024 * 1024)).round()} MB）。',
+      );
+    } on ToolExecutionCancelledException {
+      rethrow;
+    } catch (_) {
+      if (signal?.isCancellationRequested == true) {
+        throw const ToolExecutionCancelledException(
+          sideEffectsPrevented: false,
+        );
+      }
+      rethrow;
+    } finally {
+      timer.cancel();
     }
-    return builder.takeBytes();
   }
 
   static String timestampSlug() {

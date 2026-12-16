@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 
@@ -17,6 +18,7 @@ import '../services/app_update_service.dart';
 import '../services/browser_service.dart';
 import '../services/chat_context_utils.dart';
 import '../services/codex_cli_service.dart';
+import '../services/codex_run_guard.dart';
 import '../services/codex_tool_bridge.dart';
 import '../services/context_manager.dart';
 import '../services/draft_store.dart';
@@ -33,12 +35,14 @@ import '../services/session_storage.dart';
 import '../services/shared_content.dart';
 import '../services/skill_service.dart';
 import '../services/stream_flush_scheduler.dart';
+import '../services/tool_attempt_journal.dart';
 import '../services/tools/android_ui_tool.dart';
 import '../services/tools/media_tools.dart';
 import '../services/tools/todo_write_tool.dart';
 import '../services/tools/tool_policy.dart';
 import '../services/tools/tool_registry.dart';
 import '../services/tools/untrusted_data_policy.dart';
+import 'chat_provider_run_guard.dart';
 
 export '../models/agent_state.dart' show AgentStatus, QueuedMessage;
 export '../services/tools/android_ui_tool.dart' show PhoneTakeoverPrompt;
@@ -78,6 +82,7 @@ abstract class _ChatProviderBase extends ChangeNotifier {
   bool _disposed = false;
 
   final Map<String, _SessionRunState> _sessionRuns = {};
+  final SessionConcurrencyGuard _concurrencyGuard = SessionConcurrencyGuard();
   Map<String, String> _drafts = {};
   int _composerDraftRevision = 0;
   final Map<String, String> _queuedMessages = {};
@@ -183,6 +188,23 @@ abstract class _ChatProviderBase extends ChangeNotifier {
   PendingToolApproval? pendingApprovalForSession(String sessionId) =>
       _sessionRuns[sessionId]?.pendingApproval;
 
+  List<PendingToolApproval> pendingApprovalsForSession(String sessionId) =>
+      List.unmodifiable(_sessionRuns[sessionId]?.pendingApprovals ?? const []);
+
+  /// Returns the [AgentMode] locked in for the currently running turn in
+  /// [sessionId] (or current session), or `null` when idle. Changing global
+  /// [agentMode] mid-run affects the next turn without altering this value.
+  AgentMode? runningTurnAgentMode([String? sessionId]) {
+    final run = _existingRunState(sessionId ?? _currentSessionId);
+    if (run == null || !run.isRunning) return null;
+    return run.activeTurnAgentMode;
+  }
+
+  /// Effective mode for [sessionId]: the active turn's locked mode while
+  /// running, or the global preference [agentMode] when idle.
+  AgentMode effectiveAgentModeForSession([String? sessionId]) =>
+      runningTurnAgentMode(sessionId) ?? _prefs.agentMode;
+
   PhoneTakeoverPrompt? pendingPhoneTakeoverForSession(String sessionId) =>
       _sessionRuns[sessionId]?.pendingPhoneTakeover;
 
@@ -203,8 +225,11 @@ abstract class _ChatProviderBase extends ChangeNotifier {
         run.status == AgentStatus.error;
   }
 
-  int get runningSessionCount =>
-      _sessionRuns.values.where((r) => r.isRunning).length;
+  int get runningSessionCount => _concurrencyGuard.activeCount(
+        _sessionRuns.entries
+            .where((e) => e.value.isRunning)
+            .map((e) => e.key),
+      );
 
   int get sessionsNeedingAttentionCount =>
       _sessions.where((s) => sessionNeedsAttention(s.id)).length;
@@ -235,18 +260,13 @@ abstract class _ChatProviderBase extends ChangeNotifier {
     final changed = _prefs.toolApprovalPolicy != normalized;
     _prefs.toolApprovalPolicy = normalized;
 
-    final autoApproveSessions = <String>[];
-    for (final entry in _sessionRuns.entries) {
-      final pending = entry.value.pendingApproval;
-      if (pending != null &&
-          _shouldAutoApproveRequest(pending.request, entry.value)) {
-        autoApproveSessions.add(entry.key);
+    var autoApprovedAny = false;
+    for (final entry in _sessionRuns.entries.toList(growable: false)) {
+      if (_drainAutoApprovedQueuedApprovals(entry.key, entry.value)) {
+        autoApprovedAny = true;
       }
     }
-    for (final sid in autoApproveSessions) {
-      respondToToolApproval(true, sessionId: sid);
-    }
-    if (changed || autoApproveSessions.isNotEmpty) {
+    if (changed || autoApprovedAny) {
       _safeNotify();
     }
   }
@@ -364,8 +384,8 @@ abstract class _ChatProviderBase extends ChangeNotifier {
   Future<void> checkDueScheduledTasks({DateTime? now});
   void _syncScheduleTicker();
   Future<void> syncFloatingAssistAppearance();
-  bool _shouldAutoApproveRequest(
-    ToolApprovalRequest request,
+  bool _drainAutoApprovedQueuedApprovals(
+    String sessionId,
     _SessionRunState run,
   );
   Future<void> _showPendingApprovalNotification(PendingToolApproval pending);
@@ -431,13 +451,19 @@ abstract class _ChatProviderBase extends ChangeNotifier {
     required String activeModel,
     required int runToken,
   });
-  Future<void> sendMessage(
+  Future<SendMessageStatus> sendMessage(
     String text, {
     List<PreparedAttachment>? attachments,
     String? sessionId,
+    void Function(SendMessageStatus status)? onAdmission,
+  });
+  Future<SendMessageStatus> _sendMessageInternal(
+    String text, {
+    String? sessionId,
+    int? preReservedSlotToken,
   });
   void cancelAgent({String? sessionId});
-  Future<void> _runAgentForSession(ChatSession session);
+  Future<SessionRunOutcome> _runAgentForSession(ChatSession session);
   Future<bool> speakAssistantText(String markdown);
   Future<void> stopSpeaking();
 }
@@ -528,6 +554,7 @@ class ChatProvider extends _ChatProviderBase
       run.dispose();
     }
     _sessionRuns.clear();
+    _concurrencyGuard.clear();
     _streamingRevision.dispose();
     _draftStore.dispose();
     super.dispose();

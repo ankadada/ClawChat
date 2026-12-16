@@ -155,10 +155,26 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
   }
 
   @override
-  Future<void> sendMessage(
+  Future<SendMessageStatus> sendMessage(
     String text, {
     List<PreparedAttachment>? attachments,
     String? sessionId,
+    void Function(SendMessageStatus status)? onAdmission,
+  }) =>
+      _sendMessageInternal(
+        text,
+        attachments: attachments,
+        sessionId: sessionId,
+        onAdmission: onAdmission,
+      );
+
+  @override
+  Future<SendMessageStatus> _sendMessageInternal(
+    String text, {
+    List<PreparedAttachment>? attachments,
+    String? sessionId,
+    void Function(SendMessageStatus status)? onAdmission,
+    int? preReservedSlotToken,
   }) async {
     final trimmed = text.trim();
     final peekSessionId = sessionId ?? _currentSessionId;
@@ -167,26 +183,36 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
     if (trimmed.isEmpty &&
         (attachments == null || attachments.isEmpty) &&
         !hasSessionPending) {
-      return;
+      onAdmission?.call(SendMessageStatus.rejected);
+      return SendMessageStatus.rejected;
     }
 
     final targetSession = sessionId != null
         ? _sessions.where((s) => s.id == sessionId).firstOrNull
         : (currentSession ?? await createNewSession());
-    if (targetSession == null) return;
+    if (targetSession == null) {
+      onAdmission?.call(SendMessageStatus.rejected);
+      return SendMessageStatus.rejected;
+    }
 
     final files = attachments ??
         List<PreparedAttachment>.from(
           _pendingAttachmentsBySession[targetSession.id] ?? const [],
         );
-    if (trimmed.isEmpty && files.isEmpty) return;
+    if (trimmed.isEmpty && files.isEmpty) {
+      onAdmission?.call(SendMessageStatus.rejected);
+      return SendMessageStatus.rejected;
+    }
     if (_isSpeaking) {
       unawaited(stopSpeaking());
     }
 
     _followUpSuggestions.remove(targetSession.id);
 
-    if (isSessionRunning(targetSession.id)) {
+    final ownsPreReserved = preReservedSlotToken != null &&
+        _concurrencyGuard.owns(targetSession.id, preReservedSlotToken);
+    if (isSessionRunning(targetSession.id) ||
+        (!ownsPreReserved && _concurrencyGuard.isReserved(targetSession.id))) {
       if (trimmed.isNotEmpty || files.isNotEmpty) {
         queueMessage(
           trimmed,
@@ -196,43 +222,106 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
         if (attachments == null && files.isNotEmpty) {
           _pendingAttachmentsBySession.remove(targetSession.id);
         }
+        onAdmission?.call(SendMessageStatus.queued);
         await saveDraft(targetSession.id, '');
         _safeNotify();
+        return SendMessageStatus.queued;
       }
-      return;
-    }
-
-    if (runningSessionCount >= _prefs.maxConcurrentAgents) {
-      final run = _runStateFor(targetSession.id);
-      run.status = AgentStatus.error;
-      run.errorMessage =
-          '当前已有 $runningSessionCount 个会话正在运行（上限 ${_prefs.maxConcurrentAgents}），请等待完成或先停止其中一个会话。';
-      _safeNotify();
-      return;
+      onAdmission?.call(SendMessageStatus.rejected);
+      return SendMessageStatus.rejected;
     }
 
     final directMedia = files.isEmpty
         ? _parseDirectMediaSlashCommand(trimmed)
         : null;
     if (directMedia != null) {
-      targetSession.messages.add(ChatMessage(
-        role: 'user',
-        content: [TextContent(trimmed)],
-      ));
-      if (!targetSession.userRenamed &&
-          targetSession.messages.where((m) => m.role == 'user').length == 1) {
-        targetSession.autoTitle();
-      }
-      targetSession.updatedAt = DateTime.now();
-      await saveDraft(targetSession.id, '');
-      await _storage.saveSession(targetSession);
-      _safeNotify();
-      await _runDirectMediaCommand(
-        targetSession,
-        kind: directMedia.kind,
-        prompt: directMedia.prompt,
+      final toolName = directMedia.kind == 'video'
+          ? 'generate_video'
+          : 'generate_image';
+      final modeDeny = ToolPolicy(agentMode: _prefs.agentMode).denyFor(
+        ToolApprovalRequest(
+          toolName: toolName,
+          arguments: {'prompt': directMedia.prompt},
+          risk: ToolRisk.safe,
+          operationId: 'direct_media_preflight',
+        ),
+        isMutating: true,
       );
-      return;
+      if (modeDeny != null) {
+        final run = _runStateFor(targetSession.id);
+        run.errorMessage = null;
+        run.lastRunOutcome = SessionRunOutcome.error;
+        run.lastRunOutcomeSummary = modeDeny.message;
+        targetSession.messages.add(ChatMessage(
+          role: 'user',
+          content: [TextContent(trimmed)],
+        ));
+        if (!targetSession.userRenamed &&
+            targetSession.messages.where((m) => m.role == 'user').length == 1) {
+          targetSession.autoTitle();
+        }
+        targetSession.messages.add(ChatMessage(
+          role: 'assistant',
+          content: [TextContent('🔒 ${modeDeny.message}')],
+          isSystemNotice: true,
+        ));
+        targetSession.updatedAt = DateTime.now();
+        onAdmission?.call(SendMessageStatus.accepted);
+        await saveDraft(targetSession.id, '');
+        await _storage.saveSession(targetSession);
+        _safeNotify();
+        return SendMessageStatus.accepted;
+      }
+
+      int? ownedSlotToken;
+      if (!ownsPreReserved) {
+        ownedSlotToken = _concurrencyGuard.tryReserve(
+          targetSession.id,
+          maxConcurrent: _prefs.maxConcurrentAgents,
+          runningSessionIds: _runningSessionIds(),
+        );
+        if (ownedSlotToken == null) {
+          final run = _runStateFor(targetSession.id);
+          run.status = AgentStatus.error;
+          run.errorMessage =
+              '当前已有 $runningSessionCount 个会话正在运行（上限 ${_prefs.maxConcurrentAgents}），请等待完成或先停止其中一个会话。';
+          run.lastRunOutcome = SessionRunOutcome.error;
+          run.lastRunOutcomeSummary = run.errorMessage;
+          onAdmission?.call(SendMessageStatus.rejected);
+          _safeNotify();
+          return SendMessageStatus.rejected;
+        }
+      }
+
+      onAdmission?.call(SendMessageStatus.accepted);
+      final preRunToken = _runStateFor(targetSession.id).runToken;
+      try {
+        targetSession.messages.add(ChatMessage(
+          role: 'user',
+          content: [TextContent(trimmed)],
+        ));
+        if (!targetSession.userRenamed &&
+            targetSession.messages.where((m) => m.role == 'user').length == 1) {
+          targetSession.autoTitle();
+        }
+        targetSession.updatedAt = DateTime.now();
+        await saveDraft(targetSession.id, '');
+        await _storage.saveSession(targetSession);
+        _safeNotify();
+        if (_disposed || _runStateFor(targetSession.id).runToken != preRunToken) {
+          return SendMessageStatus.accepted;
+        }
+        await _runDirectMediaCommand(
+          targetSession,
+          kind: directMedia.kind,
+          prompt: directMedia.prompt,
+        );
+      } finally {
+        if (ownedSlotToken != null) {
+          _concurrencyGuard.release(targetSession.id, ownedSlotToken);
+        }
+      }
+      return SendMessageStatus.accepted;
     }
 
     final profile = _prefs.activeProfile;
@@ -242,45 +331,84 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
       final run = _runStateFor(targetSession.id);
       run.status = AgentStatus.error;
       run.errorMessage = '请先在「设置 → 模型与 API」配置 API Key。';
+      run.lastRunOutcome = SessionRunOutcome.error;
+      run.lastRunOutcomeSummary = run.errorMessage;
+      onAdmission?.call(SendMessageStatus.rejected);
       _safeNotify();
-      return;
+      return SendMessageStatus.rejected;
     }
 
-    // Build user content blocks (text + images/file references).
-    final userBlocks = <MessageContent>[];
-    final textBuf = StringBuffer(trimmed);
-    for (final file in files) {
-      if (file.includeAsContentBlock) {
-        userBlocks.add(file.content);
-      } else if (file.inputText.trim().isNotEmpty) {
-        if (textBuf.isNotEmpty) textBuf.write('\n\n');
-        textBuf.write(file.inputText.trim());
+    int? ownedSlotToken;
+    if (!ownsPreReserved) {
+      ownedSlotToken = _concurrencyGuard.tryReserve(
+        targetSession.id,
+        maxConcurrent: _prefs.maxConcurrentAgents,
+        runningSessionIds: _runningSessionIds(),
+      );
+      if (ownedSlotToken == null) {
+        final run = _runStateFor(targetSession.id);
+        run.status = AgentStatus.error;
+        run.errorMessage =
+            '当前已有 $runningSessionCount 个会话正在运行（上限 ${_prefs.maxConcurrentAgents}），请等待完成或先停止其中一个会话。';
+        run.lastRunOutcome = SessionRunOutcome.error;
+        run.lastRunOutcomeSummary = run.errorMessage;
+        onAdmission?.call(SendMessageStatus.rejected);
+        _safeNotify();
+        return SendMessageStatus.rejected;
       }
     }
-    if (textBuf.isNotEmpty) {
-      userBlocks.insert(0, TextContent(textBuf.toString()));
-    }
 
-    final userMessage = ChatMessage(
-      role: 'user',
-      content: userBlocks,
-    );
-    targetSession.messages.add(userMessage);
-    if (!targetSession.userRenamed &&
-        targetSession.messages.where((m) => m.role == 'user').length == 1) {
-      targetSession.autoTitle();
-    }
-    targetSession.updatedAt = DateTime.now();
+    onAdmission?.call(SendMessageStatus.accepted);
+    final preRunToken = _runStateFor(targetSession.id).runToken;
+    try {
+      // Build user content blocks (text + images/file references).
+      final userBlocks = <MessageContent>[];
+      final textBuf = StringBuffer(trimmed);
+      for (final file in files) {
+        if (file.includeAsContentBlock) {
+          userBlocks.add(file.content);
+        } else if (file.inputText.trim().isNotEmpty) {
+          if (textBuf.isNotEmpty) textBuf.write('\n\n');
+          textBuf.write(file.inputText.trim());
+        }
+      }
+      if (textBuf.isNotEmpty) {
+        userBlocks.insert(0, TextContent(textBuf.toString()));
+      }
 
-    if (attachments == null) {
-      _pendingAttachmentsBySession.remove(targetSession.id);
-    }
-    await saveDraft(targetSession.id, '');
-    await _storage.saveSession(targetSession);
-    _safeNotify();
+      final userMessage = ChatMessage(
+        role: 'user',
+        content: userBlocks,
+      );
+      targetSession.messages.add(userMessage);
+      if (!targetSession.userRenamed &&
+          targetSession.messages.where((m) => m.role == 'user').length == 1) {
+        targetSession.autoTitle();
+      }
+      targetSession.updatedAt = DateTime.now();
 
-    await _runAgentForSession(targetSession);
+      if (attachments == null) {
+        _pendingAttachmentsBySession.remove(targetSession.id);
+      }
+      await saveDraft(targetSession.id, '');
+      await _storage.saveSession(targetSession);
+      _safeNotify();
+
+      if (_disposed || _runStateFor(targetSession.id).runToken != preRunToken) {
+        return SendMessageStatus.accepted;
+      }
+      await _runAgentForSession(targetSession);
+    } finally {
+      if (ownedSlotToken != null) {
+        _concurrencyGuard.release(targetSession.id, ownedSlotToken);
+      }
+    }
+    return SendMessageStatus.accepted;
   }
+
+  Iterable<String> _runningSessionIds() => _sessionRuns.entries
+      .where((e) => e.value.isRunning)
+      .map((e) => e.key);
 
   Future<void> _runDirectMediaCommand(
     ChatSession session, {
@@ -293,9 +421,13 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
     final toolUseId = _uuid.v4();
     final signal = ToolCancellationSignal();
     run.activeDirectMediaSignal = signal;
+    run.activeTurnAgentMode = _prefs.agentMode;
+    run.activeRunAttemptId = toolUseId;
     run.status = AgentStatus.tooling;
     run.activeToolName = toolName;
     run.errorMessage = null;
+    run.lastRunOutcome = null;
+    run.lastRunOutcomeSummary = null;
     run.streamingText = '';
     run.streamingReasoning = '';
     run.lastNotificationStatusKey = null;
@@ -341,7 +473,8 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
       if (_disposed || runToken != run.runToken) return;
       final output = resultPayload.forUser;
       final isErr = output.startsWith('Error:') ||
-          resultPayload.metadata['status'] == 'error';
+          resultPayload.metadata['status'] == 'error' ||
+          resultPayload.metadata['isError'] == true;
       session.messages.add(ChatMessage(
         role: 'assistant',
         content: [
@@ -372,24 +505,42 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
         ],
       ));
       session.updatedAt = DateTime.now();
-      await _storage.saveSession(session);
-      completedNormally = true;
+      try {
+        await _storage.saveSession(session);
+      } catch (_) {}
+      if (isErr) {
+        run.status = AgentStatus.error;
+        run.errorMessage = output;
+        run.lastRunOutcome = SessionRunOutcome.error;
+        run.lastRunOutcomeSummary = output;
+      } else {
+        completedNormally = true;
+        run.lastRunOutcome = SessionRunOutcome.ok;
+        run.lastRunOutcomeSummary = output;
+      }
       completionPreview = isErr
           ? '生成失败：$output'
           : (kind == 'video' ? '视频已生成，点击查看' : '图片已生成，点击查看');
     } on ToolExecutionCancelledException {
-      // User cancelled directly.
+      if (runToken == run.runToken) {
+        run.lastRunOutcome = SessionRunOutcome.cancelled;
+        run.lastRunOutcomeSummary = '任务已取消';
+      }
     } catch (e) {
       if (!_disposed && runToken == run.runToken) {
         run.errorMessage = '$e';
         run.status = AgentStatus.error;
+        run.lastRunOutcome = SessionRunOutcome.error;
+        run.lastRunOutcomeSummary = '$e';
         completionPreview = '任务出错：$e';
         session.messages.add(ChatMessage(
           role: 'assistant',
           content: [TextContent('⚠️ $e')],
           isSystemNotice: true,
         ));
-        await _storage.saveSession(session);
+        try {
+          await _storage.saveSession(session);
+        } catch (_) {}
       }
     } finally {
       if (identical(run.activeDirectMediaSignal, signal)) {
@@ -398,6 +549,8 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
       final isCurrentRun = runToken == run.runToken;
       if (isCurrentRun) {
         run.activeToolName = null;
+        run.activeTurnAgentMode = null;
+        run.activeRunAttemptId = null;
         run.cancelLongToolTimer();
         run.lastNotificationStatusKey = null;
         run.lastNotificationProgressAt = null;
@@ -405,10 +558,10 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
           run.status = AgentStatus.idle;
         }
         _safeNotify();
+        try {
+          await NativeBridge.stopAgentServiceForSession(session.id);
+        } catch (_) {}
       }
-      try {
-        await NativeBridge.stopAgentServiceForSession(session.id);
-      } catch (_) {}
       final willRunQueuedFollowUp = completedNormally &&
           !_disposed &&
           isCurrentRun &&
@@ -445,9 +598,18 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
     final session = sessionId != null
         ? _sessions.where((s) => s.id == sessionId).firstOrNull
         : currentSession;
-    if (session == null || isSessionRunning(session.id)) return;
+    if (session == null ||
+        isSessionRunning(session.id) ||
+        _concurrencyGuard.isReserved(session.id)) {
+      return;
+    }
     if (session.messages.isEmpty) return;
-    if (runningSessionCount >= _prefs.maxConcurrentAgents) {
+    final slotToken = _concurrencyGuard.tryReserve(
+      session.id,
+      maxConcurrent: _prefs.maxConcurrentAgents,
+      runningSessionIds: _runningSessionIds(),
+    );
+    if (slotToken == null) {
       final run = _runStateFor(session.id);
       run.status = AgentStatus.error;
       run.errorMessage =
@@ -455,22 +617,26 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
       _safeNotify();
       return;
     }
-    // Drop trailing assistant/tool messages back to the last user text turn.
-    while (session.messages.isNotEmpty) {
-      final last = session.messages.last;
-      final isUserText = last.role == 'user' &&
-          !last.content.any((c) => c is ToolResultContent);
-      if (isUserText) break;
-      session.messages.removeLast();
+    try {
+      // Drop trailing assistant/tool messages back to the last user text turn.
+      while (session.messages.isNotEmpty) {
+        final last = session.messages.last;
+        final isUserText = last.role == 'user' &&
+            !last.content.any((c) => c is ToolResultContent);
+        if (isUserText) break;
+        session.messages.removeLast();
+      }
+      if (session.messages.isEmpty) return;
+      if (session.messages.where((m) => m.role == 'user').length <= 1) {
+        session.codexThreadId = null;
+      }
+      session.updatedAt = DateTime.now();
+      await _storage.saveSession(session);
+      _safeNotify();
+      await _runAgentForSession(session);
+    } finally {
+      _concurrencyGuard.release(session.id, slotToken);
     }
-    if (session.messages.isEmpty) return;
-    if (session.messages.where((m) => m.role == 'user').length <= 1) {
-      session.codexThreadId = null;
-    }
-    session.updatedAt = DateTime.now();
-    await _storage.saveSession(session);
-    _safeNotify();
-    await _runAgentForSession(session);
   }
 
   /// Retries an errored or interrupted session from the sessions sidebar.
@@ -499,8 +665,17 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
 
     final partialText = run.streamingText;
     final partialReasoning = run.streamingReasoning;
+    final cancelledRunAttemptId = run.activeRunAttemptId;
+    final wasActive = run.isRunning ||
+        _concurrencyGuard.isReserved(targetId) ||
+        run.pendingApprovals.isNotEmpty;
 
     run.runToken++;
+    _concurrencyGuard.releaseSession(targetId);
+    if (wasActive) {
+      run.lastRunOutcome = SessionRunOutcome.cancelled;
+      run.lastRunOutcomeSummary = '任务已取消';
+    }
     run.cancelLongToolTimer();
     run.streamFlusher.cancel();
     run.activeAgent?.cancel();
@@ -511,12 +686,15 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
     run.activeCodexRunner = null;
     run.activeDirectMediaSignal?.cancel();
     run.activeDirectMediaSignal = null;
-    if (_browserService.isAwaitingHumanHandoff) {
-      _browserService.completeHumanHandoff(handedBack: false);
-    }
+    run.activeTurnAgentMode = null;
+    run.activeRunAttemptId = null;
+    _browserService.cancelHumanHandoff(
+      sessionId: targetId,
+      runId: cancelledRunAttemptId,
+    );
 
-    final pending = run.pendingApproval;
-    if (pending != null) {
+    while (run.pendingApprovals.isNotEmpty) {
+      final pending = run.pendingApprovals.removeFirst();
       if (pending.notificationShown &&
           pending.sessionId.isNotEmpty &&
           pending.approvalId.isNotEmpty) {
@@ -531,7 +709,6 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
         pending.completer.complete(false);
       }
     }
-    run.pendingApproval = null;
     final pendingTakeover = run.pendingPhoneTakeover;
     if (pendingTakeover != null) {
       unawaited(

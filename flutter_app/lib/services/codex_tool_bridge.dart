@@ -7,9 +7,12 @@ import 'dart:typed_data';
 import 'package:uuid/uuid.dart';
 
 import '../constants.dart';
+import '../models/chat_models.dart';
+import 'agent_service.dart';
 import 'llm_service.dart';
 import 'native_bridge.dart';
 import 'privacy_filter.dart';
+import 'tool_attempt_journal.dart';
 import 'tools/tool_policy.dart';
 import 'tools/tool_registry.dart';
 import 'tools/untrusted_data_policy.dart';
@@ -38,6 +41,7 @@ class CodexToolBridge {
     required Map<String, String> secretValues,
     required Set<String> excludedTools,
     required RunTaintSet taintSet,
+    ToolAttemptObserver? onToolAttemptUpdated,
   })  : _server = server,
         _tools = tools,
         _policy = policy,
@@ -45,7 +49,8 @@ class CodexToolBridge {
         _runAttemptId = runAttemptId,
         _secretValues = secretValues,
         _excludedTools = excludedTools,
-        _taintSet = taintSet {
+        _taintSet = taintSet,
+        _onToolAttemptUpdated = onToolAttemptUpdated {
     _listenSub = _server.listen(_handleRequest);
   }
 
@@ -76,6 +81,7 @@ class CodexToolBridge {
   final Map<String, String> _secretValues;
   final Set<String> _excludedTools;
   final RunTaintSet _taintSet;
+  final ToolAttemptObserver? _onToolAttemptUpdated;
   final Set<ToolCancellationSignal> _activeSignals = {};
   StreamSubscription<HttpRequest>? _listenSub;
   bool _closed = false;
@@ -95,6 +101,7 @@ class CodexToolBridge {
   int get toolCallCount => _toolCallCount;
   int? get lastStatusCode => _lastStatusCode;
   String? get lastRpcMethod => _lastRpcMethod;
+  AgentMode get agentMode => _policy.agentMode;
 
   /// Tool names currently visible and bridged to Codex CLI.
   List<String> get exposedToolNames => _visibleBridgedDefinitions()
@@ -114,6 +121,7 @@ class CodexToolBridge {
     String? userPromptText,
     Map<String, String> secretValues = const {},
     Set<String> excludedTools = defaultExcludedTools,
+    ToolAttemptObserver? onToolAttemptUpdated,
   }) async {
     final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     final token = _generateSecureHexToken(32);
@@ -133,6 +141,7 @@ class CodexToolBridge {
       secretValues: Map<String, String>.from(secretValues),
       excludedTools: Set<String>.from(excludedTools),
       taintSet: taintSet,
+      onToolAttemptUpdated: onToolAttemptUpdated,
     );
   }
 
@@ -433,10 +442,11 @@ class CodexToolBridge {
     }
 
     final opId = _uuid.v4();
+    final risk = _tools.riskFor(name);
     final approvalRequest = ToolApprovalRequest(
       toolName: name,
       arguments: arguments,
-      risk: _tools.riskFor(name),
+      risk: risk,
       operationId: opId,
       runAttemptId: _runAttemptId,
     );
@@ -452,13 +462,50 @@ class CodexToolBridge {
       return _mcpTextResult(policyDeny.message, isError: true);
     }
 
+    try {
+      await _emitAttempt(
+        opId: opId,
+        toolName: name,
+        risk: risk,
+        lifecycle: ToolAttemptLifecycle.approvalPending,
+        outcomeKnown: false,
+      );
+    } on ToolAttemptPersistenceException catch (e) {
+      return _mcpTextResult(
+        _redact('Unable to persist tool state before approval: ${e.cause}'),
+        isError: true,
+      );
+    }
+
     final approved = await _policy.approve(
       approvalRequest,
       isMutating: isMutating,
     );
     if (!approved) {
+      await _emitAttempt(
+        opId: opId,
+        toolName: name,
+        risk: risk,
+        lifecycle: ToolAttemptLifecycle.failed,
+        outcomeKnown: true,
+      );
       return _mcpTextResult(
         'User denied execution of `$name`.',
+        isError: true,
+      );
+    }
+
+    try {
+      await _emitAttempt(
+        opId: opId,
+        toolName: name,
+        risk: risk,
+        lifecycle: ToolAttemptLifecycle.started,
+        outcomeKnown: false,
+      );
+    } on ToolAttemptPersistenceException catch (e) {
+      return _mcpTextResult(
+        _redact('Unable to persist tool state before execution: ${e.cause}'),
         isError: true,
       );
     }
@@ -470,6 +517,7 @@ class CodexToolBridge {
         name,
         arguments,
         sessionId: _sessionId,
+        runAttemptId: _runAttemptId,
         operationId: opId,
         cancellationSignal: cancelSignal,
         runTaintSet: _taintSet,
@@ -484,10 +532,33 @@ class CodexToolBridge {
       }
       final isError = payload.metadata['status'] == 'error' ||
           text.startsWith('Error:');
+      await _emitAttempt(
+        opId: opId,
+        toolName: name,
+        risk: risk,
+        lifecycle: isError
+            ? ToolAttemptLifecycle.failed
+            : ToolAttemptLifecycle.completed,
+        outcomeKnown: true,
+      );
       return _mcpTextResult(text, isError: isError);
     } on ToolExecutionCancelledException {
+      await _emitAttempt(
+        opId: opId,
+        toolName: name,
+        risk: risk,
+        lifecycle: ToolAttemptLifecycle.failed,
+        outcomeKnown: true,
+      );
       return _mcpTextResult('Tool `$name` was cancelled.', isError: true);
     } catch (e) {
+      await _emitAttempt(
+        opId: opId,
+        toolName: name,
+        risk: risk,
+        lifecycle: ToolAttemptLifecycle.failed,
+        outcomeKnown: true,
+      );
       return _mcpTextResult(
         _redact('Tool `$name` failed: $e'),
         isError: true,
@@ -495,6 +566,26 @@ class CodexToolBridge {
     } finally {
       _activeSignals.remove(cancelSignal);
     }
+  }
+
+  Future<void> _emitAttempt({
+    required String opId,
+    required String toolName,
+    required ToolRisk risk,
+    required ToolAttemptLifecycle lifecycle,
+    required bool outcomeKnown,
+  }) async {
+    final observer = _onToolAttemptUpdated;
+    if (observer == null) return;
+    await observer(ToolAttemptUpdate(
+      runAttemptId: _runAttemptId ?? 'codex',
+      operationId: opId,
+      toolName: toolName,
+      risk: risk,
+      lifecycle: lifecycle,
+      timestamp: DateTime.now(),
+      executionOutcomeKnown: outcomeKnown,
+    ));
   }
 
   Map<String, dynamic> _mcpTextResult(String text, {required bool isError}) => {

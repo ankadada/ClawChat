@@ -2,83 +2,23 @@ part of 'chat_provider.dart';
 
 List<Map<String, dynamic>> _buildCrossEngineApiMessages(
   List<ChatMessage> messages,
-) {
-  final codexToolIds = <String>{};
-  final toolOutputs = <String, String>{};
-  for (final m in messages) {
-    if (m.isSystemNotice || m.hasAssistantError) continue;
-    for (final block in m.content) {
-      if (block is ToolUseContent && block.name.startsWith('codex_')) {
-        codexToolIds.add(block.id);
-      } else if (block is ToolResultContent) {
-        toolOutputs[block.toolUseId] = block.output;
-      }
-    }
-  }
-
-  if (codexToolIds.isEmpty) {
-    return messages
-        .where((m) => !m.isSystemNotice && !m.hasAssistantError)
-        .map((m) => m.toApiJson())
-        .where((m) =>
-            m['content'] != null &&
-            !(m['content'] is List && (m['content'] as List).isEmpty))
-        .toList();
-  }
-
-  final raw = <Map<String, dynamic>>[];
-  for (final m in messages) {
-    if (m.isSystemNotice || m.hasAssistantError) continue;
-    final convertedBlocks = <Map<String, dynamic>>[];
-    for (final block in m.content) {
-      if (block is ToolUseContent && codexToolIds.contains(block.id)) {
-        final out = (toolOutputs[block.id] ?? '').trim();
-        final clippedOut =
-            out.length > 600 ? '${out.substring(0, 600)}...' : out;
-        final summary = clippedOut.isEmpty
-            ? '[Codex ${block.name}: ${block.input}]'
-            : '[Codex ${block.name}: ${block.input} -> $clippedOut]';
-        convertedBlocks.add({'type': 'text', 'text': summary});
-      } else if (block is ToolResultContent &&
-          codexToolIds.contains(block.toolUseId)) {
-        // Already folded into the preceding assistant note.
-        continue;
-      } else {
-        convertedBlocks.add(block.toApiJson());
-      }
-    }
-    if (convertedBlocks.isEmpty) continue;
-    raw.add({'role': m.role, 'content': convertedBlocks});
-  }
-
-  // Merge consecutive messages of the same role so strict providers
-  // (Anthropic / DeepSeek) always receive valid alternating turns.
-  final merged = <Map<String, dynamic>>[];
-  for (final msg in raw) {
-    final role = msg['role'] as String;
-    final blocks = List<Map<String, dynamic>>.from(msg['content'] as List);
-    if (merged.isNotEmpty && merged.last['role'] == role) {
-      final prevBlocks =
-          List<Map<String, dynamic>>.from(merged.last['content'] as List);
-      prevBlocks.addAll(blocks);
-      merged[merged.length - 1] = {'role': role, 'content': prevBlocks};
-    } else {
-      merged.add({'role': role, 'content': blocks});
-    }
-  }
-  return merged;
-}
-
+) =>
+    buildCrossEngineApiMessagesHelper(messages);
 
 mixin _ChatProviderRunnerMixin on _ChatProviderBase {
   @override
-  Future<void> _runAgentForSession(ChatSession session) async {
+  Future<SessionRunOutcome> _runAgentForSession(ChatSession session) async {
     _followUpSuggestions.remove(session.id);
     final run = _runStateFor(session.id);
     final runToken = ++run.runToken;
     final runAttemptId = _uuid.v4();
+    final turnAgentMode = _prefs.agentMode;
     run.status = AgentStatus.thinking;
+    run.activeTurnAgentMode = turnAgentMode;
+    run.activeRunAttemptId = runAttemptId;
     run.errorMessage = null;
+    run.lastRunOutcome = null;
+    run.lastRunOutcomeSummary = null;
     run.streamingText = '';
     run.streamingReasoning = '';
     run.activeToolName = null;
@@ -86,23 +26,12 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
     run.lastNotificationStatusKey = null;
     run.lastNotificationProgressAt = null;
 
-    final now = DateTime.now();
-    session.inFlightAgentRun = AgentRunRecoveryMarker(
+    final journal = ToolAttemptJournal(
+      storage: _storage,
+      session: session,
       runAttemptId: runAttemptId,
-      startedAt: now,
-      updatedAt: now,
-      phase: AgentRunRecoveryPhase.modelPending,
+      isActiveRun: () => !_disposed && runToken == run.runToken,
     );
-    await _storage.saveSession(session);
-    _safeNotify();
-
-    // Start Android ForegroundService to keep streaming & tools alive in background.
-    try {
-      await NativeBridge.startAgentService(
-        sessionId: session.id,
-        sessionTitle: session.title,
-      );
-    } catch (_) {}
 
     final profile = _prefs.activeProfile;
     final formatStr = session.apiFormatOverride ?? profile.apiFormat;
@@ -151,7 +80,7 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
       deniedToolNames: _prefs.deniedToolNames,
       bashCommandDenyPatterns: _prefs.bashCommandDenyPatterns,
       bashCommandAllowPrefixes: _prefs.bashCommandAllowPrefixes,
-      agentMode: _prefs.agentMode,
+      agentMode: turnAgentMode,
     );
 
     final modelCandidates = isCodexCli
@@ -164,6 +93,17 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
     String? completedAssistantText;
 
     try {
+      await journal.persistInitialMarker();
+      _safeNotify();
+
+      // Start Android ForegroundService to keep streaming & tools alive in background.
+      try {
+        await NativeBridge.startAgentService(
+          sessionId: session.id,
+          sessionTitle: session.title,
+        );
+      } catch (_) {}
+
       for (var candidateIdx = 0;
           candidateIdx < modelCandidates.length;
           candidateIdx++) {
@@ -174,10 +114,35 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
 
         Stream<AgentEvent> eventStream;
         String? activeAssemblyId;
+        LlmService? attemptLlm;
+        AgentService? attemptAgent;
+        CodexCliRunner? attemptCodexRunner;
         if (isCodexCli) {
           final runner = _codexRunnerFactory != null
               ? _codexRunnerFactory()
-              : CodexCliRunner(mountStorage: _prefs.mountSharedStorage);
+              : CodexCliRunner(
+                  mountStorage: _prefs.mountSharedStorage,
+                  agentMode: turnAgentMode,
+                );
+          runner.agentMode = turnAgentMode;
+          if (turnAgentMode == AgentMode.plan &&
+              !runner.supportsReadOnlyPlanMode) {
+            run.errorMessage = CodexPlanModeGuard.unsupportedMessage;
+            run.status = AgentStatus.error;
+            hadError = true;
+            session.messages.add(ChatMessage(
+              role: 'assistant',
+              content: [TextContent('🔒 ${CodexPlanModeGuard.unsupportedMessage}')],
+              isSystemNotice: true,
+            ));
+            session.updatedAt = DateTime.now();
+            try {
+              await _storage.saveSession(session);
+            } catch (_) {}
+            _safeNotify();
+            break;
+          }
+          attemptCodexRunner = runner;
           run.activeCodexRunner = runner;
           final prompt = _buildCodexPrompt(session);
           try {
@@ -187,6 +152,7 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
               sessionId: session.id,
               runAttemptId: runAttemptId,
               userPromptText: prompt,
+              onToolAttemptUpdated: journal.recordLifecycleUpdate,
               secretValues: {
                 ..._prefs.envVars,
                 if (profile.apiKey.trim().isNotEmpty)
@@ -202,6 +168,7 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
             NativeBridge.logDiagnostic('bridge_start FAILED: $e', reset: true);
             debugPrint('Failed to start CodexToolBridge: $e');
           }
+          if (_disposed || runToken != run.runToken) break;
           eventStream = runner.run(
             prompt: prompt,
             model: activeModel,
@@ -212,6 +179,8 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
             threadId: session.codexThreadId,
             envVars: _prefs.envVars,
             toolBridge: codexBridge,
+            codexHomeGuest:
+                CodexHomeCoordinator.sessionCodexHomeGuest(session.id),
             onThreadId: (tid) {
               if (_disposed || runToken != run.runToken) return;
               session.codexThreadId = tid;
@@ -235,7 +204,10 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
             tools: tools,
             policy: policy,
             skillService: _skillService,
+            onToolAttemptUpdated: journal.recordLifecycleUpdate,
           );
+          attemptLlm = llm;
+          attemptAgent = agent;
           run.activeLlm = llm;
           run.activeAgent = agent;
 
@@ -249,7 +221,7 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
           final fullApiMessages = _buildCrossEngineApiMessages(session.messages);
           final toolDefs = tools.getToolDefinitions(
             sessionId: session.id,
-            agentMode: _prefs.agentMode,
+            agentMode: turnAgentMode,
             excludedToolNames: _prefs.deniedToolNames,
           );
           final toolDefMaps = toolDefs
@@ -339,10 +311,12 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
         final currentTurnReasoning = StringBuffer();
         final currentTurnToolUses = <ToolUseContent>[];
         final currentTurnToolResults = <ToolResultContent>[];
+        final completedTurnOpIds = <String>[];
         var producedOutputInAttempt = false;
         var shouldFallbackNext = false;
 
         Future<void> flushAssistantAndTools() async {
+          await journal.drainPendingPersists();
           if (currentTurnText.isNotEmpty ||
               currentTurnReasoning.isNotEmpty ||
               currentTurnToolUses.isNotEmpty) {
@@ -367,6 +341,10 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
               content: List<MessageContent>.from(currentTurnToolResults),
             ));
             currentTurnToolResults.clear();
+          }
+          if (completedTurnOpIds.isNotEmpty) {
+            journal.markAttemptsResultPersisted(completedTurnOpIds);
+            completedTurnOpIds.clear();
           }
           session.updatedAt = DateTime.now();
           await _storage.saveSession(session);
@@ -497,14 +475,13 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
                 name: event.toolName,
                 input: event.input,
               ));
-              final startTime =
-                  session.inFlightAgentRun?.startedAt ?? DateTime.now();
-              session.inFlightAgentRun = AgentRunRecoveryMarker(
-                runAttemptId: runAttemptId,
-                startedAt: startTime,
-                updatedAt: DateTime.now(),
-                phase: AgentRunRecoveryPhase.toolInFlight,
+              await journal.recordToolStartEvent(
+                operationId: event.operationId,
+                toolName: event.toolName,
+                risk: tools.riskFor(event.toolName),
+                alreadyExecuting: isCodexCli,
               );
+              if (_disposed || runToken != run.runToken) break;
               _pushAgentNotificationProgress(
                 session,
                 run: run,
@@ -542,6 +519,7 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
                     ToolResultTrust.trusted,
                 durationMs: durationMs,
               ));
+              completedTurnOpIds.add(event.operationId);
               run.activeToolName = null;
               _safeNotify();
             } else if (event is AgentIterationDone) {
@@ -699,9 +677,14 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
             _contextManager.discardCompletion(activeAssemblyId);
             activeAssemblyId = null;
           }
-          run.activeLlm?.dispose();
-          run.activeLlm = null;
-          run.activeAgent = null;
+          attemptLlm?.dispose();
+          if (runToken == run.runToken) {
+            if (identical(run.activeLlm, attemptLlm)) run.activeLlm = null;
+            if (identical(run.activeAgent, attemptAgent)) run.activeAgent = null;
+            if (identical(run.activeCodexRunner, attemptCodexRunner)) {
+              run.activeCodexRunner = null;
+            }
+          }
         }
 
         if (!shouldFallbackNext) {
@@ -709,27 +692,52 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
         }
       }
     } finally {
-      run.streamFlusher.cancel();
-      run.cancelLongToolTimer();
       final isCurrentRun = runToken == run.runToken;
+      final outcome = hadError
+          ? SessionRunOutcome.error
+          : (completedNormally
+              ? SessionRunOutcome.ok
+              : SessionRunOutcome.cancelled);
+
       if (isCurrentRun) {
-        session.inFlightAgentRun = null;
-        await _storage.saveSession(session);
+        run.streamFlusher.cancel();
+        run.cancelLongToolTimer();
         run.activeAgent = null;
         run.activeLlm = null;
         run.activeCodexRunner = null;
+        run.activeTurnAgentMode = null;
+        run.activeRunAttemptId = null;
         run.lastNotificationStatusKey = null;
         run.lastNotificationProgressAt = null;
+        run.lastRunOutcome = outcome;
+        run.lastRunOutcomeSummary = hadError ? run.errorMessage : null;
         if (run.status != AgentStatus.error) {
           run.status = AgentStatus.idle;
         }
+        if (run.phoneAutomationOverlayActive) {
+          run.phoneAutomationOverlayActive = false;
+          _updatePhoneAutomationOverlay(session.id, visible: false);
+        }
         _safeNotify();
+        try {
+          await journal.drainPendingPersists();
+          if (runToken == run.runToken) {
+            session.inFlightAgentRun = null;
+            await _storage.saveSession(session);
+          }
+        } catch (_) {}
+        try {
+          if (runToken == run.runToken) {
+            await NativeBridge.stopAgentServiceForSession(session.id);
+          }
+        } catch (_) {}
       }
       try {
-        await NativeBridge.stopAgentServiceForSession(session.id);
+        await codexBridge?.close();
       } catch (_) {}
-      await codexBridge?.close();
-      await tools.dispose();
+      try {
+        await tools.dispose();
+      } catch (_) {}
 
       final willRunQueuedFollowUp = completedNormally &&
           !_disposed &&
@@ -763,11 +771,6 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
           unawaited(speakAssistantText(spokenText));
         }
       }
-
-      if (run.phoneAutomationOverlayActive) {
-        run.phoneAutomationOverlayActive = false;
-        _updatePhoneAutomationOverlay(session.id, visible: false);
-      }
       if (!willRunQueuedFollowUp &&
           !_disposed &&
           isCurrentRun &&
@@ -794,44 +797,14 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
         }
       }
     }
+    return hadError
+        ? SessionRunOutcome.error
+        : (completedNormally
+            ? SessionRunOutcome.ok
+            : SessionRunOutcome.cancelled);
   }
 
-  /// Builds API messages safe for switching mid-session between Codex CLI and
-  /// direct HTTP providers (DeepSeek / OpenAI / Anthropic).
-  ///
-  /// Codex-only synthetic tool calls (`codex_*`) are not declared in standard
-  /// provider tool schemas and can trigger HTTP 400 errors on strict gateways;
-  /// here they are folded into compact assistant text notes while preserving
-  /// the original UI tool cards intact in [ChatSession.messages].
-  String _buildCodexPrompt(ChatSession session) {
-    final textMessages = session.messages
-        .where((m) =>
-            !m.isSystemNotice &&
-            !m.hasAssistantError &&
-            m.textContent.trim().isNotEmpty)
-        .toList();
-    if (textMessages.isEmpty) return '';
-    final latest = textMessages.last.textContent.trim();
-    // When resuming an existing Codex thread, or on the very first turn, pass
-    // the latest user prompt directly without duplicating history.
-    if (session.codexThreadId != null || textMessages.length <= 1) {
-      return latest;
-    }
-    // Switching from another model into Codex CLI mid-session: include recent
-    // turns as compact context so the new Codex thread has continuity.
-    final prior = textMessages.sublist(0, textMessages.length - 1);
-    final recent =
-        prior.length > 8 ? prior.sublist(prior.length - 8) : prior;
-    final buf = StringBuffer('[Previous conversation context]\n');
-    for (final m in recent) {
-      final role = m.role == 'user' ? 'User' : 'Assistant';
-      buf.writeln('$role: ${m.textContent.trim()}');
-    }
-    buf
-      ..writeln()
-      ..writeln('[Current user request]')
-      ..write(latest);
-    return buf.toString();
-  }
+  String _buildCodexPrompt(ChatSession session) =>
+      buildCodexPromptHelper(session);
 
 }
