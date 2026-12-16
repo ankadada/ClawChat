@@ -7,6 +7,7 @@ import '../../services/native_bridge.dart';
 import '../../services/preferences_service.dart';
 import '../../services/tools/tool_policy.dart';
 import '../../widgets/smooth_page_transitions.dart';
+import 'notification_diagnostics_sheet.dart';
 import 'settings_shared_widgets.dart';
 
 // ── Level 2: Permissions, Tool Approval & Background Keep-Alive ──────────────
@@ -143,13 +144,8 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
     }
   }
 
-  Future<void> _handleNotificationSettingsTap() async {
-    final openChannel = _notificationStatus?.canNotify == true;
-    try {
-      await NativeBridge.openNotificationSettings(
-        openCompletionChannel: openChannel,
-      );
-    } catch (_) {}
+  Future<void> _handleNotificationDiagnosticsTap() async {
+    await showNotificationDiagnosticsSheet(context);
     await _refreshNotificationStatus();
   }
 
@@ -564,49 +560,9 @@ class _PermissionsSettingsScreenState extends State<PermissionsSettingsScreen>
                       onChanged: provider.setNotifyOnComplete,
                     ),
                     const Divider(),
-                    ListTile(
-                      key: const ValueKey('settings-notification-status-entry'),
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 16,
-                        vertical: 4,
-                      ),
-                      leading: Icon(
-                        _notificationStatus == null
-                            ? Icons.notifications_outlined
-                            : (_notificationStatus!.hasBannerAlert
-                                ? Icons.mark_chat_read_outlined
-                                : Icons.notifications_off_outlined),
-                        size: 20,
-                        color: _notificationStatus == null
-                            ? null
-                            : (_notificationStatus!.hasBannerAlert
-                                ? AppColors.statusGreen
-                                : AppColors.statusAmber),
-                      ),
-                      title: const Text('系统通知与横幅通道'),
-                      subtitle: Text(
-                        _notificationStatus == null
-                            ? '检查系统通知权限与「ClawChat Agent」横幅提醒通道'
-                            : (!_notificationStatus!.granted ||
-                                    !_notificationStatus!.notificationsEnabled
-                                ? '系统通知未授权，后台完成将无法弹窗 · 点此一键开启'
-                                : (!_notificationStatus!.completionChannelEnabled
-                                    ? '「ClawChat Agent」完成通知通道已关闭 · 点此开启'
-                                    : (!_notificationStatus!.completionChannelHigh
-                                        ? '完成通道未开启横幅/提醒（部分 ROM 默认折叠）· 点此调整'
-                                        : '系统通知与高优横幅已就绪 · 点此管理通道'))),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      trailing: Icon(
-                        _notificationStatus?.hasBannerAlert == true
-                            ? Icons.check_circle_outline_rounded
-                            : Icons.chevron_right_rounded,
-                        color: _notificationStatus?.hasBannerAlert == true
-                            ? AppColors.statusGreen
-                            : null,
-                      ),
-                      onTap: _handleNotificationSettingsTap,
+                    NotificationStatusSummaryTile(
+                      status: _notificationStatus,
+                      onTap: _handleNotificationDiagnosticsTap,
                     ),
                     const Divider(),
                     ListTile(

@@ -167,6 +167,57 @@ internal fun MainActivity.handleNotificationScheduleMethod(
                 result.success(false)
             }
         }
+        "getNotificationDiagnostics" -> {
+            result.success(LiveUpdateNotifier.inspectDiagnostics(applicationContext))
+        }
+        "sendTestNotification" -> {
+            val channelKey = call.argument<String>("channelKey") ?: "completion"
+            result.success(LiveUpdateNotifier.sendTestNotification(applicationContext, channelKey))
+        }
+        "openNotificationChannelSettings" -> {
+            val channelId = call.argument<String>("channelId")
+                ?.takeIf { it.isNotBlank() }
+                ?: MainActivity.AGENT_COMPLETE_CHANNEL_ID
+            try {
+                val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    Intent(Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS).apply {
+                        putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        putExtra(Settings.EXTRA_CHANNEL_ID, channelId)
+                    }
+                } else {
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                        data = Uri.parse("package:$packageName")
+                    }
+                }
+                startActivity(intent)
+                result.success(true)
+            } catch (_: Exception) {
+                try {
+                    startActivity(
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.parse("package:$packageName")
+                        }
+                    )
+                    result.success(true)
+                } catch (e: Exception) {
+                    result.error("CHANNEL_SETTINGS_ERROR", e.message, null)
+                }
+            }
+        }
+        "getHapticCapabilities" -> {
+            result.success(HapticFeedbackEngine.getCapabilities(applicationContext).toMap())
+        }
+        "performHaptic" -> {
+            val pattern = call.argument<String>("pattern")
+            result.success(HapticFeedbackEngine.perform(applicationContext, pattern))
+        }
+        "getDevicePerformanceStatus" -> {
+            result.success(DevicePerformanceHelper.getStatus(this))
+        }
+        "setRefreshRateMode" -> {
+            val mode = call.argument<String>("mode")
+            result.success(DevicePerformanceHelper.setRefreshRateMode(this, mode))
+        }
         else -> return false
     }
     return true

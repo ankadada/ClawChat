@@ -20,17 +20,17 @@ internal data class NotificationChannelSpec(
         const val STATUS_ID = "clawchat_status_v2"
         const val APPROVAL_ID = "clawchat_approval_v1"
         const val COMPLETION_ID = "clawchat_agent_complete_v2"
+        const val FAILURE_ID = "clawchat_agent_failure_v1"
     }
 }
 
 /**
  * Channel classification (§5 AND-4): progress/status notifications stay silent,
  * while anything that waits on the user (tool approval, background task review,
- * finished reply) uses an alerting channel.
+ * finished reply, or task failure) uses a dedicated alerting channel.
  *
- * Approval prompts previously shared the low-importance status channel, so the
- * device could stay silent while an agent was blocked on a decision. The
- * separation below is the fix and is unit-tested with plain JVM assertions.
+ * Completion and failure alerts use distinct channels so users can tune failure
+ * alerts independently and a failed turn never duplicates the completion chime.
  */
 internal object NotificationChannelCatalog {
     val status = NotificationChannelSpec(
@@ -54,6 +54,13 @@ internal object NotificationChannelCatalog {
         importance = NotificationManager.IMPORTANCE_HIGH,
     )
 
+    val failure = NotificationChannelSpec(
+        id = NotificationChannelSpec.FAILURE_ID,
+        name = "ClawChat 任务异常",
+        description = "AI 任务出错或异常中断提醒",
+        importance = NotificationManager.IMPORTANCE_HIGH,
+    )
+
     /** Legacy channel kept so already-posted notifications stay updatable. */
     val legacyMain = NotificationChannelSpec(
         id = NotificationChannelSpec.LEGACY_MAIN_ID,
@@ -63,7 +70,11 @@ internal object NotificationChannelCatalog {
     )
 
     val specs: List<NotificationChannelSpec> =
-        listOf(status, approval, completion, legacyMain)
+        listOf(status, approval, completion, failure, legacyMain)
+
+    /** Primary user-facing channels shown in notification diagnostics. */
+    val diagnosticSpecs: List<NotificationChannelSpec> =
+        listOf(status, approval, completion, failure)
 
     /** Channel for a session/task notification that may be blocked on a user. */
     fun forSession(needsUserAction: Boolean): NotificationChannelSpec =
@@ -71,4 +82,15 @@ internal object NotificationChannelCatalog {
 
     fun forBackgroundTask(needsReview: Boolean): NotificationChannelSpec =
         if (needsReview) approval else status
+
+    /** Splits completion vs failure alerts into separate channels. */
+    fun forResult(isError: Boolean): NotificationChannelSpec =
+        if (isError) failure else completion
+
+    fun byKey(key: String?): NotificationChannelSpec = when (key?.lowercase()) {
+        "status" -> status
+        "approval" -> approval
+        "failure", "error" -> failure
+        else -> completion
+    }
 }
