@@ -14,6 +14,7 @@ import '../services/browser_service.dart';
 import '../services/chat_export_service.dart';
 import '../services/codex_cli_service.dart';
 import '../services/file_attachment_service.dart';
+import '../services/haptics_service.dart';
 import '../services/llm_service.dart';
 import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
@@ -33,6 +34,8 @@ import 'terminal_screen.dart';
 import 'workspace_browser_screen.dart';
 
 /// Minimalist pocket-agent Chat screen inspired by OpenMinis.
+import '../widgets/chat/composer_context_ring.dart';
+import '../widgets/chat/fullscreen_composer_sheet.dart';
 import '../widgets/chat/phone_takeover_banner.dart';
 import '../widgets/chat/tool_approval_banner.dart';
 
@@ -73,6 +76,10 @@ class _ChatScreenState extends State<ChatScreen> {
   String? _loadedDraftSessionId;
   int _loadedDraftRevision = -1;
   bool _syncingInputController = false;
+  Timer? _draftSaveDebounce;
+  String? _pendingDraftSessionId;
+  String? _pendingDraftText;
+  void Function(String sessionId, String text)? _pendingDraftSaver;
   bool _recordingVoice = false;
   bool _transcribingVoice = false;
   bool _listeningSystemSpeech = false;
@@ -132,6 +139,7 @@ class _ChatScreenState extends State<ChatScreen> {
 
   @override
   void dispose() {
+    _flushPendingDraftSave();
     _inputController.removeListener(_onInputChanged);
     _inputFocus.removeListener(_onInputChanged);
     final activeVoiceOp = _voiceOperationId;

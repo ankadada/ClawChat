@@ -339,81 +339,60 @@ class AgentTaskService : Service() {
             instance?.clearToolApproval(sessionId, approvalId)
         }
 
+        @Suppress("DEPRECATION")
         fun showCompletionNotification(
             context: Context,
             sessionId: String,
             sessionTitle: String,
-            summary: String
+            summary: String,
         ) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(
-                    context,
-                    Manifest.permission.POST_NOTIFICATIONS
-                ) != PackageManager.PERMISSION_GRANTED
-            ) {
-                return
-            }
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) return
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
             val launchIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
                 putExtra("navigateToSession", sessionId)
             }
+            val notifId = completionNotificationIdFor(sessionId)
             val pendingIntent = PendingIntent.getActivity(
-                context,
-                completionNotificationIdFor(sessionId),
-                launchIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                context, notifId, launchIntent, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
             val text = summary.ifBlank { "点击查看回复" }
-            val isError = text.startsWith("任务出错")
+            val isError = LiveUpdateNotifier.isErrorSummary(text)
+            val channelId = if (isError) NotificationChannelSpec.FAILURE_ID else MainActivity.AGENT_COMPLETE_CHANNEL_ID
             val titleSuffix = if (isError) "任务出错" else if (sessionId == "__clawchat_app_update__") "下载完成" else "回复已完成"
-            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                Notification.Builder(context, MainActivity.AGENT_COMPLETE_CHANNEL_ID)
-            } else {
-                @Suppress("DEPRECATION")
-                Notification.Builder(context)
-            }
-            val notification = builder
-                .setSmallIcon(R.mipmap.ic_launcher)
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(context, channelId)
+            else Notification.Builder(context)
+            val publicCopy = if (isError) NotificationPrivacy.sessionStatus("error") else NotificationPrivacy.completion()
+            builder.setSmallIcon(R.mipmap.ic_launcher)
                 .setContentTitle("${sessionTitle.ifBlank { "ClawChat" }} · $titleSuffix")
-                .setContentText(text)
-                .setStyle(Notification.BigTextStyle().bigText(text))
-                .setContentIntent(pendingIntent)
-                .setAutoCancel(true)
-                .setPriority(Notification.PRIORITY_HIGH)
-                .setDefaults(Notification.DEFAULT_ALL)
+                .setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
+                .setContentIntent(pendingIntent).setAutoCancel(true)
+                .setPriority(Notification.PRIORITY_HIGH).setDefaults(Notification.DEFAULT_ALL)
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
-                .setPublicVersion(
-                    buildPublicNotification(
-                        context,
-                        MainActivity.AGENT_COMPLETE_CHANNEL_ID,
-                        NotificationPrivacy.completion()
-                    )
-                )
-                .build()
-            manager.notify(completionNotificationIdFor(sessionId), notification)
+                .setPublicVersion(buildPublicNotification(context, channelId, publicCopy))
+            LiveUpdateNotifier.decorateResultBuilder(
+                context, builder, LiveUpdatePayload(sessionId, sessionTitle, if (isError) "error" else "complete", text)
+            )
+            manager.notify(notifId, builder.build())
+            instance?.holdTerminalLiveUpdate(sessionId, isError)
         }
 
         private fun startServiceCompat(context: Context, intent: Intent) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
-            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) context.startForegroundService(intent)
+            else context.startService(intent)
         }
 
         internal fun requestStopFromNotification(sessionId: String?) {
             callbackOwnership.current?.value?.invokeMethod(
-                "onAgentStopRequested",
-                sessionId?.let { mapOf("sessionId" to it) }
+                "onAgentStopRequested", sessionId?.let { mapOf("sessionId" to it) }
             )
         }
 
-        private fun notificationIdFor(sessionId: String): Int =
-            AgentNotificationIds.session(sessionId)
-
-        private fun completionNotificationIdFor(sessionId: String): Int =
-            AgentNotificationIds.completion(sessionId)
+        private fun notificationIdFor(sessionId: String): Int = AgentNotificationIds.session(sessionId)
+        private fun completionNotificationIdFor(sessionId: String): Int = AgentNotificationIds.completion(sessionId)
     }
 
     private data class AgentSessionNotification(
@@ -453,7 +432,10 @@ class AgentTaskService : Service() {
     }
     private val renewWakeLock = object : Runnable {
         override fun run() {
-            if (!isRunning) return
+            if (!isRunning || !hasWakeLockJustification()) {
+                releaseWakeLock()
+                return
+            }
             acquireWakeLock()
         }
     }
@@ -551,7 +533,11 @@ class AgentTaskService : Service() {
                 manager.notify(state.notificationId, buildNotification(state))
             }
             isRunning = hasActiveForegroundLeases()
-            acquireWakeLock()
+            if (hasWakeLockJustification()) {
+                acquireWakeLock()
+            } else {
+                releaseWakeLock()
+            }
             val commandReady = commandOperationId == null ||
                 (wakeLock?.isHeld == true &&
                     canShowApprovalNotification(this) &&
@@ -605,6 +591,7 @@ class AgentTaskService : Service() {
             emptyList()
         }
         clearAllSessionNotifications()
+        LiveUpdateNotifier.clearAllHolds()
         isRunning = false
         instance = null
         mainHandler.removeCallbacksAndMessages(null)
@@ -835,6 +822,7 @@ class AgentTaskService : Service() {
         toolName: String?
     ): AgentSessionNotification {
         val normalizedSessionId = sessionId.ifBlank { "default" }
+        LiveUpdateNotifier.cancelPendingHold(normalizedSessionId)
         val state = activeSessions.getOrPut(normalizedSessionId) {
             AgentSessionNotification(
                 sessionId = normalizedSessionId,
@@ -999,6 +987,10 @@ class AgentTaskService : Service() {
                 .addAction(R.mipmap.ic_launcher, "允许一次", approvePendingIntent)
                 .addAction(R.mipmap.ic_launcher, "停止", stopPendingIntent)
         }
+        val payload = LiveUpdatePayload(
+            state.sessionId, state.sessionTitle, state.status, preview, state.toolName, approval != null
+        )
+        LiveUpdateNotifier.decorateSessionBuilder(this, builder, payload)
         return builder.build()
     }
 
@@ -1013,30 +1005,13 @@ class AgentTaskService : Service() {
         val title = "${activeCount} 个机器任务运行中"
         val text = "${activeSessions.size} 个会话任务"
         val summaryChannel = NotificationChannelCatalog.status.id
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, summaryChannel)
-        } else {
-            Notification.Builder(this)
-        }
-        val notification = builder
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(text))
-            .setGroup(AGENT_GROUP_KEY)
-            .setGroupSummary(true)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setCategory(Notification.CATEGORY_SERVICE)
-            .setPriority(Notification.PRIORITY_LOW)
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) Notification.Builder(this, summaryChannel) else Notification.Builder(this)
+        val notification = builder.setSmallIcon(R.mipmap.ic_launcher).setContentTitle(title)
+            .setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
+            .setGroup(AGENT_GROUP_KEY).setGroupSummary(true).setOngoing(true).setOnlyAlertOnce(true)
+            .setCategory(Notification.CATEGORY_SERVICE).setPriority(Notification.PRIORITY_LOW)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setPublicVersion(
-                buildPublicNotification(
-                    this,
-                    summaryChannel,
-                    NotificationPrivacy.summary(activeCount)
-                )
-            )
+            .setPublicVersion(buildPublicNotification(this, summaryChannel, NotificationPrivacy.summary(activeCount)))
             .build()
         manager.notify(SUMMARY_NOTIFICATION_ID, notification)
     }
@@ -1122,6 +1097,7 @@ class AgentTaskService : Service() {
             retiredBaseSessions.add(sessionId)
             return
         }
+        LiveUpdateNotifier.cancelPendingHold(sessionId)
         val state = activeSessions.remove(sessionId) ?: return
         state.approval?.let { cancelApprovalPendingIntents(it) }
         pendingNotificationSessionIds.remove(sessionId)
@@ -1164,17 +1140,39 @@ class AgentTaskService : Service() {
         isRunning = false
     }
 
+    private fun holdTerminalLiveUpdate(sessionId: String, isError: Boolean) {
+        val state = activeSessions[sessionId] ?: return
+        state.status = if (isError) "error" else "complete"
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(state.notificationId, buildNotification(state))
+        LiveUpdateNotifier.transitionToTerminalWithHold(sessionId, isError) {
+            if (activeSessions[sessionId]?.status == state.status) {
+                removeSessionNotification(sessionId)
+            }
+        }
+    }
+
+    private fun hasWakeLockJustification(): Boolean =
+        hasActiveForegroundLeases() ||
+            commandContinuations.hasPendingRetirement(CommandContinuationOwner.AGENT_BASH)
+
     private fun acquireWakeLock(
         timeoutMs: Long = WAKE_LOCK_TIMEOUT_MS,
         scheduleRenewal: Boolean = true,
     ) {
+        if (!hasWakeLockJustification()) {
+            releaseWakeLock()
+            return
+        }
         releaseWakeLock()
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = powerManager.newWakeLock(
             PowerManager.PARTIAL_WAKE_LOCK,
             "ClawChat::AgentTaskWakeLock"
-        )
-        wakeLock?.acquire(timeoutMs)
+        ).apply {
+            setReferenceCounted(false)
+            acquire(timeoutMs)
+        }
         wakeLockHandler.removeCallbacks(renewWakeLock)
         if (isRunning && scheduleRenewal) {
             wakeLockHandler.postDelayed(renewWakeLock, WAKE_LOCK_RENEWAL_MS)
@@ -1182,13 +1180,10 @@ class AgentTaskService : Service() {
     }
 
     private fun releaseWakeLock() {
+        wakeLockHandler.removeCallbacks(renewWakeLock)
         wakeLock?.let {
             if (it.isHeld) {
-                try {
-                    it.release()
-                } catch (e: Exception) {
-                    Log.w("ClawChat", "AgentTask wake lock release failed", e)
-                }
+                runCatching { it.release() }.onFailure { e -> Log.w("ClawChat", "AgentTask wake lock release failed", e) }
             }
         }
         wakeLock = null

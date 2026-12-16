@@ -1,16 +1,82 @@
 part of '../../screens/chat_screen.dart';
 
 extension _ChatComposerBar on _ChatScreenState {
+  static const Duration _draftSaveDebounceDuration =
+      Duration(milliseconds: 300);
+
+  void _scheduleDebouncedDraftSave(
+    ChatProvider provider,
+    String sessionId,
+    String text,
+  ) {
+    if (_pendingDraftSessionId != null && _pendingDraftSessionId != sessionId) {
+      _flushPendingDraftSave();
+    }
+    _pendingDraftSessionId = sessionId;
+    _pendingDraftText = text;
+    _pendingDraftSaver = provider.saveDraft;
+    _draftSaveDebounce?.cancel();
+    _draftSaveDebounce = Timer(_draftSaveDebounceDuration, () {
+      _flushPendingDraftSave();
+    });
+  }
+
+  void _flushPendingDraftSave() {
+    _draftSaveDebounce?.cancel();
+    _draftSaveDebounce = null;
+    final sid = _pendingDraftSessionId;
+    final text = _pendingDraftText;
+    final saver = _pendingDraftSaver;
+    _pendingDraftSessionId = null;
+    _pendingDraftText = null;
+    _pendingDraftSaver = null;
+    if (sid != null && text != null && saver != null) {
+      saver(sid, text);
+    }
+  }
+
+  Future<void> _openFullscreenComposer(
+    BuildContext context,
+    ChatProvider provider,
+    double contextUsageRatio,
+  ) async {
+    unawaited(HapticsService.instance.tap());
+    final shouldSend = await showFullscreenComposerSheet(
+      context: context,
+      controller: _inputController,
+      contextUsageRatio: contextUsageRatio,
+      isRunning: provider.isRunning,
+      onChanged: (value) {
+        final sid = provider.currentSessionId;
+        if (sid != null) {
+          _scheduleDebouncedDraftSave(provider, sid, value);
+        }
+      },
+    );
+    _flushPendingDraftSave();
+    if (shouldSend && mounted) {
+      unawaited(HapticsService.instance.tap());
+      await _send(provider);
+    }
+  }
+
   Widget _buildComposer(
     BuildContext context,
     ChatProvider provider,
     ColorScheme cs,
   ) {
+    final currentSid = provider.currentSessionId;
+    if (_pendingDraftSessionId != null && _pendingDraftSessionId != currentSid) {
+      _flushPendingDraftSave();
+    }
     final attachments = provider.pendingAttachments;
     final queuedText = provider.currentQueuedMessage;
     final currentText = _inputController.text;
     final trimmedInput = currentText.trim();
     final hasMessages = provider.currentSession?.messages.isNotEmpty == true;
+    final contextUsageRatio =
+        provider.estimateContextBreakdown().budgetUsageRatio;
+    final isWideScreen = MediaQuery.sizeOf(context).width >= 600;
     final suggestions = provider.currentFollowUpSuggestions;
     final showSuggestions = !provider.isRunning &&
         suggestions.isNotEmpty &&
@@ -43,7 +109,12 @@ extension _ChatComposerBar on _ChatScreenState {
     return SafeArea(
       top: false,
       child: Container(
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+        padding: EdgeInsets.fromLTRB(
+          isWideScreen ? 20 : 12,
+          8,
+          isWideScreen ? 20 : 12,
+          10,
+        ),
         decoration: BoxDecoration(
           color: cs.surfaceContainerLowest,
           border: Border(
@@ -52,7 +123,13 @@ extension _ChatComposerBar on _ChatScreenState {
             ),
           ),
         ),
-        child: Column(
+        child: Center(
+          widthFactor: 1.0,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxWidth: isWideScreen ? 840 : double.infinity,
+            ),
+            child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
@@ -237,9 +314,12 @@ extension _ChatComposerBar on _ChatScreenState {
                         child: InkWell(
                           key: const ValueKey('composer-agent-mode-toggle'),
                           borderRadius: BorderRadius.circular(999),
-                          onTap: () => provider.setAgentMode(
-                            isPlan ? AgentMode.action : AgentMode.plan,
-                          ),
+                          onTap: () {
+                            unawaited(HapticsService.instance.tap());
+                            provider.setAgentMode(
+                              isPlan ? AgentMode.action : AgentMode.plan,
+                            );
+                          },
                           child: Container(
                             padding: const EdgeInsets.symmetric(
                               horizontal: 9,
@@ -308,29 +388,46 @@ extension _ChatComposerBar on _ChatScreenState {
                     ? CrossAxisAlignment.end
                     : CrossAxisAlignment.center,
                 children: [
-                  SizedBox(
-                    width: 38,
-                    height: 38,
-                    child: Material(
-                      color: innerBtnBg,
-                      shape: const CircleBorder(),
-                      clipBehavior: Clip.antiAlias,
-                      child: IconButton(
-                        key: const ValueKey('composer-attach-button'),
-                        tooltip: '添加附件',
-                        padding: EdgeInsets.zero,
-                        constraints:
-                            const BoxConstraints.tightFor(width: 38, height: 38),
-                        icon: Icon(
-                          Icons.add_rounded,
-                          size: 20,
-                          color: provider.isRunning
-                              ? cs.onSurface.withValues(alpha: 0.35)
-                              : cs.onSurfaceVariant,
+                  GestureDetector(
+                    key: const ValueKey('composer-attach-longpress-target'),
+                    behavior: HitTestBehavior.translucent,
+                    onLongPress: () => _openFullscreenComposer(
+                      context,
+                      provider,
+                      contextUsageRatio,
+                    ),
+                    child: ComposerContextRing(
+                      key: const ValueKey('composer-context-ring'),
+                      usageRatio: contextUsageRatio,
+                      size: 38,
+                      strokeWidth: 2.5,
+                      child: SizedBox(
+                        width: 38,
+                        height: 38,
+                        child: Material(
+                          color: innerBtnBg,
+                          shape: const CircleBorder(),
+                          clipBehavior: Clip.antiAlias,
+                          child: IconButton(
+                            key: const ValueKey('composer-attach-button'),
+                            tooltip: '添加附件（长按全屏编辑）',
+                            padding: EdgeInsets.zero,
+                            constraints: const BoxConstraints.tightFor(
+                              width: 38,
+                              height: 38,
+                            ),
+                            icon: Icon(
+                              Icons.add_rounded,
+                              size: 20,
+                              color: provider.isRunning
+                                  ? cs.onSurface.withValues(alpha: 0.35)
+                                  : cs.onSurfaceVariant,
+                            ),
+                            onPressed: provider.isRunning
+                                ? null
+                                : () => _pickAttachment(provider),
+                          ),
                         ),
-                        onPressed: provider.isRunning
-                            ? null
-                            : () => _pickAttachment(provider),
                       ),
                     ),
                   ),
@@ -340,7 +437,7 @@ extension _ChatComposerBar on _ChatScreenState {
                         controller: _inputController,
                         focusNode: _inputFocus,
                         minLines: 1,
-                        maxLines: 5,
+                        maxLines: isWideScreen ? 8 : 5,
                         textAlignVertical: TextAlignVertical.center,
                         textInputAction: TextInputAction.newline,
                         strutStyle: const StrutStyle(
@@ -356,7 +453,7 @@ extension _ChatComposerBar on _ChatScreenState {
                         onChanged: (value) {
                           final sid = provider.currentSessionId;
                           if (sid != null) {
-                            provider.saveDraft(sid, value);
+                            _scheduleDebouncedDraftSave(provider, sid, value);
                           }
                         },
                         decoration: InputDecoration(
@@ -389,6 +486,30 @@ extension _ChatComposerBar on _ChatScreenState {
                       ),
                     ),
                   ),
+                  if (isMultiLine && isWideScreen) ...[
+                    SizedBox(
+                      width: 34,
+                      height: 38,
+                      child: IconButton(
+                        key: const ValueKey('composer-expand-fullscreen-button'),
+                        tooltip: '全屏编辑',
+                        padding: EdgeInsets.zero,
+                        constraints:
+                            const BoxConstraints.tightFor(width: 34, height: 38),
+                        icon: Icon(
+                          Icons.open_in_full_rounded,
+                          size: 16,
+                          color: cs.onSurfaceVariant,
+                        ),
+                        onPressed: () => _openFullscreenComposer(
+                          context,
+                          provider,
+                          contextUsageRatio,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 2),
+                  ],
                   if (provider.isRunning && trimmedInput.isNotEmpty) ...[
                     SizedBox(
                       width: 38,
@@ -400,7 +521,11 @@ extension _ChatComposerBar on _ChatScreenState {
                         constraints:
                             const BoxConstraints.tightFor(width: 38, height: 38),
                         icon: const Icon(Icons.schedule_send_rounded, size: 18),
-                        onPressed: () => _send(provider),
+                        onPressed: () {
+                          _flushPendingDraftSave();
+                          unawaited(HapticsService.instance.tap());
+                          _send(provider);
+                        },
                       ),
                     ),
                     const SizedBox(width: 4),
@@ -475,7 +600,11 @@ extension _ChatComposerBar on _ChatScreenState {
                         constraints:
                             const BoxConstraints.tightFor(width: 38, height: 38),
                         icon: const Icon(Icons.arrow_upward_rounded, size: 20),
-                        onPressed: () => _send(provider),
+                        onPressed: () {
+                          _flushPendingDraftSave();
+                          unawaited(HapticsService.instance.tap());
+                          _send(provider);
+                        },
                       ),
                     )
                   else
@@ -508,6 +637,8 @@ extension _ChatComposerBar on _ChatScreenState {
             ),
           ],
         ),
+      ),
+    ),
       ),
     );
   }

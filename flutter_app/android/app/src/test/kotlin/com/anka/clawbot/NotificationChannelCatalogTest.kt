@@ -22,8 +22,8 @@ class NotificationChannelCatalogTest {
     }
 
     @Test
-    fun approvalAndCompletionChannelsAlert() {
-        // An agent blocked on approval must not sit on a silent channel.
+    fun approvalCompletionAndFailureChannelsAlert() {
+        // An agent blocked on approval or alerting on completion/failure must not sit on a silent channel.
         assertTrue(
             NotificationChannelCatalog.approval.importance >=
                 NotificationManager.IMPORTANCE_HIGH,
@@ -32,9 +32,43 @@ class NotificationChannelCatalogTest {
             NotificationChannelCatalog.completion.importance >=
                 NotificationManager.IMPORTANCE_HIGH,
         )
+        assertTrue(
+            NotificationChannelCatalog.failure.importance >=
+                NotificationManager.IMPORTANCE_HIGH,
+        )
+        assertEquals(
+            "clawchat_agent_failure_v1",
+            NotificationChannelCatalog.failure.id,
+        )
         assertNotEquals(
             NotificationChannelCatalog.status.id,
             NotificationChannelCatalog.approval.id,
+        )
+        assertNotEquals(
+            NotificationChannelCatalog.completion.id,
+            NotificationChannelCatalog.failure.id,
+        )
+    }
+
+    @Test
+    fun resultChannelSplitsCompletionAndFailure() {
+        assertEquals(
+            NotificationChannelCatalog.completion.id,
+            NotificationChannelCatalog.forResult(isError = false).id,
+        )
+        assertEquals(
+            NotificationChannelCatalog.failure.id,
+            NotificationChannelCatalog.forResult(isError = true).id,
+        )
+        assertEquals(4, NotificationChannelCatalog.diagnosticSpecs.size)
+        assertEquals(
+            setOf(
+                NotificationChannelSpec.STATUS_ID,
+                NotificationChannelSpec.APPROVAL_ID,
+                NotificationChannelSpec.COMPLETION_ID,
+                NotificationChannelSpec.FAILURE_ID,
+            ),
+            NotificationChannelCatalog.diagnosticSpecs.map { it.id }.toSet(),
         )
     }
 
