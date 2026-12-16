@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -8,8 +10,12 @@ import 'screens/chat_sessions_screen.dart';
 import 'screens/splash_screen.dart';
 import 'services/app_http.dart';
 import 'services/browser_service.dart';
+import 'services/haptics_service.dart';
 import 'services/llm_lifecycle_bridge.dart';
+import 'services/native_feel_and_live_bridge.dart';
+import 'services/performance_policy.dart';
 import 'services/preferences_service.dart';
+import 'services/ui_feel_prefs.dart';
 import 'widgets/app_hardware_shortcuts.dart';
 import 'widgets/smooth_page_transitions.dart';
 
@@ -204,6 +210,32 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
     _chatProvider.setNavigateToChatRootHandler(_popToChatRoot);
     themeNotifier.addListener(_onThemeAppearanceChanged);
     themeAccentNotifier.addListener(_onThemeAppearanceChanged);
+    UiFeelPrefs.instance.addListener(_onUiFeelPrefsChanged);
+    unawaited(_syncRuntimeFeelAndPerformance(loadPrefs: true));
+  }
+
+  void _onUiFeelPrefsChanged() {
+    unawaited(_syncRuntimeFeelAndPerformance(loadPrefs: false));
+  }
+
+  Future<void> _syncRuntimeFeelAndPerformance({required bool loadPrefs}) async {
+    if (loadPrefs) {
+      await UiFeelPrefs.instance.ensureLoaded();
+      unawaited(HapticsService.instance.loadCapabilities());
+    }
+    final feel = UiFeelPrefs.instance;
+    final policy = PerformancePolicy.instance;
+    policy.setRefreshRateMode(
+      RefreshRateMode.fromStorageKey(feel.refreshRateMode),
+    );
+    policy.setThermalAutoDegradeEnabled(feel.thermalAutoDegrade);
+    final status = await NativeFeelAndLiveBridge.getDevicePerformanceStatus();
+    if (status != null) {
+      policy.updateAndroidThermalStatus(status.thermalStatus);
+      policy.setBatterySaver(status.isPowerSaveMode);
+    }
+    final effectiveMode = policy.snapshot.effectiveRefreshRateMode.storageKey;
+    await NativeFeelAndLiveBridge.setRefreshRateMode(effectiveMode);
   }
 
   void _popToChatRoot() {
@@ -221,6 +253,7 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
       case AppLifecycleState.resumed:
         _chatProvider.setAppInBackground(false);
         _chatProvider.refreshFloatingAssistStatus(fromResume: true);
+        unawaited(_syncRuntimeFeelAndPerformance(loadPrefs: false));
         break;
       case AppLifecycleState.paused:
       case AppLifecycleState.hidden:
@@ -237,6 +270,7 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
     _chatProvider.setNavigateToChatRootHandler(null);
     themeNotifier.removeListener(_onThemeAppearanceChanged);
     themeAccentNotifier.removeListener(_onThemeAppearanceChanged);
+    UiFeelPrefs.instance.removeListener(_onUiFeelPrefsChanged);
     WidgetsBinding.instance.removeObserver(this);
     if (_ownsProvider) {
       _chatProvider.dispose();
@@ -459,11 +493,19 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
                     darkTheme: _darkThemeFor(accentPreset),
                 builder: (context, child) {
                   final mq = MediaQuery.of(context);
-                  return MediaQuery(
-                    data: mq.copyWith(
-                      textScaler: composeAppTextScaler(mq.textScaler, scale),
-                    ),
-                    child: child ?? const SizedBox.shrink(),
+                  return ListenableBuilder(
+                    listenable: PerformancePolicy.instance,
+                    builder: (context, _) {
+                      final perf = PerformancePolicy.instance.snapshot;
+                      return MediaQuery(
+                        data: mq.copyWith(
+                          textScaler: composeAppTextScaler(mq.textScaler, scale),
+                          disableAnimations:
+                              mq.disableAnimations || !perf.enableRichAnimations,
+                        ),
+                        child: child ?? const SizedBox.shrink(),
+                      );
+                    },
                   );
                 },
                     home: widget.homeForTesting ?? const SplashScreen(),

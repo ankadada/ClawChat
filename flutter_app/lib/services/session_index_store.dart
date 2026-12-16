@@ -140,12 +140,16 @@ final class _CommittedFingerprint {
   final String fingerprint;
 }
 
-/// Manages the rebuildable `session_index.json` metadata index and in-memory
+/// Manages the rebuildable `.session_index.meta` metadata index and in-memory
 /// content-fingerprint cache used by [SessionStorage] to avoid full-body reads
 /// on [SessionStorage.getSessionsSummary] and skip identical back-to-back
 /// writes.
 class SessionIndexStore {
-  static const String indexFileName = 'session_index.json';
+  /// Leading-dot non-`.json` filename outside the valid session ID namespace
+  /// (`^[A-Za-z0-9_-]+$`) so it can never collide with an imported or saved
+  /// session whose ID is `session_index`.
+  static const String indexFileName = '.session_index.meta';
+  static const String _legacyIndexFileName = 'session_index.json';
   static const String indexSchema = 'clawchat.session-index';
   static const int indexVersion = 1;
 
@@ -189,11 +193,12 @@ class SessionIndexStore {
     _loaded = false;
   }
 
-  /// Loads `session_index.json` once if present and valid. Corrupted or
+  /// Loads `.session_index.meta` once if present and valid. Corrupted or
   /// missing index files are treated as empty and rebuilt lazily on demand.
   Future<bool> _ensureLoaded(Directory sessionsDir) async {
     if (_loaded) return true;
     _loaded = true;
+    await _migrateLegacyIndexIfPresent(sessionsDir);
     final file = indexFile(sessionsDir);
     if (!await file.exists()) return false;
     try {
@@ -217,6 +222,27 @@ class SessionIndexStore {
       _entries.clear();
       return false;
     }
+  }
+
+  /// Moves a legacy `session_index.json` ONLY when it contains our index
+  /// schema header, leaving any real user/imported session named
+  /// `session_index` completely untouched.
+  Future<void> _migrateLegacyIndexIfPresent(Directory sessionsDir) async {
+    final legacy = File(
+      '${sessionsDir.path}${Platform.pathSeparator}$_legacyIndexFileName',
+    );
+    if (!await legacy.exists()) return;
+    try {
+      final decoded = jsonDecode(await legacy.readAsString());
+      if (decoded is Map && decoded['schema'] == indexSchema) {
+        final target = indexFile(sessionsDir);
+        if (!await target.exists()) {
+          await legacy.rename(target.path);
+        } else {
+          await legacy.delete();
+        }
+      }
+    } catch (_) {}
   }
 
   /// Upserts a pre-built immutable [entry] and persists `session_index.json`

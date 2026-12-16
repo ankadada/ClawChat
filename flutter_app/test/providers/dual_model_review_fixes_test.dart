@@ -1,0 +1,712 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:clawchat/app.dart';
+import 'package:clawchat/models/chat_models.dart';
+import 'package:clawchat/models/model_channel.dart';
+import 'package:clawchat/models/provider_profile.dart';
+import 'package:clawchat/providers/chat_provider.dart';
+import 'package:clawchat/services/agent_service.dart';
+import 'package:clawchat/services/app_http.dart';
+import 'package:clawchat/services/codex_cli_service.dart';
+import 'package:clawchat/services/codex_run_guard.dart';
+import 'package:clawchat/services/codex_tool_bridge.dart';
+import 'package:clawchat/services/draft_store.dart';
+import 'package:clawchat/services/engine_handoff_service.dart';
+import 'package:clawchat/services/file_attachment_service.dart';
+import 'package:clawchat/services/floating_assist_service.dart';
+import 'package:clawchat/services/llm_service.dart';
+import 'package:clawchat/services/model_channel_service.dart';
+import 'package:clawchat/services/performance_policy.dart';
+import 'package:clawchat/services/preferences_service.dart';
+import 'package:clawchat/services/session_storage.dart';
+import 'package:clawchat/services/skill_service.dart';
+import 'package:clawchat/services/tools/tool_policy.dart';
+import 'package:clawchat/services/tools/tool_registry.dart';
+import 'package:clawchat/services/ui_feel_prefs.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class _RealHttpOverrides extends HttpOverrides {}
+
+class _InMemoryDraftStorage implements DraftProtectedStorage {
+  String? _data;
+
+  @override
+  Future<String?> read(String key) async => _data;
+
+  @override
+  Future<void> write(String key, String value) async => _data = value;
+
+  @override
+  Future<void> delete(String key) async => _data = null;
+}
+
+class _SequencedCodexRunner extends CodexCliRunner {
+  _SequencedCodexRunner(
+    this._controller, {
+    required this.onPrompt,
+    super.readOnlySandboxSupported = false,
+  });
+
+  final StreamController<AgentEvent> _controller;
+  final void Function(String prompt) onPrompt;
+  int runCalls = 0;
+
+  @override
+  Stream<AgentEvent> run({
+    required String prompt,
+    required String model,
+    required String apiKey,
+    String baseUrl = '',
+    int thinkingBudget = 0,
+    String cwd = '/root/workspace',
+    String? threadId,
+    Map<String, String> envVars = const {},
+    CodexToolBridge? toolBridge,
+    void Function(String threadId)? onThreadId,
+    String? codexHomeGuest,
+  }) {
+    runCalls++;
+    onPrompt(prompt);
+    return _controller.stream;
+  }
+
+  @override
+  void cancel() {
+    if (!_controller.isClosed) _controller.close();
+  }
+}
+
+class _CountingMutatingTool extends Tool {
+  int executions = 0;
+
+  @override
+  String get name => 'test_side_effect_tool';
+
+  @override
+  String get description => 'Side-effect test tool';
+
+  @override
+  Map<String, dynamic> get inputSchema => const {'type': 'object'};
+
+  @override
+  bool get isMutating => true;
+
+  @override
+  Future<String> execute(Map<String, dynamic> input) async {
+    executions++;
+    return 'executed';
+  }
+}
+
+class _FastClock implements LlmTimeoutScheduler {
+  @override
+  DateTime now() => DateTime.utc(2026);
+
+  @override
+  Timer schedule(Duration duration, void Function() callback) =>
+      Timer(duration, callback);
+
+  @override
+  Future<void> delay(Duration duration) async {}
+
+  @override
+  void Function()? registerLifecycleListener(
+          void Function(LlmLifecycleTransition) listener) =>
+      null;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  const nativeChannel = MethodChannel('com.anka.clawbot/native');
+  const secureStorageChannel =
+      MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+  const pathProviderChannel = MethodChannel('plugins.flutter.io/path_provider');
+
+  late Map<String, String> secureStorage;
+  late Directory tempDir;
+  late List<String> nativeMethods;
+
+  setUp(() async {
+    secureStorage = {};
+    nativeMethods = [];
+    SharedPreferences.setMockInitialValues({});
+    PreferencesService.resetForTesting();
+    UiFeelPrefs.instance.resetForTesting();
+    PerformancePolicy.instance.resetForTesting();
+    tempDir = await Directory.systemTemp.createTemp('clawchat_dual_review_');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(pathProviderChannel, (call) async {
+      return tempDir.path;
+    });
+    messenger.setMockMethodCallHandler(secureStorageChannel, (call) async {
+      final args = Map<String, dynamic>.from(call.arguments as Map? ?? {});
+      final key = args['key']?.toString();
+      switch (call.method) {
+        case 'read':
+          return key == null ? null : secureStorage[key];
+        case 'write':
+          if (key != null) secureStorage[key] = args['value']?.toString() ?? '';
+          return null;
+        case 'delete':
+          if (key != null) secureStorage.remove(key);
+          return null;
+        case 'deleteAll':
+          secureStorage.clear();
+          return null;
+        case 'containsKey':
+          return key != null && secureStorage.containsKey(key);
+        case 'readAll':
+          return Map<String, String>.from(secureStorage);
+      }
+      return null;
+    });
+    messenger.setMockMethodCallHandler(nativeChannel, (call) async {
+      nativeMethods.add(call.method);
+      switch (call.method) {
+        case 'getDevicePerformanceStatus':
+        case 'setRefreshRateMode':
+          return {
+            'thermalStatus': 2, // moderate -> triggers thermal auto-degrade
+            'thermalLevel': 'moderate',
+            'shouldDegradeVisuals': true,
+            'shouldThrottleAnimations': false,
+            'refreshRateMode': 'auto',
+            'currentRefreshRate': 120.0,
+            'maxSupportedRefreshRate': 120.0,
+            'isPowerSaveMode': false,
+          };
+        case 'probeHapticMotor':
+          return {'supported': true, 'tier': 'composed'};
+      }
+      return null;
+    });
+  });
+
+  tearDown(() async {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(nativeChannel, null);
+    messenger.setMockMethodCallHandler(secureStorageChannel, null);
+    messenger.setMockMethodCallHandler(pathProviderChannel, null);
+    PreferencesService.resetForTesting();
+    UiFeelPrefs.instance.resetForTesting();
+    PerformancePolicy.instance.resetForTesting();
+    if (tempDir.existsSync()) {
+      tempDir.deleteSync(recursive: true);
+    }
+  });
+
+  Future<void> until(bool Function() cond) async {
+    for (var i = 0; i < 300 && !cond(); i++) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(cond(), isTrue, reason: 'condition did not become true');
+  }
+
+  test('#1 queued follow-up automatically starts and completes after turn 1',
+      () async {
+    final controllers = <StreamController<AgentEvent>>[];
+    final prompts = <String>[];
+    final provider = ChatProvider(
+      enableScheduleTicker: false,
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      codexRunnerFactory: () {
+        final ctrl = StreamController<AgentEvent>();
+        controllers.add(ctrl);
+        return _SequencedCodexRunner(ctrl, onPrompt: prompts.add);
+      },
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(provider.activeProfile.copyWith(
+      apiFormat: ProviderProfile.codexCliFormat,
+      apiKey: '',
+      baseUrl: '',
+    ));
+
+    final turn1 = provider.sendMessage('first turn');
+    await until(() => controllers.length == 1 && controllers.first.hasListener);
+
+    // Queue a second message while turn 1 is still running.
+    final queueStatus = await provider.sendMessage('second follow-up');
+    expect(queueStatus, SendMessageStatus.queued);
+
+    // Finish turn 1 -> queued follow-up MUST launch turn 2 automatically.
+    controllers.first.add(AgentTextDelta('done 1'));
+    controllers.first.add(AgentComplete('done 1'));
+    await controllers.first.close();
+    await turn1;
+
+    await until(() => controllers.length == 2 && controllers[1].hasListener);
+    expect(prompts.last, contains('second follow-up'));
+
+    controllers[1].add(AgentTextDelta('done 2'));
+    controllers[1].add(AgentComplete('done 2'));
+    await controllers[1].close();
+    await until(() => !provider.isRunning);
+
+    final texts = provider.currentSession!.messages
+        .where((m) => m.role == 'assistant')
+        .map((m) => m.textContent)
+        .toList();
+    expect(texts, containsAll(['done 1', 'done 2']));
+  });
+
+  test('#2 cancelled CodexToolBridge during started persistence skips execution',
+      () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final tool = _CountingMutatingTool();
+      final registry = ToolRegistry()..register(tool, risk: ToolRisk.moderate);
+      final startedEntered = Completer<void>();
+      final releaseStarted = Completer<void>();
+
+      final bridge = await CodexToolBridge.start(
+        tools: registry,
+        policy: ToolPolicy(onApprovalRequired: (_) async => true),
+        onToolAttemptUpdated: (attempt) async {
+          if (attempt.lifecycle == ToolAttemptLifecycle.started) {
+            startedEntered.complete();
+            await releaseStarted.future;
+          }
+        },
+      );
+      addTearDown(bridge.close);
+
+      final client = HttpClient();
+      addTearDown(() => client.close(force: true));
+      final req = await client.postUrl(Uri.parse(bridge.endpointUrl));
+      req.headers.set(
+          HttpHeaders.authorizationHeader, 'Bearer ${bridge.bearerToken}');
+      req.headers.contentType = ContentType.json;
+      req.write(jsonEncode({
+        'jsonrpc': '2.0',
+        'id': 1,
+        'method': 'tools/call',
+        'params': {'name': tool.name, 'arguments': {}},
+      }));
+      final respFuture = req.close();
+
+      await startedEntered.future.timeout(const Duration(seconds: 2));
+      bridge.cancelActiveTools();
+      releaseStarted.complete();
+
+      final resp = await respFuture.timeout(const Duration(seconds: 2));
+      final body = await resp.transform(utf8.decoder).join();
+      expect(body, contains('cancelled'));
+      expect(tool.executions, 0);
+    }, _RealHttpOverrides());
+  });
+
+  test('#3 ModelChannelService clears old key on endpoint change & avoids hijacking unrelated Codex profile',
+      () async {
+    final prefs = PreferencesService();
+    await prefs.init();
+    final direct = prefs.activeProfile.copyWith(
+      apiFormat: ProviderProfile.openaiFormat,
+      baseUrl: 'https://old.provider.example',
+      apiKey: 'sk-old-secret',
+    );
+    final unrelatedCodex = ProviderProfile(
+      id: 'unrelated_codex',
+      name: 'Existing Codex',
+      apiFormat: ProviderProfile.codexCliFormat,
+      baseUrl: 'https://existing-codex.example',
+      apiKey: 'sk-existing-codex',
+      model: 'gpt-5.3-codex',
+      maxTokens: 4096,
+      thinkingBudget: 0,
+      temperature: 0.7,
+    );
+    await prefs.setProfiles([direct, unrelatedCodex]);
+    await prefs.setActiveProfileId(direct.id);
+
+    final service = ModelChannelService(preferencesService: prefs);
+    final channel = ModelChannel(
+      id: 'ch_keyless',
+      name: 'New Endpoint',
+      baseUrl: 'https://new.provider.example',
+      apiFormat: ProviderProfile.openaiFormat,
+      models: const ['gpt-4o'],
+      syncToCodex: true,
+    );
+    await service.saveChannel(channel); // no API key saved
+
+    final result = await service.syncChannelToProfiles(
+      channel.id,
+      targetDirectProfileId: direct.id,
+    );
+
+    final updatedDirect =
+        prefs.profiles.firstWhere((p) => p.id == direct.id);
+    expect(updatedDirect.baseUrl, 'https://new.provider.example');
+    expect(updatedDirect.apiKey, isEmpty);
+
+    // Unrelated Codex profile must remain untouched; a dedicated Codex profile is created.
+    final preservedCodex =
+        prefs.profiles.firstWhere((p) => p.id == 'unrelated_codex');
+    expect(preservedCodex.baseUrl, 'https://existing-codex.example');
+    expect(preservedCodex.apiKey, 'sk-existing-codex');
+    expect(result.codexProfileId, isNot('unrelated_codex'));
+    expect(result.createdCount, 1);
+  });
+
+  test('#4 FloatingAssist blocks Codex CLI in Plan mode fail-closed', () async {
+    var codexRunInvocations = 0;
+    final pushed = <({String type, String text})>[];
+    final coordinator = FloatingAssistCoordinator(
+      profileProvider: () => ProviderProfile(
+        id: 'codex_p',
+        name: 'Codex',
+        apiFormat: ProviderProfile.codexCliFormat,
+        apiKey: '',
+        baseUrl: '',
+        model: 'gpt-5.3-codex',
+        maxTokens: 4096,
+        thinkingBudget: 0,
+        temperature: 0.7,
+      ),
+      baseUrlResolver: (_) => '',
+      modelResolver: (p) => p.effectiveModel,
+      apiFormatResolver: (_) => ApiFormat.openai,
+      envVarsProvider: () => const {},
+      workspaceRootProvider: () => '/root/workspace',
+      llmFactory: LlmService.new,
+      codexFactory: () {
+        final ctrl = StreamController<AgentEvent>();
+        return _SequencedCodexRunner(
+          ctrl,
+          onPrompt: (_) => codexRunInvocations++,
+          readOnlySandboxSupported: false,
+        );
+      },
+      agentModeProvider: () => AgentMode.plan,
+      pushEvent: ({
+        required String requestId,
+        required String type,
+        required String text,
+        String? modelLabel,
+      }) async {
+        pushed.add((type: type, text: text));
+        return true;
+      },
+    );
+
+    await coordinator.handleRequest(const FloatingAssistRequest(
+      requestId: 'req-plan-1',
+      mode: FloatingAssistMode.ask,
+      prompt: 'summarize screen',
+      screenText: 'screen content',
+      packageName: 'com.example.app',
+      includeScreen: false,
+    ));
+
+    expect(codexRunInvocations, 0);
+    expect(pushed.any((e) => e.type == 'error' && e.text.contains('Plan')),
+        isTrue);
+  });
+
+  test('#5 preserveDraft & explicit empty attachments keep pending files and draft intact',
+      () async {
+    final controllers = <StreamController<AgentEvent>>[];
+    final provider = ChatProvider(
+      enableScheduleTicker: false,
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      codexRunnerFactory: () {
+        final ctrl = StreamController<AgentEvent>();
+        controllers.add(ctrl);
+        return _SequencedCodexRunner(ctrl, onPrompt: (_) {});
+      },
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(provider.activeProfile.copyWith(
+      apiFormat: ProviderProfile.codexCliFormat,
+      apiKey: '',
+      baseUrl: '',
+    ));
+
+    final sid = provider.currentSession!.id;
+    await provider.saveDraft(sid, 'unsent user draft');
+    provider.addAttachments([
+      PreparedAttachment(
+        inputText: 'secret.txt',
+        content: TextContent('secret attachment'),
+        includeAsContentBlock: true,
+      ),
+    ]);
+
+    final run = provider.sendMessage(
+      'structured handoff prompt',
+      attachments: const [],
+      sessionId: sid,
+      preserveDraft: true,
+    );
+    await until(() => controllers.length == 1 && controllers.first.hasListener);
+    controllers.first.add(AgentComplete('continued'));
+    await controllers.first.close();
+    await run;
+
+    expect(provider.draftForSession(sid), 'unsent user draft');
+    expect(provider.pendingAttachments, hasLength(1));
+    final sentUserMsg = provider.currentSession!.messages
+        .firstWhere((m) => m.role == 'user');
+    expect(sentUserMsg.textContent, 'structured handoff prompt');
+    expect(sentUserMsg.textContent, isNot(contains('secret attachment')));
+  });
+
+  test('#6 cancelling during initial persistence skips startAgentService',
+      () async {
+    final enteredPersist = Completer<void>();
+    final releasePersist = Completer<void>();
+    var commits = 0;
+    final storage = SessionStorage(beforeCommitForTesting: (_) async {
+      commits++;
+      // Commit 1 = user message save, commit 2 = initial recovery marker persist.
+      if (commits == 2) {
+        enteredPersist.complete();
+        await releasePersist.future;
+      }
+    });
+
+    final provider = ChatProvider(
+      storage: storage,
+      enableScheduleTicker: false,
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      codexRunnerFactory: () => _SequencedCodexRunner(
+        StreamController<AgentEvent>(),
+        onPrompt: (_) {},
+      ),
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(provider.activeProfile.copyWith(
+      apiFormat: ProviderProfile.codexCliFormat,
+      apiKey: '',
+      baseUrl: '',
+    ));
+    nativeMethods.clear();
+
+    final run = provider.sendMessage('cancel during initial marker');
+    await enteredPersist.future.timeout(const Duration(seconds: 2));
+    provider.cancelAgent();
+    releasePersist.complete();
+    await run.timeout(const Duration(seconds: 2));
+
+    expect(nativeMethods, isNot(contains('startAgentService')));
+  });
+
+  test('#7 CodexHomeCoordinator migrates legacy thread files and falls back when absent',
+      () async {
+    final rootfs = Directory('${tempDir.path}/rootfs')..createSync();
+    final legacySessions = Directory(
+      '${rootfs.path}${CodexCliService.managedCodexHomeGuest}/sessions/2026/12/16',
+    )..createSync(recursive: true);
+    final rollout = File('${legacySessions.path}/rollout-thread_abc.jsonl');
+    await rollout.writeAsString('{"thread":"thread_abc"}\n');
+
+    final homeA = CodexHomeCoordinator.sessionCodexHomeGuest('sess_migrated');
+    final migratedOk = await CodexHomeCoordinator.prepareSessionHome(
+      rootfsDir: rootfs.path,
+      effectiveCodexHome: homeA,
+      threadId: 'thread_abc',
+    );
+    expect(migratedOk, isTrue);
+    expect(
+      File('${rootfs.path}$homeA/sessions/2026/12/16/rollout-thread_abc.jsonl')
+          .existsSync(),
+      isTrue,
+    );
+
+    final homeB = CodexHomeCoordinator.sessionCodexHomeGuest('sess_missing');
+    final missingOk = await CodexHomeCoordinator.prepareSessionHome(
+      rootfsDir: rootfs.path,
+      effectiveCodexHome: homeB,
+      threadId: 'thread_nonexistent',
+    );
+    expect(missingOk, isFalse);
+  });
+
+  test('#8 & #9 AndroidManifest declares VIBRATE and POST_PROMOTED_NOTIFICATIONS',
+      () {
+    final manifest = File('android/app/src/main/AndroidManifest.xml')
+        .readAsStringSync();
+    expect(manifest, contains('android.permission.VIBRATE'));
+    expect(manifest, contains('android.permission.POST_PROMOTED_NOTIFICATIONS'));
+  });
+
+  test('#11 EngineHandoffService excludes failed tool calls from completed work',
+      () {
+    final session = ChatSession(
+      id: 'handoff_err',
+      title: 'Handoff Error Filtering',
+      messages: [
+        ChatMessage.user('Edit app.dart and update todos'),
+        ChatMessage(
+          role: 'assistant',
+          content: [
+            ToolUseContent(
+              id: 't_ok_todo',
+              name: 'todo_write',
+              input: {
+                'todos': [
+                  {'content': 'Real task', 'status': 'pending'},
+                ],
+              },
+            ),
+            ToolUseContent(
+              id: 't_err_todo',
+              name: 'todo_write',
+              input: {
+                'todos': [
+                  {'content': 'Bogus failed task', 'status': 'completed'},
+                ],
+              },
+            ),
+            ToolUseContent(
+              id: 't_denied_write',
+              name: 'write_file',
+              input: {'path': 'lib/denied.dart', 'content': 'bad'},
+            ),
+            ToolUseContent(
+              id: 't_failed_read',
+              name: 'read_file',
+              input: {'path': 'lib/missing.dart'},
+            ),
+          ],
+        ),
+        ChatMessage(
+          role: 'user',
+          content: [
+            ToolResultContent(toolUseId: 't_ok_todo', output: 'ok'),
+            ToolResultContent(
+              toolUseId: 't_err_todo',
+              output: 'Error: denied',
+              isError: true,
+            ),
+            ToolResultContent(
+              toolUseId: 't_denied_write',
+              output: 'User denied write_file',
+              isError: true,
+            ),
+            ToolResultContent(
+              toolUseId: 't_failed_read',
+              output: 'Error: not found',
+              isError: true,
+            ),
+          ],
+        ),
+      ],
+    );
+
+    final packet = EngineHandoffService.buildPacket(
+      session: session,
+      sourceEngine: HandoffEngineKind.direct,
+    );
+
+    expect(packet.pendingTodos.map((t) => t.content), ['Real task']);
+    expect(packet.completedTodos, isEmpty);
+    expect(packet.filesChanged, isEmpty);
+    expect(packet.filesRead, isEmpty);
+    expect(
+      packet.verifications.where((v) => !v.passed).length,
+      greaterThanOrEqualTo(3),
+    );
+  });
+
+  testWidgets('#12 ClawChatApp startup loads UiFeelPrefs and applies PerformancePolicy',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({
+      UiFeelPrefs.keyRefreshRateMode: UiFeelPrefs.refreshRateMax,
+      UiFeelPrefs.keyThermalAutoDegrade: true,
+    });
+    UiFeelPrefs.instance.resetForTesting(loaded: false);
+    PerformancePolicy.instance.resetForTesting();
+
+    final runtimeInfo = AppRuntimeInfo.forTesting();
+    final httpRegistry = AppHttpClientRegistry(runtimeInfo: runtimeInfo);
+    addTearDown(httpRegistry.dispose);
+
+    await tester.pumpWidget(
+      ClawChatApp(
+        runtimeInfo: runtimeInfo,
+        httpRegistry: httpRegistry,
+        homeForTesting: const SizedBox.shrink(),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(UiFeelPrefs.instance.isLoaded, isTrue);
+    expect(PerformancePolicy.instance.snapshot.refreshRateMode,
+        RefreshRateMode.max);
+    // Mock native thermalStatus=2 (moderate) clamps max -> auto when thermalAutoDegrade=true.
+    expect(PerformancePolicy.instance.snapshot.isThermallyThrottled, isTrue);
+    expect(PerformancePolicy.instance.snapshot.effectiveRefreshRateMode,
+        RefreshRateMode.auto);
+    expect(nativeMethods, contains('getDevicePerformanceStatus'));
+    expect(nativeMethods, contains('setRefreshRateMode'));
+  });
+
+  test('#13 OpenAI 400 compat fallback followed by 429 stays within 4 total HTTP requests',
+      () async {
+    await HttpOverrides.runWithHttpOverrides(() async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(() => server.close(force: true));
+      var requests = 0;
+      server.listen((req) async {
+        await req.drain();
+        requests++;
+        if (requests == 1) {
+          req.response.statusCode = 400;
+          req.response.write(
+              'Unsupported parameter: max_tokens, use max_completion_tokens');
+        } else {
+          req.response.statusCode = 429;
+          req.response.write('rate limited');
+        }
+        await req.response.close();
+      });
+
+      final llm = LlmService(
+        LlmConfig.openai(
+          apiKey: 'test',
+          model: 'gpt-4o-mini',
+          baseUrl: 'http://127.0.0.1:${server.port}',
+        ),
+        timeoutScheduler: _FastClock(),
+      );
+      addTearDown(llm.dispose);
+
+      final events = await llm
+          .chatStream(system: '', messages: const [], tools: const [])
+          .toList();
+      expect(events.last, isA<StreamError>());
+      expect(requests, greaterThanOrEqualTo(2));
+      expect(requests, lessThanOrEqualTo(4));
+    }, _RealHttpOverrides());
+  });
+}

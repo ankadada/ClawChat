@@ -403,18 +403,31 @@ extension _ChatScreenActions on _ChatScreenState {
     _inputFocus.requestFocus();
   }
 
-  Future<void> _send(ChatProvider provider, [String? presetText]) async {
+  Future<void> _send(
+    ChatProvider provider, [
+    String? presetText,
+    String? targetSessionId,
+  ]) async {
+    final isPreset = presetText != null;
     final text = presetText ?? _inputController.text;
-    if (text.trim().isEmpty && provider.pendingAttachments.isEmpty) return;
-    _flushPendingDraftSave();
+    if (text.trim().isEmpty &&
+        (isPreset || provider.pendingAttachments.isEmpty)) {
+      return;
+    }
+    if (!isPreset) {
+      _flushPendingDraftSave();
+    }
     final sentText = text;
     var clearedOnAdmission = false;
     final status = await provider.sendMessage(
       text,
+      attachments: isPreset ? const [] : null,
+      sessionId: targetSessionId,
+      preserveDraft: isPreset,
       onAdmission: (admitted) {
         if (admitted == SendMessageStatus.accepted ||
             admitted == SendMessageStatus.queued) {
-          if (presetText == null &&
+          if (!isPreset &&
               mounted &&
               _inputController.text == sentText) {
             _inputController.clear();
@@ -425,7 +438,7 @@ extension _ChatScreenActions on _ChatScreenState {
       },
     );
     if (!clearedOnAdmission &&
-        presetText == null &&
+        !isPreset &&
         (status == SendMessageStatus.accepted ||
             status == SendMessageStatus.queued) &&
         mounted &&
@@ -447,13 +460,14 @@ extension _ChatScreenActions on _ChatScreenState {
     ChatSession session,
   ) async {
     if (provider.isRunning) return;
+    final originSessionId = session.id;
     final currentFormat =
         session.apiFormatOverride ?? provider.activeProfile.apiFormat;
     final sourceEngine = HandoffEngineKind.fromApiFormat(currentFormat);
     final packet = EngineHandoffService.buildPacket(
       session: session,
       sourceEngine: sourceEngine,
-      activeTodos: SessionTodoStore.instance.getForSession(session.id),
+      activeTodos: SessionTodoStore.instance.getForSession(originSessionId),
     );
     final selection = await EngineHandoffSheet.show(
       context,
@@ -461,9 +475,16 @@ extension _ChatScreenActions on _ChatScreenState {
       availableProfiles: provider.profiles,
     );
     if (selection == null || !mounted) return;
-    await provider.switchProfile(selection.targetProfile.id);
+    await provider.switchProfile(
+      selection.targetProfile.id,
+      sessionId: originSessionId,
+    );
     if (!mounted) return;
-    await _send(provider, selection.handoffPrompt);
+    await _send(
+      provider,
+      selection.handoffPrompt,
+      originSessionId,
+    );
   }
 
   /// Sends captured sandboxed HTML preview runtime errors and the HTML snippet
@@ -473,6 +494,7 @@ extension _ChatScreenActions on _ChatScreenState {
     String htmlCode,
     String errorSummary,
   ) async {
+    final originSessionId = provider.currentSessionId;
     final trimmedErrors = errorSummary.trim();
     final boundedHtml = htmlCode.length > 6000
         ? '${htmlCode.substring(0, 6000)}\n<!-- ...[truncated] -->'
@@ -489,7 +511,7 @@ extension _ChatScreenActions on _ChatScreenState {
       ..writeln('```html')
       ..writeln(boundedHtml)
       ..write('```');
-    await _send(provider, prompt.toString());
+    await _send(provider, prompt.toString(), originSessionId);
   }
 
   Future<void> _pickAttachment(ChatProvider provider) async {

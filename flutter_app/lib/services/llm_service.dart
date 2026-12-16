@@ -1898,9 +1898,14 @@ class LlmService {
   ) async {
     final url = _joinEndpointUrl(config.baseUrl, '/v1/chat/completions');
     _validateApiHost(url);
+    final retryBudget = _retryPolicy.newBudget();
     return _retryWithBackoff((attemptAbortTrigger, deadline) async {
       var tokenKeyFlipped = false;
       for (var compatAttempt = 0; compatAttempt < 4; compatAttempt++) {
+        if (compatAttempt > 0) {
+          retryBudget.recordAttempt();
+          retryBudget.consumeConnectRetry();
+        }
         final body = _buildOpenAIBody(system, messages, tools, stream: false);
         final response = await _postJson(
           Uri.parse(url),
@@ -1912,7 +1917,9 @@ class LlmService {
         if (response.statusCode == 200) {
           return _parseOpenAIResponse(jsonDecode(response.body));
         }
-        if (response.statusCode == 400 && compatAttempt < 3) {
+        if (response.statusCode == 400 &&
+            compatAttempt < 3 &&
+            retryBudget.canRetryConnect) {
           final recovered = _applyOpenAI400CompatFallback(
             response.body,
             allowTokenKeyFlip: !tokenKeyFlipped,
@@ -1927,7 +1934,7 @@ class LlmService {
         );
       }
       throw StateError('unreachable');
-    });
+    }, retryBudget: retryBudget);
   }
 
   bool _applyOpenAI400CompatFallback(
@@ -1968,6 +1975,10 @@ class LlmService {
       return _retryWithBackoff((attemptAbortTrigger, attemptDeadline) async {
         var tokenKeyFlipped = false;
         for (var compatAttempt = 0; compatAttempt < 5; compatAttempt++) {
+          if (compatAttempt > 0) {
+            retryBudget.recordAttempt();
+            retryBudget.consumeConnectRetry();
+          }
           final request = _abortableRequest(
             'POST',
             Uri.parse(url),
@@ -1981,7 +1992,9 @@ class LlmService {
             return response;
           }
           final errorBody = await response.stream.bytesToString();
-          if (response.statusCode == 400 && compatAttempt < 4) {
+          if (response.statusCode == 400 &&
+              compatAttempt < 4 &&
+              retryBudget.canRetryConnect) {
             if (includeUsage && _isStreamUsageUnsupportedError(errorBody)) {
               await _capabilityRegistry
                   .markOpenAIStreamUsageUnsupported(config.baseUrl);

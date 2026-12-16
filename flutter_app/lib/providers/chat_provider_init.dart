@@ -132,7 +132,11 @@ mixin _ChatProviderInitMixin on _ChatProviderBase {
       workspaceRootProvider: () => activeWorkspace.rootPath,
       llmFactory: _llmFactory,
       codexFactory: _codexRunnerFactory ??
-          () => CodexCliRunner(mountStorage: _prefs.mountSharedStorage),
+          () => CodexCliRunner(
+                mountStorage: _prefs.mountSharedStorage,
+                agentMode: _prefs.agentMode,
+              ),
+      agentModeProvider: () => _prefs.agentMode,
       pushEvent: ({
         required String requestId,
         required String type,

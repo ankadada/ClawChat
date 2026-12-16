@@ -89,6 +89,8 @@ Every manifest permission has a written owner scenario:
 | `MANAGE_EXTERNAL_STORAGE` | **Retained for now.** This version does not prove that no user-initiated maintenance flow still uses it; removing it without that proof could break a supported flow. It is not a product default and agent bash still does not mount `/storage`; user-picked files go through SAF |
 | `SYSTEM_ALERT_WINDOW` | Optional overlay; never requested during onboarding (I6) |
 | `FOREGROUND_SERVICE_SPECIAL_USE` | User-started agent run only |
+| `POST_PROMOTED_NOTIFICATIONS` | Android 16 Live Updates promotion for running/approval/terminal agent sessions (`LiveUpdateNotifier`) |
+| `VIBRATE` | Hardware-tiered haptic feedback (`HapticFeedbackEngine`), strictly honoring system silent/DND and in-app toggle |
 | `REQUEST_INSTALL_PACKAGES` | Sideload update flow |
 
 Distribution for the next two versions is **APK / sideload**. Play Store is not

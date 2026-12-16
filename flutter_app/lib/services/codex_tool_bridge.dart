@@ -85,6 +85,7 @@ class CodexToolBridge {
   final Set<ToolCancellationSignal> _activeSignals = {};
   StreamSubscription<HttpRequest>? _listenSub;
   bool _closed = false;
+  bool _cancelled = false;
   int _requestCount = 0;
   bool _initialized = false;
   bool _toolsListed = false;
@@ -184,8 +185,9 @@ class CodexToolBridge {
         .toList(growable: false);
   }
 
-  /// Signals cancellation to any currently executing bridged tool calls.
+  /// Signals cancellation to any currently executing or pending bridged tool calls.
   void cancelActiveTools() {
+    _cancelled = true;
     for (final signal in _activeSignals.toList(growable: false)) {
       signal.cancel();
     }
@@ -462,57 +464,93 @@ class CodexToolBridge {
       return _mcpTextResult(policyDeny.message, isError: true);
     }
 
-    try {
-      await _emitAttempt(
-        opId: opId,
-        toolName: name,
-        risk: risk,
-        lifecycle: ToolAttemptLifecycle.approvalPending,
-        outcomeKnown: false,
-      );
-    } on ToolAttemptPersistenceException catch (e) {
-      return _mcpTextResult(
-        _redact('Unable to persist tool state before approval: ${e.cause}'),
-        isError: true,
-      );
-    }
-
-    final approved = await _policy.approve(
-      approvalRequest,
-      isMutating: isMutating,
-    );
-    if (!approved) {
-      await _emitAttempt(
-        opId: opId,
-        toolName: name,
-        risk: risk,
-        lifecycle: ToolAttemptLifecycle.failed,
-        outcomeKnown: true,
-      );
-      return _mcpTextResult(
-        'User denied execution of `$name`.',
-        isError: true,
-      );
-    }
-
-    try {
-      await _emitAttempt(
-        opId: opId,
-        toolName: name,
-        risk: risk,
-        lifecycle: ToolAttemptLifecycle.started,
-        outcomeKnown: false,
-      );
-    } on ToolAttemptPersistenceException catch (e) {
-      return _mcpTextResult(
-        _redact('Unable to persist tool state before execution: ${e.cause}'),
-        isError: true,
-      );
+    if (_closed || _cancelled) {
+      return _mcpTextResult('Tool `$name` was cancelled.', isError: true);
     }
 
     final cancelSignal = ToolCancellationSignal();
     _activeSignals.add(cancelSignal);
     try {
+      try {
+        await _emitAttempt(
+          opId: opId,
+          toolName: name,
+          risk: risk,
+          lifecycle: ToolAttemptLifecycle.approvalPending,
+          outcomeKnown: false,
+        );
+      } on ToolAttemptPersistenceException catch (e) {
+        return _mcpTextResult(
+          _redact('Unable to persist tool state before approval: ${e.cause}'),
+          isError: true,
+        );
+      }
+
+      if (_closed || _cancelled || cancelSignal.isCancellationRequested) {
+        await _emitAttempt(
+          opId: opId,
+          toolName: name,
+          risk: risk,
+          lifecycle: ToolAttemptLifecycle.failed,
+          outcomeKnown: true,
+        );
+        return _mcpTextResult('Tool `$name` was cancelled.', isError: true);
+      }
+
+      final approved = await _policy.approve(
+        approvalRequest,
+        isMutating: isMutating,
+      );
+      if (_closed || _cancelled || cancelSignal.isCancellationRequested) {
+        await _emitAttempt(
+          opId: opId,
+          toolName: name,
+          risk: risk,
+          lifecycle: ToolAttemptLifecycle.failed,
+          outcomeKnown: true,
+        );
+        return _mcpTextResult('Tool `$name` was cancelled.', isError: true);
+      }
+      if (!approved) {
+        await _emitAttempt(
+          opId: opId,
+          toolName: name,
+          risk: risk,
+          lifecycle: ToolAttemptLifecycle.failed,
+          outcomeKnown: true,
+        );
+        return _mcpTextResult(
+          'User denied execution of `$name`.',
+          isError: true,
+        );
+      }
+
+      try {
+        await _emitAttempt(
+          opId: opId,
+          toolName: name,
+          risk: risk,
+          lifecycle: ToolAttemptLifecycle.started,
+          outcomeKnown: false,
+        );
+      } on ToolAttemptPersistenceException catch (e) {
+        return _mcpTextResult(
+          _redact('Unable to persist tool state before execution: ${e.cause}'),
+          isError: true,
+        );
+      }
+
+      if (_closed || _cancelled || cancelSignal.isCancellationRequested) {
+        await _emitAttempt(
+          opId: opId,
+          toolName: name,
+          risk: risk,
+          lifecycle: ToolAttemptLifecycle.failed,
+          outcomeKnown: true,
+        );
+        return _mcpTextResult('Tool `$name` was cancelled.', isError: true);
+      }
+
       final payload = await _tools.executeToolResult(
         name,
         arguments,

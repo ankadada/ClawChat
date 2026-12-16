@@ -1051,6 +1051,7 @@ class CodexCliRunner {
 
   final bool mountStorage;
   AgentMode agentMode;
+  String? fallbackFullPrompt;
   final bool readOnlySandboxSupported;
   bool get supportsReadOnlyPlanMode => readOnlySandboxSupported;
 
@@ -1137,25 +1138,23 @@ class CodexCliRunner {
       }
       if (cancelToken.isCancelled) return;
 
+      var effectiveThreadId = threadId;
+      var effectivePrompt = prompt;
       final rootfsDir = prootConfig['rootfsDir'] ?? '';
       if (rootfsDir.isNotEmpty) {
         try {
+          final threadStateReady = await CodexHomeCoordinator.prepareSessionHome(
+            rootfsDir: rootfsDir,
+            effectiveCodexHome: effectiveCodexHome,
+            threadId: effectiveThreadId,
+          );
+          if (!threadStateReady &&
+              fallbackFullPrompt != null &&
+              fallbackFullPrompt!.trim().isNotEmpty) {
+            effectiveThreadId = null;
+            effectivePrompt = fallbackFullPrompt!;
+          }
           final codexHomeHost = Directory('$rootfsDir$effectiveCodexHome');
-          if (!codexHomeHost.existsSync()) {
-            codexHomeHost.createSync(recursive: true);
-          }
-          if (effectiveCodexHome != CodexCliService.managedCodexHomeGuest) {
-            final primaryHomePath =
-                '$rootfsDir${CodexCliService.managedCodexHomeGuest}';
-            for (final credName in const ['auth.json', 'credentials.json']) {
-              final src = File('$primaryHomePath/$credName');
-              if (src.existsSync() && !FileSystemEntity.isLinkSync(src.path)) {
-                try {
-                  await src.copy('${codexHomeHost.path}/$credName');
-                } catch (_) {}
-              }
-            }
-          }
           final defs = toolBridge?.exposedToolDefinitions ?? const [];
           final exposedNames = defs.map((d) => d.name).toList(growable: false);
           final toolDescMap = {for (final d in defs) d.name: d.description};
@@ -1214,7 +1213,7 @@ class CodexCliRunner {
 
       final codexCmd = CodexCliService.buildExecCommand(
         cwd: cwd,
-        threadId: threadId,
+        threadId: effectiveThreadId,
         agentMode: effectiveMode,
       );
       final noProxyValue = _mergeLoopbackNoProxy(envVars);
@@ -1252,7 +1251,7 @@ class CodexCliRunner {
 
       NativeBridge.logDiagnostic(
         'codex_launch model=$model mode=${effectiveMode.name} '
-        'thread=${threadId != null && threadId.isNotEmpty ? 'resume' : 'new'} '
+        'thread=${effectiveThreadId != null && effectiveThreadId.isNotEmpty ? 'resume' : 'new'} '
         'cwd=$cwd mcp=${toolBridge?.endpointUrl ?? 'none'} '
         'exposed=[${(toolBridge?.exposedToolNames ?? const []).join(',')}]',
       );
@@ -1375,7 +1374,7 @@ class CodexCliRunner {
       // Feed prompt cleanly over stdin only if still active.
       if (!cancelToken.isCancelled) {
         try {
-          process.stdin.write(prompt);
+          process.stdin.write(effectivePrompt);
           await process.stdin.flush();
           await process.stdin.close();
         } catch (_) {}

@@ -466,6 +466,7 @@ abstract class _ChatProviderBase extends ChangeNotifier {
     String text, {
     List<PreparedAttachment>? attachments,
     String? sessionId,
+    bool preserveDraft = false,
     void Function(SendMessageStatus status)? onAdmission,
   });
   Future<SendMessageStatus> _sendMessageInternal(
@@ -473,6 +474,7 @@ abstract class _ChatProviderBase extends ChangeNotifier {
     String? sessionId,
     int? preReservedSlotToken,
   });
+  void _dispatchQueuedFollowUp(String sessionId);
   void cancelAgent({String? sessionId});
   Future<SessionRunOutcome> _runAgentForSession(ChatSession session);
   Future<bool> speakAssistantText(String markdown);

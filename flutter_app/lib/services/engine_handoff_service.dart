@@ -345,13 +345,33 @@ class EngineHandoffService {
         final toolName = tool.name.trim().toLowerCase();
 
         if (toolName == 'todo_write') {
-          final parsed = _parseTodoWrite(tool.input, prov);
-          if (parsed != null) {
-            latestTodos = parsed;
+          if (isError) {
+            allVerifications.add(
+              HandoffVerification(
+                command: 'todo_write',
+                passed: false,
+                summary: _summarizeCommandOutput(outputText, null, false),
+                provenance: prov,
+              ),
+            );
+          } else {
+            final parsed = _parseTodoWrite(tool.input, prov);
+            if (parsed != null) {
+              latestTodos = parsed;
+            }
           }
         } else if (toolName == 'read_file') {
           final path = _normalizePath(tool.input['path']?.toString());
-          if (path != null) {
+          if (isError) {
+            allVerifications.add(
+              HandoffVerification(
+                command: path != null ? 'read_file($path)' : 'read_file',
+                passed: false,
+                summary: _summarizeCommandOutput(outputText, null, false),
+                provenance: prov,
+              ),
+            );
+          } else if (path != null) {
             filesReadMap[path] = HandoffFileRef(
               path: path,
               action: 'read',
@@ -360,7 +380,16 @@ class EngineHandoffService {
           }
         } else if (toolName == 'write_file' || toolName == 'edit_file') {
           final path = _normalizePath(tool.input['path']?.toString());
-          if (path != null) {
+          if (isError) {
+            allVerifications.add(
+              HandoffVerification(
+                command: path != null ? '$toolName($path)' : toolName,
+                passed: false,
+                summary: _summarizeCommandOutput(outputText, null, false),
+                provenance: prov,
+              ),
+            );
+          } else if (path != null) {
             final diffSummary = _computeToolEditSummary(
               toolName: toolName,
               input: tool.input,
@@ -374,7 +403,25 @@ class EngineHandoffService {
             );
           }
         } else if (toolName == 'codex_file_change') {
-          _extractCodexFileChanges(tool.input, outputText, prov, filesChangedMap);
+          if (isError) {
+            final path = _normalizePath(tool.input['path']?.toString());
+            allVerifications.add(
+              HandoffVerification(
+                command:
+                    path != null ? 'codex_file_change($path)' : 'codex_file_change',
+                passed: false,
+                summary: _summarizeCommandOutput(outputText, null, false),
+                provenance: prov,
+              ),
+            );
+          } else {
+            _extractCodexFileChanges(
+              tool.input,
+              outputText,
+              prov,
+              filesChangedMap,
+            );
+          }
         } else if (toolName == 'bash' || toolName == 'codex_bash') {
           final cmd = tool.input['command']?.toString().trim() ?? '';
           if (cmd.isNotEmpty) {

@@ -146,7 +146,13 @@ List<Map<String, dynamic>> buildCrossEngineApiMessagesHelper(
 }
 
 /// Builds the prompt string passed to Codex CLI stdin for [session].
-String buildCodexPromptHelper(ChatSession session) {
+/// When [includeHistory] is true, always includes recent conversation context
+/// even if [session.codexThreadId] is set (used as a fallback if legacy thread
+/// state cannot be migrated into an isolated per-session `CODEX_HOME`).
+String buildCodexPromptHelper(
+  ChatSession session, {
+  bool includeHistory = false,
+}) {
   final textMessages = session.messages
       .where((m) =>
           !m.isSystemNotice &&
@@ -155,7 +161,8 @@ String buildCodexPromptHelper(ChatSession session) {
       .toList();
   if (textMessages.isEmpty) return '';
   final latest = textMessages.last.textContent.trim();
-  if (session.codexThreadId != null || textMessages.length <= 1) {
+  if ((!includeHistory && session.codexThreadId != null) ||
+      textMessages.length <= 1) {
     return latest;
   }
   final prior = textMessages.sublist(0, textMessages.length - 1);

@@ -49,13 +49,14 @@ void main() {
       }
 
       final sessionsDir = Directory('${tempDir.path}/clawchat_sessions');
-      final indexFile = File('${sessionsDir.path}/session_index.json');
+      final indexFile =
+          File('${sessionsDir.path}/${SessionIndexStore.indexFileName}');
       expect(await indexFile.exists(), isTrue);
 
       // Index file must NEVER appear as a session ID.
       final ids = await storage.getSessionIds();
       expect(ids, hasLength(10));
-      expect(ids, isNot(contains('session_index')));
+      expect(ids, isNot(contains(SessionIndexStore.indexFileName)));
 
       // Fresh SessionStorage instance: corrupt a session body file AFTER the
       // index was written. Because getSessionsSummary reads only the index,
@@ -88,8 +89,9 @@ void main() {
         messages: [ChatMessage.user('world')],
       ));
 
-      final indexFile =
-          File('${tempDir.path}/clawchat_sessions/session_index.json');
+      final indexFile = File(
+        '${tempDir.path}/clawchat_sessions/${SessionIndexStore.indexFileName}',
+      );
       await indexFile.writeAsString('{not valid json!!!');
 
       final restarted = SessionStorage();
@@ -178,10 +180,40 @@ void main() {
 
       final summaries = await storage.getSessionsSummary();
       expect(summaries.map((s) => s.id), ['keep_me']);
-      final indexFile =
-          File('${tempDir.path}/clawchat_sessions/session_index.json');
+      final indexFile = File(
+        '${tempDir.path}/clawchat_sessions/${SessionIndexStore.indexFileName}',
+      );
       final decoded = jsonDecode(await indexFile.readAsString()) as Map;
       expect((decoded['entries'] as Map).containsKey('drop_me'), isFalse);
+    });
+
+    test('valid session ID "session_index" coexists with metadata index without collision',
+        () async {
+      final storage = SessionStorage();
+      await storage.init();
+
+      await storage.saveSession(ChatSession(
+        id: 'session_index',
+        title: 'Imported Collision Session',
+        messages: [ChatMessage.user('must not be overwritten by index')],
+      ));
+
+      final sessionsDir = Directory('${tempDir.path}/clawchat_sessions');
+      final sessionFile = File('${sessionsDir.path}/session_index.json');
+      final indexFile =
+          File('${sessionsDir.path}/${SessionIndexStore.indexFileName}');
+      expect(await sessionFile.exists(), isTrue);
+      expect(await indexFile.exists(), isTrue);
+
+      final restarted = SessionStorage();
+      final ids = await restarted.getSessionIds();
+      expect(ids, contains('session_index'));
+      final loaded = await restarted.getSession('session_index');
+      expect(loaded?.title, 'Imported Collision Session');
+      expect(loaded?.messages.single.textContent,
+          'must not be overwritten by index');
+      final summaries = await restarted.getSessionsSummary();
+      expect(summaries.map((s) => s.id), contains('session_index'));
     });
 
     test('backup recovery and quarantine keep index and preview in sync',

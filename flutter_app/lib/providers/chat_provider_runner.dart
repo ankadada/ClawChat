@@ -95,14 +95,27 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
     try {
       await journal.persistInitialMarker();
       _safeNotify();
+      if (_disposed || runToken != run.runToken) {
+        return SessionRunOutcome.cancelled;
+      }
 
       // Start Android ForegroundService to keep streaming & tools alive in background.
+      var startedForegroundService = false;
       try {
         await NativeBridge.startAgentService(
           sessionId: session.id,
           sessionTitle: session.title,
         );
+        startedForegroundService = true;
       } catch (_) {}
+      if (_disposed || runToken != run.runToken) {
+        if (startedForegroundService) {
+          try {
+            await NativeBridge.stopAgentServiceForSession(session.id);
+          } catch (_) {}
+        }
+        return SessionRunOutcome.cancelled;
+      }
 
       for (var candidateIdx = 0;
           candidateIdx < modelCandidates.length;
@@ -125,6 +138,10 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
                   agentMode: turnAgentMode,
                 );
           runner.agentMode = turnAgentMode;
+          runner.fallbackFullPrompt = buildCodexPromptHelper(
+            session,
+            includeHistory: true,
+          );
           if (turnAgentMode == AgentMode.plan &&
               !runner.supportsReadOnlyPlanMode) {
             run.errorMessage = CodexPlanModeGuard.unsupportedMessage;
@@ -790,18 +807,6 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
             spokenText != null &&
             spokenText.trim().isNotEmpty) {
           unawaited(speakAssistantText(spokenText));
-        }
-      }
-      if (willRunQueuedFollowUp) {
-        final nextQueued = _queuedMessages.remove(session.id);
-        final nextAttachments = _queuedAttachments.remove(session.id);
-        if ((nextQueued != null && nextQueued.trim().isNotEmpty) ||
-            (nextAttachments != null && nextAttachments.isNotEmpty)) {
-          unawaited(sendMessage(
-            nextQueued ?? '',
-            attachments: nextAttachments,
-            sessionId: session.id,
-          ));
         }
       }
     }

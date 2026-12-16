@@ -159,12 +159,14 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
     String text, {
     List<PreparedAttachment>? attachments,
     String? sessionId,
+    bool preserveDraft = false,
     void Function(SendMessageStatus status)? onAdmission,
   }) =>
       _sendMessageInternal(
         text,
         attachments: attachments,
         sessionId: sessionId,
+        preserveDraft: preserveDraft,
         onAdmission: onAdmission,
       );
 
@@ -173,6 +175,7 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
     String text, {
     List<PreparedAttachment>? attachments,
     String? sessionId,
+    bool preserveDraft = false,
     void Function(SendMessageStatus status)? onAdmission,
     int? preReservedSlotToken,
   }) async {
@@ -223,7 +226,9 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
           _pendingAttachmentsBySession.remove(targetSession.id);
         }
         onAdmission?.call(SendMessageStatus.queued);
-        await saveDraft(targetSession.id, '');
+        if (!preserveDraft) {
+          await saveDraft(targetSession.id, '');
+        }
         _safeNotify();
         return SendMessageStatus.queued;
       }
@@ -267,7 +272,9 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
         ));
         targetSession.updatedAt = DateTime.now();
         onAdmission?.call(SendMessageStatus.accepted);
-        await saveDraft(targetSession.id, '');
+        if (!preserveDraft) {
+          await saveDraft(targetSession.id, '');
+        }
         await _storage.saveSession(targetSession);
         _safeNotify();
         return SendMessageStatus.accepted;
@@ -305,7 +312,9 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
           targetSession.autoTitle();
         }
         targetSession.updatedAt = DateTime.now();
-        await saveDraft(targetSession.id, '');
+        if (!preserveDraft) {
+          await saveDraft(targetSession.id, '');
+        }
         await _storage.saveSession(targetSession);
         _safeNotify();
         if (_disposed || _runStateFor(targetSession.id).runToken != preRunToken) {
@@ -319,6 +328,7 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
       } finally {
         if (ownedSlotToken != null) {
           _concurrencyGuard.release(targetSession.id, ownedSlotToken);
+          _dispatchQueuedFollowUp(targetSession.id);
         }
       }
       return SendMessageStatus.accepted;
@@ -390,7 +400,9 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
       if (attachments == null) {
         _pendingAttachmentsBySession.remove(targetSession.id);
       }
-      await saveDraft(targetSession.id, '');
+      if (!preserveDraft) {
+        await saveDraft(targetSession.id, '');
+      }
       await _storage.saveSession(targetSession);
       _safeNotify();
 
@@ -401,9 +413,33 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
     } finally {
       if (ownedSlotToken != null) {
         _concurrencyGuard.release(targetSession.id, ownedSlotToken);
+        _dispatchQueuedFollowUp(targetSession.id);
       }
     }
     return SendMessageStatus.accepted;
+  }
+
+  @override
+  void _dispatchQueuedFollowUp(String sessionId) {
+    if (_disposed) return;
+    final run = _existingRunState(sessionId);
+    if (run == null ||
+        run.lastRunOutcome != SessionRunOutcome.ok ||
+        isSessionRunning(sessionId) ||
+        _concurrencyGuard.isReserved(sessionId)) {
+      return;
+    }
+    final hasQueuedText = _queuedMessages[sessionId]?.trim().isNotEmpty ?? false;
+    final hasQueuedFiles = _queuedAttachments[sessionId]?.isNotEmpty ?? false;
+    if (!hasQueuedText && !hasQueuedFiles) return;
+    final nextQueued = _queuedMessages.remove(sessionId);
+    final nextAttachments = _queuedAttachments.remove(sessionId);
+    unawaited(_sendMessageInternal(
+      nextQueued ?? '',
+      attachments: nextAttachments ?? const [],
+      sessionId: sessionId,
+      preserveDraft: true,
+    ));
   }
 
   Iterable<String> _runningSessionIds() => _sessionRuns.entries
@@ -581,18 +617,6 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
           }
         } catch (_) {}
       }
-      if (willRunQueuedFollowUp) {
-        final nextQueued = _queuedMessages.remove(session.id);
-        final nextAttachments = _queuedAttachments.remove(session.id);
-        if ((nextQueued != null && nextQueued.trim().isNotEmpty) ||
-            (nextAttachments != null && nextAttachments.isNotEmpty)) {
-          unawaited(sendMessage(
-            nextQueued ?? '',
-            attachments: nextAttachments,
-            sessionId: session.id,
-          ));
-        }
-      }
     }
   }
 
@@ -638,6 +662,7 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
       await _runAgentForSession(session);
     } finally {
       _concurrencyGuard.release(session.id, slotToken);
+      _dispatchQueuedFollowUp(session.id);
     }
   }
 

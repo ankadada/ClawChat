@@ -5,6 +5,7 @@ import '../../app.dart';
 import '../../providers/chat_provider.dart';
 import '../../services/haptics_service.dart';
 import '../../services/native_feel_and_live_bridge.dart';
+import '../../services/performance_policy.dart';
 import '../../services/preferences_service.dart';
 import '../../services/ui_feel_prefs.dart';
 import 'settings_shared_widgets.dart';
@@ -56,9 +57,28 @@ class _AppearanceSettingsScreenState extends State<AppearanceSettingsScreen> {
 
   Future<void> _updateRefreshRateMode(String mode) async {
     await _feelPrefs.setRefreshRateMode(mode);
-    final updated = await NativeFeelAndLiveBridge.setRefreshRateMode(mode);
+    final policy = PerformancePolicy.instance;
+    policy.setRefreshRateMode(RefreshRateMode.fromStorageKey(mode));
+    final effective = policy.snapshot.effectiveRefreshRateMode.storageKey;
+    final updated = await NativeFeelAndLiveBridge.setRefreshRateMode(effective);
     if (!mounted) return;
     if (updated != null) {
+      policy.updateAndroidThermalStatus(updated.thermalStatus);
+      policy.setBatterySaver(updated.isPowerSaveMode);
+      setState(() => _perfStatus = updated);
+    }
+  }
+
+  Future<void> _updateThermalAutoDegrade(bool enabled) async {
+    await _feelPrefs.setThermalAutoDegrade(enabled);
+    final policy = PerformancePolicy.instance;
+    policy.setThermalAutoDegradeEnabled(enabled);
+    final effective = policy.snapshot.effectiveRefreshRateMode.storageKey;
+    final updated = await NativeFeelAndLiveBridge.setRefreshRateMode(effective);
+    if (!mounted) return;
+    if (updated != null) {
+      policy.updateAndroidThermalStatus(updated.thermalStatus);
+      policy.setBatterySaver(updated.isPowerSaveMode);
       setState(() => _perfStatus = updated);
     }
   }
@@ -451,7 +471,7 @@ class _AppearanceSettingsScreenState extends State<AppearanceSettingsScreen> {
                             : '当前温控：${_perfStatus!.thermalLabel}${_perfStatus!.isPowerSaveMode ? ' · 省电模式已开' : ''}',
                       ),
                       value: _feelPrefs.thermalAutoDegrade,
-                      onChanged: (v) => _feelPrefs.setThermalAutoDegrade(v),
+                      onChanged: _updateThermalAutoDegrade,
                     ),
                   ],
                 ),

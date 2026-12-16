@@ -3,8 +3,10 @@ import 'dart:async';
 import '../models/provider_profile.dart';
 import 'agent_service.dart';
 import 'codex_cli_service.dart';
+import 'codex_run_guard.dart';
 import 'floating_assist_prompts.dart';
 import 'llm_service.dart';
+import 'tools/tool_policy.dart';
 
 export 'floating_assist_prompts.dart';
 
@@ -31,6 +33,7 @@ class FloatingAssistCoordinator {
     required this.llmFactory,
     required this.codexFactory,
     required this.pushEvent,
+    this.agentModeProvider,
     this.flushInterval = const Duration(milliseconds: 45),
   });
 
@@ -43,6 +46,7 @@ class FloatingAssistCoordinator {
   final FloatingLlmFactory llmFactory;
   final FloatingCodexFactory codexFactory;
   final FloatingEventPusher pushEvent;
+  final AgentMode Function()? agentModeProvider;
   final Duration flushInterval;
 
   String? _activeRequestId;
@@ -253,7 +257,17 @@ class FloatingAssistCoordinator {
     required String system,
     required List<Map<String, dynamic>> messages,
   }) async {
+    final activeMode = agentModeProvider?.call() ?? AgentMode.action;
     final runner = codexFactory();
+    runner.agentMode = activeMode;
+    if (activeMode == AgentMode.plan && !runner.supportsReadOnlyPlanMode) {
+      await _finishWithError(
+        reqId,
+        CodexPlanModeGuard.unsupportedMessage,
+        modelLabel: activeModel,
+      );
+      return;
+    }
     _activeCodexRunner = runner;
     void cleanupRunner() {
       if (identical(_activeCodexRunner, runner)) {

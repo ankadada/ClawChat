@@ -198,6 +198,111 @@ class CodexHomeCoordinator {
     }
   }
 
+  static const String _homeReadyMarker = '.clawchat_home_ready';
+
+  /// Prepares [effectiveCodexHome] under [rootfsDir], copying managed auth
+  /// credentials and migrating matching legacy thread logs from the shared
+  /// primary home when upgrading an existing conversation.
+  ///
+  /// Returns `false` only when [threadId] was requested for a brand-new
+  /// isolated session home and no matching legacy thread state could be found
+  /// to migrate, signaling the runner to fall back to a fresh thread with full
+  /// conversation context.
+  static Future<bool> prepareSessionHome({
+    required String rootfsDir,
+    required String effectiveCodexHome,
+    String? threadId,
+  }) async {
+    final codexHomeHost = Directory('$rootfsDir$effectiveCodexHome');
+    final existedBefore = codexHomeHost.existsSync();
+    if (!existedBefore) {
+      codexHomeHost.createSync(recursive: true);
+    }
+    final cleanThread = threadId?.trim();
+    if (effectiveCodexHome == CodexCliService.managedCodexHomeGuest) {
+      return true;
+    }
+
+    final primaryHomePath =
+        '$rootfsDir${CodexCliService.managedCodexHomeGuest}';
+    for (final credName in const ['auth.json', 'credentials.json']) {
+      final src = File('$primaryHomePath/$credName');
+      if (src.existsSync() && !FileSystemEntity.isLinkSync(src.path)) {
+        try {
+          await src.copy('${codexHomeHost.path}/$credName');
+        } catch (_) {}
+      }
+    }
+
+    final marker = File('${codexHomeHost.path}/$_homeReadyMarker');
+    final alreadyManagedHome = existedBefore && marker.existsSync();
+    var hasThreadState =
+        cleanThread == null || cleanThread.isEmpty || alreadyManagedHome;
+
+    if (!hasThreadState) {
+      final migrated = await _migrateLegacyThreadFiles(
+        primaryHomePath: primaryHomePath,
+        targetHomePath: codexHomeHost.path,
+        threadId: cleanThread,
+      );
+      if (migrated) {
+        hasThreadState = true;
+      } else {
+        hasThreadState = _homeContainsThreadFile(
+          codexHomeHost.path,
+          cleanThread,
+        );
+      }
+    }
+
+    if (!marker.existsSync()) {
+      try {
+        await marker.writeAsString('v1\n');
+      } catch (_) {}
+    }
+    return hasThreadState;
+  }
+
+  static bool _homeContainsThreadFile(String homePath, String threadId) {
+    final sessionsDir = Directory('$homePath/sessions');
+    if (!sessionsDir.existsSync()) return false;
+    try {
+      for (final entity in sessionsDir.listSync(recursive: true, followLinks: false)) {
+        if (entity is File && entity.path.contains(threadId)) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  static Future<bool> _migrateLegacyThreadFiles({
+    required String primaryHomePath,
+    required String targetHomePath,
+    required String threadId,
+  }) async {
+    final legacySessionsDir = Directory('$primaryHomePath/sessions');
+    if (!legacySessionsDir.existsSync()) return false;
+    var copiedAny = false;
+    try {
+      final prefix = legacySessionsDir.path;
+      for (final entity in legacySessionsDir.listSync(recursive: true, followLinks: false)) {
+        if (entity is! File) continue;
+        if (!entity.path.contains(threadId)) continue;
+        final relative = entity.path.substring(prefix.length);
+        final dest = File('$targetHomePath/sessions$relative');
+        if (!dest.parent.existsSync()) {
+          dest.parent.createSync(recursive: true);
+        }
+        if (!dest.existsSync()) {
+          await entity.copy(dest.path);
+        }
+        copiedAny = true;
+      }
+    } catch (_) {}
+    return copiedAny;
+  }
+
   static void resetForTesting() {
     for (final state in _locks.values) {
       while (state.waiters.isNotEmpty) {

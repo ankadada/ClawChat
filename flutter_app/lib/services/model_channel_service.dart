@@ -246,9 +246,17 @@ class ModelChannelService {
               existing.savedModels,
               ensureModel: nextModel,
             );
+      final normalizedOldBase =
+          existing.baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+      final normalizedNewBase =
+          channel.baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
+      final sameEndpoint = normalizedOldBase == normalizedNewBase;
+      final resolvedApiKey = apiKey.isNotEmpty
+          ? apiKey
+          : (sameEndpoint ? existing.apiKey : '');
       return existing.copyWith(
         apiFormat: apiFormat,
-        apiKey: apiKey.isNotEmpty ? apiKey : existing.apiKey,
+        apiKey: resolvedApiKey,
         baseUrl: channel.baseUrl,
         model: nextModel,
         savedModels: mergedSaved,
@@ -321,11 +329,6 @@ class ModelChannelService {
           (p) =>
               linkedIds.contains(p.id) &&
               p.apiFormat == ProviderProfile.codexCliFormat,
-        );
-      }
-      if (codexIdx < 0) {
-        codexIdx = profiles.indexWhere(
-          (p) => p.apiFormat == ProviderProfile.codexCliFormat,
         );
       }
 

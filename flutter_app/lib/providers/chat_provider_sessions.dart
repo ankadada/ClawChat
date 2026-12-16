@@ -309,6 +309,9 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
     } finally {
       _concurrencyGuard.release(activeSlotKey, slotToken);
       _runningScheduledTaskIds.remove(task.id);
+      if (sessionId != null) {
+        _dispatchQueuedFollowUp(sessionId);
+      }
     }
   }
 
@@ -436,11 +439,13 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
     _safeNotify();
   }
 
-  Future<void> switchProfile(String profileId) async {
+  Future<void> switchProfile(String profileId, {String? sessionId}) async {
     await _prefs.init();
     final previousId = _prefs.activeProfileId;
     await _prefs.setActiveProfileId(profileId);
-    final session = currentSession;
+    final session = sessionId != null
+        ? _sessions.where((s) => s.id == sessionId).firstOrNull
+        : currentSession;
     final hasSessionOverride = session != null &&
         (session.modelOverride != null ||
             session.baseUrlOverride != null ||
