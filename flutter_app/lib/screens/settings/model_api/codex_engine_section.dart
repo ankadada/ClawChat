@@ -317,13 +317,173 @@ extension _ModelApiMediaCodexSection on _ModelApiSettingsScreenState {
     );
   }
 
+  Future<void> _showCodexAuthGuidanceDialog() async {
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Codex CLI 鉴权与接入说明'),
+        content: const SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '1. 推荐方式：绑定共享模型通道（BYOK 代理）',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              SizedBox(height: 4),
+              Text(
+                '在上方「共享模型通道」填写一次 Base URL 与 API Key，再点击「快速绑定」即可自动同步到 Codex CLI。密钥仅保存在系统加密存储中，运行时通过进程环境变量 CLAWCHAT_CODEX_API_KEY 注入，永不写入 config.toml。',
+              ),
+              SizedBox(height: 12),
+              Text(
+                '2. 官方 ChatGPT OAuth 模式',
+                style: TextStyle(fontWeight: FontWeight.w700),
+              ),
+              SizedBox(height: 4),
+              Text(
+                '若不填写自定义 Base URL，可在终端中执行 codex login 完成官方账号 OAuth 登录，此时无需填写 API Key。',
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('知道了'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _quickBindCodexToChannel() async {
+    if (_channels.isEmpty) {
+      await _openChannelEditor(defaultSyncToCodex: true);
+      return;
+    }
+    final selected = await showModalBottomSheet<ModelChannel>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '选择要绑定到 Codex CLI 的共享通道',
+                style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+              ),
+              const SizedBox(height: 8),
+              for (final channel in _channels)
+                ListTile(
+                  key: ValueKey('codex-bind-option-${channel.id}'),
+                  leading: const Icon(Icons.hub_rounded),
+                  title: Text(channel.displayName),
+                  subtitle: Text(
+                    '${channel.hostLabel} · ${channel.models.length} 个模型',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  trailing: (_channelHasKey[channel.id] ?? false)
+                      ? const Icon(Icons.lock_outline, size: 18)
+                      : const Icon(Icons.warning_amber_rounded, size: 18),
+                  onTap: () => Navigator.of(ctx).pop(channel),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted || selected == null) return;
+    await _syncChannel(
+      selected,
+      syncDirect: false,
+      syncCodex: true,
+      syncMedia: false,
+      targetCodexProfileId: _editingProfileId,
+    );
+  }
+
+  Widget _codexDiagnosticRow(
+    ThemeData theme, {
+    required IconData icon,
+    required String label,
+    required String value,
+    required Color statusColor,
+  }) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 15, color: statusColor),
+          const SizedBox(width: 6),
+          Text(
+            '$label：',
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+          Expanded(
+            child: Text(
+              value,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurface,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _codexCliStatusPanel(ThemeData theme) {
     final status = _codexStatus;
     final installed = status?.installed == true;
     final missingHost = installed && status?.codeModeHostInstalled == false;
     final ready = installed && !missingHost;
     final cs = theme.colorScheme;
-    final accentColor = ready ? const Color(0xFF16A34A) : cs.primary;
+    const okColor = Color(0xFF16A34A);
+    const warnColor = Color(0xFFD97706);
+    final accentColor = ready ? okColor : cs.primary;
+
+    final linkedChannel = _channelLinkedToProfile(_editingProfileId);
+    final hasBaseUrl = _baseUrlController.text.trim().isNotEmpty;
+    final hasApiKey = _apiKeyController.text.trim().isNotEmpty;
+    final bool authReady;
+    final String authSummary;
+    if (linkedChannel != null && hasApiKey) {
+      authReady = true;
+      authSummary = '已同步共享通道「${linkedChannel.displayName}」（环境变量注入）';
+    } else if (hasBaseUrl && hasApiKey) {
+      authReady = true;
+      authSummary = 'BYOK 代理凭据已就绪（环境变量注入，不落盘）';
+    } else if (hasBaseUrl && !hasApiKey) {
+      authReady = false;
+      authSummary = '已设自定义 Base URL，缺少 API Key（建议绑定共享通道）';
+    } else {
+      authReady = true;
+      authSummary = 'ChatGPT OAuth 模式（或绑定共享通道切换 BYOK）';
+    }
+
+    final binaryText = _checkingCodex
+        ? '正在检测...'
+        : installed
+            ? '已安装${status?.arch != null ? ' (${status!.arch})' : ''} · ${status?.binaryPath ?? CodexCliService.defaultInstallBinary}'
+            : '未安装';
+    final versionText = _checkingCodex
+        ? '检测中...'
+        : !installed
+            ? '未检测到版本'
+            : '${status?.version ?? '已检测到二进制'}${missingHost ? ' · 缺少 Code Mode 组件' : ' · Code Mode 就绪'}';
 
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
@@ -355,18 +515,19 @@ extension _ModelApiMediaCodexSection on _ModelApiSettingsScreenState {
                         : _checkingCodex
                             ? '正在检测本地官方 Codex CLI...'
                             : ready
-                                ? '官方 Codex CLI 已就绪'
+                                ? '官方 Codex CLI 诊断面板 · 已就绪'
                                 : missingHost
                                     ? '官方 Codex CLI 缺少 Code Mode 运行组件'
                                     : '尚未安装官方 Codex CLI',
                     style: theme.textTheme.bodyMedium?.copyWith(
-                      fontWeight: FontWeight.w600,
+                      fontWeight: FontWeight.w700,
                       color: accentColor,
                     ),
                   ),
                 ),
                 if (!_installingCodex)
                   IconButton(
+                    key: const ValueKey('codex-cli-refresh-button'),
                     tooltip: '重新检测',
                     visualDensity: VisualDensity.compact,
                     constraints:
@@ -376,17 +537,31 @@ extension _ModelApiMediaCodexSection on _ModelApiSettingsScreenState {
                   ),
               ],
             ),
-            if (installed && status?.version != null) ...[
-              const SizedBox(height: 2),
-              Text(
-                '${status!.version} · ${status.binaryPath ?? CodexCliService.defaultInstallBinary}',
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: cs.onSurfaceVariant,
-                ),
-              ),
-            ] else if (!installed && status?.error != null && !_installingCodex) ...[
+            const SizedBox(height: 6),
+            _codexDiagnosticRow(
+              theme,
+              icon: installed
+                  ? Icons.check_circle_rounded
+                  : Icons.cancel_outlined,
+              label: '二进制状态',
+              value: binaryText,
+              statusColor: installed ? okColor : cs.error,
+            ),
+            _codexDiagnosticRow(
+              theme,
+              icon: ready ? Icons.verified_outlined : Icons.info_outline,
+              label: '检测版本',
+              value: versionText,
+              statusColor: ready ? okColor : warnColor,
+            ),
+            _codexDiagnosticRow(
+              theme,
+              icon: authReady ? Icons.lock_outline : Icons.warning_amber_rounded,
+              label: '鉴权/通道',
+              value: authSummary,
+              statusColor: authReady ? okColor : warnColor,
+            ),
+            if (!installed && status?.error != null && !_installingCodex) ...[
               const SizedBox(height: 4),
               Text(
                 status!.error!,
@@ -397,30 +572,50 @@ extension _ModelApiMediaCodexSection on _ModelApiSettingsScreenState {
                 ),
               ),
             ],
-            const SizedBox(height: 6),
-            Text(
-              missingHost
-                  ? 'GPT-6 / Code Mode 模型（如 gpt-6.2-sol）依赖 codex-code-mode-host 才能调用工具与 MCP；点击下方补装，或在聊天时会自动补装。'
-                  : '在下方填好 API Key、Base URL 与模型即可在聊天中直接使用；API Key 仅通过进程环境变量注入，不会写入 config.toml。',
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: cs.onSurfaceVariant,
-              ),
-            ),
             if (_installingCodex) ...[
               const SizedBox(height: 10),
               const LinearProgressIndicator(),
-            ] else if (!ready) ...[
+            ] else ...[
               const SizedBox(height: 10),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.tonalIcon(
-                  key: const ValueKey('codex-cli-install-button'),
-                  onPressed: _installCodexCli,
-                  icon: const Icon(Icons.download_rounded, size: 18),
-                  label: Text(
-                    missingHost ? '补装 Code Mode 运行组件' : '一键安装官方 Codex CLI',
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (!ready)
+                    FilledButton.tonalIcon(
+                      key: const ValueKey('codex-cli-install-button'),
+                      style: FilledButton.styleFrom(
+                        visualDensity: VisualDensity.compact,
+                      ),
+                      onPressed: _installCodexCli,
+                      icon: const Icon(Icons.download_rounded, size: 17),
+                      label: Text(
+                        missingHost ? '补装 Code Mode 组件' : '一键安装 Codex CLI',
+                      ),
+                    ),
+                  FilledButton.tonalIcon(
+                    key: const ValueKey('codex-bind-channel-button'),
+                    style: FilledButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () => unawaited(_quickBindCodexToChannel()),
+                    icon: const Icon(Icons.hub_outlined, size: 17),
+                    label: Text(
+                      linkedChannel != null
+                          ? '切换绑定通道'
+                          : (_channels.isNotEmpty ? '快速绑定共享通道' : '新建共享通道并绑定'),
+                    ),
                   ),
-                ),
+                  OutlinedButton.icon(
+                    key: const ValueKey('codex-auth-guidance-button'),
+                    style: OutlinedButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () => unawaited(_showCodexAuthGuidanceDialog()),
+                    icon: const Icon(Icons.help_outline_rounded, size: 16),
+                    label: const Text('鉴权指引'),
+                  ),
+                ],
               ),
             ],
           ],
