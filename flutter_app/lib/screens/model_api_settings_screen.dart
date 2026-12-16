@@ -11,13 +11,16 @@ import '../l10n/app_strings.dart';
 import '../layout/foldable_layout.dart';
 import '../services/capability_summary.dart';
 import '../services/codex_cli_service.dart';
+import '../models/model_channel.dart';
 import '../models/provider_profile.dart';
 import '../providers/chat_provider.dart';
 import '../models/model_capabilities.dart' show ProviderKind;
 import '../services/fallback_model_selection.dart' show ModelListFetcher;
 import '../services/llm_service.dart';
+import '../services/model_channel_service.dart';
 import '../services/preferences_service.dart';
 
+part 'settings/model_api/shared_channels_section.dart';
 part 'settings/model_api/provider_editor_sheet.dart';
 part 'settings/model_api/codex_engine_section.dart';
 part 'settings/model_api/advanced_model_section.dart';
@@ -42,6 +45,10 @@ class ModelApiSettingsScreen extends StatefulWidget {
 
 class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
   final _prefs = PreferencesService();
+  late final _channelService = ModelChannelService(
+    preferencesService: _prefs,
+    modelFetcher: widget.modelFetcher,
+  );
   final _nameController = TextEditingController();
   final _apiKeyController = TextEditingController();
   final _baseUrlController = TextEditingController();
@@ -81,6 +88,10 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
   List<String> _videoGenModels = [];
   List<String> _cachedMediaCatalog = [];
   String? _cachedMediaCatalogProfileId;
+  List<ModelChannel> _channels = [];
+  Map<String, bool> _channelHasKey = {};
+  String? _syncingChannelId;
+  String? _fetchingChannelId;
 
   static const _validContextTokenBudgets =
       PreferencesService.validContextTokenBudgets;
@@ -145,6 +156,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
         _fallbackModelsController.text = _prefs.fallbackModels.join(', ');
         _loadError = null;
       });
+      await _reloadSharedChannels();
     } catch (_) {
       if (mounted && generation == _loadGeneration) {
         setState(() => _loadError = AppStrings.modelSettingsLoadFailed);
@@ -663,6 +675,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                                       child: Column(
                                         children: [
                                           _profileList(theme),
+                                          _sharedChannelsSection(theme),
                                           _mediaModelsSettings(theme),
                                         ],
                                       ),
@@ -699,6 +712,7 @@ class _ModelApiSettingsScreenState extends State<ModelApiSettingsScreen> {
                           ),
                         _profileList(theme),
                         _profileForm(theme),
+                        _sharedChannelsSection(theme),
                         _auxAndFallbackModelsSettings(theme),
                         _mediaModelsSettings(theme),
                         _advancedSettings(theme),
