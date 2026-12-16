@@ -212,8 +212,16 @@ class ModelChannelService {
     final channel = channels[channelIndex];
     final apiKey = await readApiKey(channel.id);
 
-    final shouldSyncCodex = syncCodex ?? channel.syncToCodex;
-    final shouldSyncMedia = syncMedia ?? channel.syncToMedia;
+    final trimmedChannelUrl = channel.baseUrl.trim();
+    final isOfficialAnthropicChannel =
+        channel.apiFormat == ProviderProfile.anthropicFormat &&
+            (trimmedChannelUrl.isEmpty ||
+                Uri.tryParse(trimmedChannelUrl)?.host.toLowerCase() ==
+                    'api.anthropic.com');
+    final shouldSyncCodex =
+        (syncCodex ?? channel.syncToCodex) && !isOfficialAnthropicChannel;
+    final shouldSyncMedia =
+        (syncMedia ?? channel.syncToMedia) && !isOfficialAnthropicChannel;
 
     final profiles = List<ProviderProfile>.from(_prefsService.profiles);
     final linkedIds = List<String>.from(channel.linkedProfileIds);
@@ -396,11 +404,12 @@ class ModelChannelService {
         !(p.apiFormat == ProviderProfile.anthropicFormat &&
             p.baseUrl.trim().isEmpty);
 
-    // If the currently bound media profile became an incompatible blank-URL
-    // Anthropic profile during this sync, unbind it so its Anthropic key is
-    // never sent to OpenAI's default media endpoint.
+    // If a profile updated by THIS sync became an incompatible blank-URL
+    // Anthropic profile while bound as mediaProfileId, unbind it so its
+    // Anthropic key is never routed to OpenAI's default media endpoint.
+    // Unrelated explicit media selections are never touched.
     final currentMediaId = _prefsService.mediaProfileId;
-    if (currentMediaId != null) {
+    if (currentMediaId != null && updatedDirectIds.contains(currentMediaId)) {
       final currentMedia =
           profiles.where((p) => p.id == currentMediaId).firstOrNull;
       if (currentMedia != null && !isMediaCompatibleProfile(currentMedia)) {

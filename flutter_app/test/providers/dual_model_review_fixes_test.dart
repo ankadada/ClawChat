@@ -958,6 +958,58 @@ void main() {
     prefs.imageGenModels = const ['gpt-image-1'];
     final mediaErr = await ImageGenTool(prefs).execute({'prompt': 'cat'});
     expect(mediaErr, contains('Anthropic'));
+
+    // Round 4 #1: keyed blank-URL Anthropic channel with both syncToCodex &
+    // syncToMedia enabled must NEVER copy the Anthropic key into Codex or bind
+    // mediaProfileId.
+    final keyedBlankAnt = ModelChannel(
+      id: 'ch_ant_keyed_blank',
+      name: 'Keyed Official Anthropic',
+      baseUrl: '',
+      apiFormat: ProviderProfile.anthropicFormat,
+      models: const ['claude-sonnet-4'],
+      syncToCodex: true,
+      syncToMedia: true,
+    );
+    await service.saveChannel(keyedBlankAnt, apiKey: 'sk-ant-real-secret');
+    final keyedResult = await service.syncChannelToProfiles(keyedBlankAnt.id);
+    expect(keyedResult.codexProfileId, isNull);
+    expect(keyedResult.mediaProfileId, isNull);
+    expect(
+      prefs.profiles.where((p) => p.apiFormat == ProviderProfile.codexCliFormat),
+      isEmpty,
+    );
+
+    // Round 4 #2: unrelated bindCodexProfileToChannel must NOT clear an
+    // explicit blank-URL Anthropic mediaProfileId selection.
+    prefs.mediaProfileId = antProfile.id;
+    final codexProfile = ProviderProfile(
+      id: 'codex_unrelated',
+      name: 'Codex Unrelated',
+      apiFormat: ProviderProfile.codexCliFormat,
+      baseUrl: 'https://gw.example/v1',
+      apiKey: 'sk-gw',
+      model: 'gpt-5-codex',
+      maxTokens: 4096,
+      thinkingBudget: 0,
+      temperature: 0.7,
+    );
+    await prefs.setProfiles([...prefs.profiles, codexProfile]);
+    final gwChannel = ModelChannel(
+      id: 'ch_gw_codex',
+      name: 'GW Codex',
+      baseUrl: 'https://gw.example/v1',
+      apiFormat: ProviderProfile.openaiFormat,
+      models: const ['gpt-5-codex'],
+      syncToCodex: true,
+      syncToMedia: false,
+    );
+    await service.saveChannel(gwChannel, apiKey: 'sk-gw-2');
+    await service.bindCodexProfileToChannel(
+      channelId: gwChannel.id,
+      codexProfileId: codexProfile.id,
+    );
+    expect(prefs.mediaProfileId, antProfile.id);
   });
 
   test('round3 #2 endpoint comparison preserves query parameters across tenants',
@@ -992,17 +1044,22 @@ void main() {
     expect(updated.apiKey, isEmpty);
   });
 
-  test('round3 #3 post-admission save failure on automatic follow-up does not duplicate queue',
+  test('round3 #3 post-admission save failure on automatic follow-up surfaces error without duplicating queue',
       () async {
-    var failQueuedSave = false;
+    final saveFailed = Completer<void>();
+    late ChatProvider provider;
     final storage = SessionStorage(beforeCommitForTesting: (_) async {
-      if (failQueuedSave) {
-        failQueuedSave = false;
+      final hasFollowUp = provider.currentSession?.messages.any(
+            (m) => m.role == 'user' && m.textContent == 'follow-up admitted once',
+          ) ??
+          false;
+      if (hasFollowUp && !saveFailed.isCompleted) {
+        saveFailed.complete();
         throw const FileSystemException('simulated post-admission disk error');
       }
     });
     final controllers = <StreamController<AgentEvent>>[];
-    final provider = ChatProvider(
+    provider = ChatProvider(
       storage: storage,
       enableScheduleTicker: false,
       draftStore: DraftStore(storage: _InMemoryDraftStorage()),
@@ -1034,12 +1091,15 @@ void main() {
     controllers.first.add(AgentTextDelta('done 1'));
     controllers.first.add(AgentComplete('done 1'));
     await controllers.first.close();
-    // Arm failure right before follow-up persists its already-admitted user msg.
-    failQueuedSave = true;
     await turn1;
-    await Future<void>.delayed(const Duration(milliseconds: 120));
 
-    // Message was appended once on admission and must NOT be re-queued.
+    await saveFailed.future.timeout(const Duration(seconds: 2));
+    await until(() => provider.agentStatus == AgentStatus.error);
+
+    // No second runner started, error surfaced cleanly, message appended once
+    // and NOT duplicated back into the queue.
+    expect(controllers.length, 1);
+    expect(provider.errorMessage, contains('自动发送排队消息失败'));
     final userTexts = provider.currentSession!.messages
         .where((m) => m.role == 'user')
         .map((m) => m.textContent)

@@ -1,29 +1,7 @@
 part of 'chat_provider.dart';
 
-({String kind, String prompt})? _parseDirectMediaSlashCommand(
-  String raw,
-) {
-  final trimmed = raw.trim();
-  final imgMatch = RegExp(
-    r'^/(?:image|img|画图)\s+(.+)$',
-    caseSensitive: false,
-    dotAll: true,
-  ).firstMatch(trimmed);
-  if (imgMatch != null) {
-    final prompt = imgMatch.group(1)!.trim();
-    if (prompt.isNotEmpty) return (kind: 'image', prompt: prompt);
-  }
-  final vidMatch = RegExp(
-    r'^/(?:video|vid|视频)\s+(.+)$',
-    caseSensitive: false,
-    dotAll: true,
-  ).firstMatch(trimmed);
-  if (vidMatch != null) {
-    final prompt = vidMatch.group(1)!.trim();
-    if (prompt.isNotEmpty) return (kind: 'video', prompt: prompt);
-  }
-  return null;
-}
+({String kind, String prompt})? _parseDirectMediaSlashCommand(String raw) =>
+    parseDirectMediaSlashCommandHelper(raw);
 
 /// Transcribes a recorded host audio file via the user's configured STT
 /// models and removes the temporary cache file afterwards.
@@ -477,9 +455,19 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
       if (!admitted && status == SendMessageStatus.rejected) {
         _restoreQueuedFollowUpIfEmpty(sessionId, nextQueued, nextAttachments);
       }
-    }).catchError((Object _) {
+    }).catchError((Object e) {
+      if (_disposed) return;
       if (!admitted) {
         _restoreQueuedFollowUpIfEmpty(sessionId, nextQueued, nextAttachments);
+        return;
+      }
+      if (!isSessionRunning(sessionId)) {
+        final runState = _runStateFor(sessionId);
+        runState.status = AgentStatus.error;
+        runState.errorMessage = '自动发送排队消息失败：$e';
+        runState.lastRunOutcome = SessionRunOutcome.error;
+        runState.lastRunOutcomeSummary = '$e';
+        _safeNotify();
       }
     }));
   }

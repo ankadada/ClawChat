@@ -178,3 +178,28 @@ String buildCodexPromptHelper(
     ..write(latest);
   return buf.toString();
 }
+
+/// Parses direct slash media commands (`/image`, `/img`, `/画图`, `/video`,
+/// `/vid`, `/视频`).
+({String kind, String prompt})? parseDirectMediaSlashCommandHelper(String raw) {
+  final trimmed = raw.trim();
+  final imgMatch = RegExp(
+    r'^/(?:image|img|画图)\s+(.+)$',
+    caseSensitive: false,
+    dotAll: true,
+  ).firstMatch(trimmed);
+  if (imgMatch != null) {
+    final prompt = imgMatch.group(1)!.trim();
+    if (prompt.isNotEmpty) return (kind: 'image', prompt: prompt);
+  }
+  final vidMatch = RegExp(
+    r'^/(?:video|vid|视频)\s+(.+)$',
+    caseSensitive: false,
+    dotAll: true,
+  ).firstMatch(trimmed);
+  if (vidMatch != null) {
+    final prompt = vidMatch.group(1)!.trim();
+    if (prompt.isNotEmpty) return (kind: 'video', prompt: prompt);
+  }
+  return null;
+}
