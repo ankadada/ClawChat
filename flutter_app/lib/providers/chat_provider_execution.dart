@@ -461,17 +461,26 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
     if (!hasQueuedText && !hasQueuedFiles) return;
     final nextQueued = _queuedMessages.remove(sessionId);
     final nextAttachments = _queuedAttachments.remove(sessionId);
+    var admitted = false;
     unawaited(_sendMessageInternal(
       nextQueued ?? '',
       attachments: nextAttachments ?? const [],
       sessionId: sessionId,
       preserveDraft: true,
+      onAdmission: (status) {
+        if (status == SendMessageStatus.accepted ||
+            status == SendMessageStatus.queued) {
+          admitted = true;
+        }
+      },
     ).then((status) {
-      if (status == SendMessageStatus.rejected) {
+      if (!admitted && status == SendMessageStatus.rejected) {
         _restoreQueuedFollowUpIfEmpty(sessionId, nextQueued, nextAttachments);
       }
     }).catchError((Object _) {
-      _restoreQueuedFollowUpIfEmpty(sessionId, nextQueued, nextAttachments);
+      if (!admitted) {
+        _restoreQueuedFollowUpIfEmpty(sessionId, nextQueued, nextAttachments);
+      }
     }));
   }
 

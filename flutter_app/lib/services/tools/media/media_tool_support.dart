@@ -97,6 +97,12 @@ class _MediaToolSupport {
       );
     }
     final rawBaseUrl = profile.baseUrl.trim();
+    if (rawBaseUrl.isEmpty &&
+        profile.apiFormat == ProviderProfile.anthropicFormat) {
+      throw const _MediaConfigException(
+        '当前多模态代理为未填写自定义地址的 Anthropic 官方档案，无法直接路由至 OpenAI 兼容多模态接口。请在「设置 → 模型与 API → 多模态模型」切换至 OpenAI 兼容代理或填写聚合网关地址。',
+      );
+    }
     final baseUrl = rawBaseUrl.isNotEmpty
         ? rawBaseUrl
         : 'https://api.openai.com/v1';

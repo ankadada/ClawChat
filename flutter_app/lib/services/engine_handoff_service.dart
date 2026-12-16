@@ -284,30 +284,32 @@ class EngineHandoffService {
   }) {
     final resolvedTarget = targetEngine ?? sourceEngine.opposite;
 
-    // Index all tool results chronologically per toolUseId so reused IDs
-    // across separate turns never overwrite earlier or later outcomes.
-    final resultsByToolId = <String, List<({int msgIdx, ToolResultContent result})>>{};
+    // Associate each ToolResultContent with the most recent preceding unmatched
+    // ToolUseContent of the same tool ID so incomplete calls never steal a
+    // later turn's result when IDs are reused across runs.
+    final pendingUsesByToolId = <String, List<(int, int)>>{};
+    final matchedResultsByUseKey = <(int, int), ToolResultContent>{};
     for (var msgIdx = 0; msgIdx < session.messages.length; msgIdx++) {
       final msg = session.messages[msgIdx];
       if (msg.isSystemNotice || msg.hasAssistantError) continue;
+      if (msg.role == 'assistant') {
+        final uses = msg.toolUses;
+        for (var toolIdx = 0; toolIdx < uses.length; toolIdx++) {
+          final id = uses[toolIdx].id;
+          if (id.isNotEmpty) {
+            pendingUsesByToolId
+                .putIfAbsent(id, () => [])
+                .add((msgIdx, toolIdx));
+          }
+        }
+      }
       for (final res in msg.toolResults) {
-        if (res.toolUseId.isNotEmpty) {
-          resultsByToolId
-              .putIfAbsent(res.toolUseId, () => [])
-              .add((msgIdx: msgIdx, result: res));
+        if (res.toolUseId.isEmpty) continue;
+        final stack = pendingUsesByToolId[res.toolUseId];
+        if (stack != null && stack.isNotEmpty) {
+          matchedResultsByUseKey[stack.removeLast()] = res;
         }
       }
-    }
-
-    ToolResultContent? consumeNextResult(String toolId, int afterMsgIdx) {
-      final queue = resultsByToolId[toolId];
-      if (queue == null || queue.isEmpty) return null;
-      for (var i = 0; i < queue.length; i++) {
-        if (queue[i].msgIdx >= afterMsgIdx) {
-          return queue.removeAt(i).result;
-        }
-      }
-      return null;
     }
 
     final goals = <HandoffGoalItem>[];
@@ -354,10 +356,18 @@ class EngineHandoffService {
           toolName: tool.name,
           toolUseId: tool.id,
         );
-        final matchedResult = consumeNextResult(tool.id, msgIdx);
+        final matchedResult = matchedResultsByUseKey[(msgIdx, toolIdx)];
         final outputText = matchedResult?.output ?? tool.output ?? '';
+        final hasInlineOutcome =
+            matchedResult != null || outputText.trim().isNotEmpty;
         final isError = matchedResult?.isError ?? tool.isError;
         final toolName = tool.name.trim().toLowerCase();
+
+        if (!hasInlineOutcome && !isError) {
+          // Incomplete tool call without any persisted result: never report as
+          // completed work.
+          continue;
+        }
 
         if (toolName == 'todo_write') {
           if (isError) {

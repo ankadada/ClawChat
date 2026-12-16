@@ -261,7 +261,8 @@ class ModelChannelService {
         }
         final portPart = uri.hasPort ? ':${uri.port}' : '';
         final pathPart = uri.path.replaceAll(RegExp(r'/+$'), '');
-        return '${uri.scheme.toLowerCase()}://${uri.host.toLowerCase()}$portPart$pathPart';
+        final queryPart = uri.hasQuery ? '?${uri.query}' : '';
+        return '${uri.scheme.toLowerCase()}://${uri.host.toLowerCase()}$portPart$pathPart$queryPart';
       }
 
       final sameProviderEndpoint = existing.apiFormat == apiFormat &&
@@ -391,20 +392,48 @@ class ModelChannelService {
     await _prefsService.setProfiles(profiles);
 
     // 3. Multimodal Media profile binding.
+    bool isMediaCompatibleProfile(ProviderProfile p) =>
+        !(p.apiFormat == ProviderProfile.anthropicFormat &&
+            p.baseUrl.trim().isEmpty);
+
+    // If the currently bound media profile became an incompatible blank-URL
+    // Anthropic profile during this sync, unbind it so its Anthropic key is
+    // never sent to OpenAI's default media endpoint.
+    final currentMediaId = _prefsService.mediaProfileId;
+    if (currentMediaId != null) {
+      final currentMedia =
+          profiles.where((p) => p.id == currentMediaId).firstOrNull;
+      if (currentMedia != null && !isMediaCompatibleProfile(currentMedia)) {
+        _prefsService.mediaProfileId = null;
+      }
+    }
+
     String? syncedMediaProfileId;
     if (shouldSyncMedia) {
-      if (updatedDirectIds.isNotEmpty) {
-        syncedMediaProfileId = updatedDirectIds.first;
-      } else {
+      for (final id in updatedDirectIds) {
+        final match = profiles.where((p) => p.id == id).firstOrNull;
+        if (match != null && isMediaCompatibleProfile(match)) {
+          syncedMediaProfileId = match.id;
+          break;
+        }
+      }
+      if (syncedMediaProfileId == null) {
         for (final id in cleanedLinkedIds) {
           final match = profiles.where((p) => p.id == id).firstOrNull;
           if (match != null &&
-              match.apiFormat != ProviderProfile.codexCliFormat) {
+              match.apiFormat != ProviderProfile.codexCliFormat &&
+              isMediaCompatibleProfile(match)) {
             syncedMediaProfileId = match.id;
             break;
           }
         }
-        syncedMediaProfileId ??= syncedCodexId;
+      }
+      if (syncedMediaProfileId == null && syncedCodexId != null) {
+        final codexMatch =
+            profiles.where((p) => p.id == syncedCodexId).firstOrNull;
+        if (codexMatch != null && isMediaCompatibleProfile(codexMatch)) {
+          syncedMediaProfileId = codexMatch.id;
+        }
       }
       if (syncedMediaProfileId != null) {
         _prefsService.mediaProfileId = syncedMediaProfileId;

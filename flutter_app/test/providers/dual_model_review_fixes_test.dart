@@ -22,6 +22,7 @@ import 'package:clawchat/services/performance_policy.dart';
 import 'package:clawchat/services/preferences_service.dart';
 import 'package:clawchat/services/session_storage.dart';
 import 'package:clawchat/services/skill_service.dart';
+import 'package:clawchat/services/tools/media_tools.dart';
 import 'package:clawchat/services/tools/tool_policy.dart';
 import 'package:clawchat/services/tools/tool_registry.dart';
 import 'package:clawchat/services/ui_feel_prefs.dart';
@@ -918,5 +919,185 @@ void main() {
     final failedCommands =
         packet.verifications.where((v) => !v.passed).map((v) => v.command).toSet();
     expect(failedCommands, containsAll(['edit_file(lib/c.dart)', 'edit_file(lib/b.dart)']));
+  });
+
+  test('round3 #1 blank Anthropic channel never binds mediaProfileId & media rejects blank Anthropic profile',
+      () async {
+    final prefs = PreferencesService();
+    await prefs.init();
+    final antProfile = prefs.activeProfile.copyWith(
+      apiFormat: ProviderProfile.anthropicFormat,
+      baseUrl: 'https://api.anthropic.com',
+      apiKey: 'sk-ant-explicit-key',
+    );
+    await prefs.updateActiveProfile(antProfile);
+    prefs.mediaProfileId = antProfile.id;
+
+    final service = ModelChannelService(preferencesService: prefs);
+    final blankAntChannel = ModelChannel(
+      id: 'ch_ant_blank',
+      name: 'Anthropic Official',
+      baseUrl: '',
+      apiFormat: ProviderProfile.anthropicFormat,
+      models: const ['claude-sonnet-4'],
+      syncToCodex: false,
+      syncToMedia: true,
+    );
+    await service.saveChannel(blankAntChannel); // keyless
+
+    final result = await service.syncChannelToProfiles(
+      blankAntChannel.id,
+      targetDirectProfileId: antProfile.id,
+    );
+    expect(result.mediaProfileId, isNull);
+    expect(prefs.mediaProfileId, isNull);
+
+    // Even if explicitly forced, media tools refuse blank-URL Anthropic profiles
+    // instead of sending the Anthropic key to OpenAI's default endpoint.
+    prefs.mediaProfileId = antProfile.id;
+    prefs.imageGenModels = const ['gpt-image-1'];
+    final mediaErr = await ImageGenTool(prefs).execute({'prompt': 'cat'});
+    expect(mediaErr, contains('Anthropic'));
+  });
+
+  test('round3 #2 endpoint comparison preserves query parameters across tenants',
+      () async {
+    final prefs = PreferencesService();
+    await prefs.init();
+    final tenantA = prefs.activeProfile.copyWith(
+      apiFormat: ProviderProfile.openaiFormat,
+      baseUrl: 'https://gateway.example/v1?tenant=A',
+      apiKey: 'sk-tenant-a-secret',
+    );
+    await prefs.updateActiveProfile(tenantA);
+
+    final service = ModelChannelService(preferencesService: prefs);
+    final tenantBChannel = ModelChannel(
+      id: 'ch_tenant_b',
+      name: 'Gateway Tenant B',
+      baseUrl: 'https://gateway.example/v1?tenant=B',
+      apiFormat: ProviderProfile.openaiFormat,
+      models: const ['gpt-4o'],
+      syncToCodex: false,
+      syncToMedia: false,
+    );
+    await service.saveChannel(tenantBChannel); // keyless
+
+    await service.syncChannelToProfiles(
+      tenantBChannel.id,
+      targetDirectProfileId: tenantA.id,
+    );
+    final updated = prefs.profiles.firstWhere((p) => p.id == tenantA.id);
+    expect(updated.baseUrl, 'https://gateway.example/v1?tenant=B');
+    expect(updated.apiKey, isEmpty);
+  });
+
+  test('round3 #3 post-admission save failure on automatic follow-up does not duplicate queue',
+      () async {
+    var failQueuedSave = false;
+    final storage = SessionStorage(beforeCommitForTesting: (_) async {
+      if (failQueuedSave) {
+        failQueuedSave = false;
+        throw const FileSystemException('simulated post-admission disk error');
+      }
+    });
+    final controllers = <StreamController<AgentEvent>>[];
+    final provider = ChatProvider(
+      storage: storage,
+      enableScheduleTicker: false,
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      codexRunnerFactory: () {
+        final ctrl = StreamController<AgentEvent>();
+        controllers.add(ctrl);
+        return _SequencedCodexRunner(ctrl, onPrompt: (_) {});
+      },
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(provider.activeProfile.copyWith(
+      apiFormat: ProviderProfile.codexCliFormat,
+      apiKey: '',
+      baseUrl: '',
+    ));
+
+    final sid = provider.currentSession!.id;
+    final turn1 = provider.sendMessage('turn 1');
+    await until(() => controllers.length == 1 && controllers.first.hasListener);
+    await provider.sendMessage('follow-up admitted once', sessionId: sid);
+
+    controllers.first.add(AgentTextDelta('done 1'));
+    controllers.first.add(AgentComplete('done 1'));
+    await controllers.first.close();
+    // Arm failure right before follow-up persists its already-admitted user msg.
+    failQueuedSave = true;
+    await turn1;
+    await Future<void>.delayed(const Duration(milliseconds: 120));
+
+    // Message was appended once on admission and must NOT be re-queued.
+    final userTexts = provider.currentSession!.messages
+        .where((m) => m.role == 'user')
+        .map((m) => m.textContent)
+        .toList();
+    expect(userTexts.where((t) => t == 'follow-up admitted once').length, 1);
+    expect(provider.currentQueuedMessage, isNull);
+  });
+
+  test('round3 #4 incomplete earlier tool call cannot steal a later turn result with same ID',
+      () {
+    final session = ChatSession(
+      id: 'incomplete_steal',
+      title: 'Incomplete Tool Call',
+      messages: [
+        ChatMessage.user('Try edit 1'),
+        // Turn 1: incomplete edit_file (no ToolResultContent)
+        ChatMessage(
+          role: 'assistant',
+          content: [
+            ToolUseContent(
+              id: 'item_1',
+              name: 'edit_file',
+              input: {'path': 'lib/first_incomplete.dart'},
+            ),
+          ],
+        ),
+        ChatMessage.user('Try edit 2'),
+        // Turn 2: failed edit_file reusing item_1
+        ChatMessage(
+          role: 'assistant',
+          content: [
+            ToolUseContent(
+              id: 'item_1',
+              name: 'edit_file',
+              input: {'path': 'lib/second_failed.dart'},
+            ),
+          ],
+        ),
+        ChatMessage(
+          role: 'user',
+          content: [
+            ToolResultContent(
+              toolUseId: 'item_1',
+              output: 'Error: permission denied',
+              isError: true,
+            ),
+          ],
+        ),
+      ],
+    );
+
+    final packet = EngineHandoffService.buildPacket(
+      session: session,
+      sourceEngine: HandoffEngineKind.codexCli,
+    );
+    expect(packet.filesChanged, isEmpty);
+    final failedEdit = packet.verifications.firstWhere((v) => !v.passed);
+    expect(failedEdit.command, 'edit_file(lib/second_failed.dart)');
+    expect(failedEdit.provenance.messageIndex, 3);
   });
 }

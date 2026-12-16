@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import '../../models/chat_models.dart';
+import '../../models/provider_profile.dart';
 import '../api_validator.dart';
 import '../app_http.dart';
 import '../llm_service.dart';
