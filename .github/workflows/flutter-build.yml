@@ -35,16 +35,105 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
-    name: Build verified APKs
+  verify:
+    name: Verify PR (Analyze, Flutter, JVM & Debug APK)
     runs-on: ubuntu-latest
-    permissions:
-      pull-requests: write  # needed for PR comments
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Setup Java 17
+        uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12  # v4.7.0
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2  # v2.23.0
+        with:
+          flutter-version: '3.27.4'
+          channel: stable
+          cache: true
+
+      - name: Cache Gradle
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('flutter_app/android/**/*.gradle*', 'flutter_app/android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Cache pub dependencies
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57  # v4.2.0
+        with:
+          path: |
+            ~/.pub-cache
+            flutter_app/.dart_tool
+          key: pub-${{ runner.os }}-${{ hashFiles('flutter_app/pubspec.lock') }}
+          restore-keys: pub-${{ runner.os }}-
+
+      - name: Test PRoot packaging and release signer verifiers
+        run: |
+          python3 scripts/test_verify_proot_packaging.py
+          python3 scripts/test_verify_release_signer.py
+
+      - name: Check file-size guardrails
+        run: |
+          python3 scripts/test_check_file_sizes.py
+          python3 scripts/check_file_sizes.py
+
+      - name: Fetch PRoot binaries
+        run: bash scripts/fetch-proot-binaries.sh
+
+      - name: Verify PRoot binaries
+        run: >-
+          python3 scripts/verify-proot-packaging.py
+          --jni-dir flutter_app/android/app/src/main/jniLibs
+          --artifact-mode source
+
+      - name: Get Flutter dependencies
+        working-directory: flutter_app
+        run: flutter pub get
+
+      - name: Analyze Dart code
+        working-directory: flutter_app
+        run: flutter analyze --no-fatal-infos
+
+      - name: Run Flutter tests
+        working-directory: flutter_app
+        run: flutter test
+
+      - name: Run Android JVM unit tests
+        working-directory: flutter_app/android
+        run: ./gradlew :app:testDebugUnitTest
+
+      - name: Build debug APK (unsigned verification)
+        working-directory: flutter_app
+        run: flutter build apk --debug
+
+  build:
+    name: Build signed release APKs
+    needs: [verify]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
     timeout-minutes: 30
 
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+
+      - name: Verify tag matches pubspec version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PUBSPEC_VERSION=$(grep '^version:' flutter_app/pubspec.yaml | awk '{print $2}' | cut -d'+' -f1)
+          if [ "$TAG_VERSION" != "$PUBSPEC_VERSION" ]; then
+            echo "Tag v${TAG_VERSION} does not match flutter_app/pubspec.yaml version ${PUBSPEC_VERSION}" >&2
+            exit 1
+          fi
 
       - name: Setup Java 17
         uses: actions/setup-java@3a4f6e1af504cf6a31855fa899c6aa5355ba6c12  # v4.7.0
@@ -94,16 +183,6 @@ jobs:
           EOF
           sed -i 's/^[[:space:]]*//' flutter_app/android/key.properties
 
-      - name: Test PRoot packaging and release signer verifiers
-        run: |
-          python3 scripts/test_verify_proot_packaging.py
-          python3 scripts/test_verify_release_signer.py
-
-      - name: Check file-size guardrails
-        run: |
-          python3 scripts/test_check_file_sizes.py
-          python3 scripts/check_file_sizes.py
-
       - name: Fetch PRoot binaries
         run: bash scripts/fetch-proot-binaries.sh
 
@@ -116,14 +195,6 @@ jobs:
       - name: Get Flutter dependencies
         working-directory: flutter_app
         run: flutter pub get
-
-      - name: Analyze Dart code
-        working-directory: flutter_app
-        run: flutter analyze --no-fatal-infos
-
-      - name: Run tests
-        working-directory: flutter_app
-        run: flutter test
 
       - name: Build fat APK (all ABIs)
         working-directory: flutter_app
@@ -210,80 +281,6 @@ jobs:
             artifacts/*.apk
             artifacts/SHA256SUMS.txt
           retention-days: 30
-
-      - name: Comment on PR
-        if: github.event_name == 'pull_request'
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea  # v7.0.1
-        with:
-          script: |
-            const version = '${{ steps.apks.outputs.version }}';
-            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
-
-            const body = [
-              `## Build Successful`,
-              ``,
-              `**Version:** \`v${version}\``,
-              ``,
-              `### Download APKs`,
-              ``,
-              `| Architecture | Download |`,
-              `|---|---|`,
-              `| arm64-v8a (recommended) | [ClawChat-v${version}-arm64-v8a.apk](${runUrl}#artifacts) |`,
-              `| armeabi-v7a (32-bit) | [ClawChat-v${version}-armeabi-v7a.apk](${runUrl}#artifacts) |`,
-              `| x86_64 (emulator) | [ClawChat-v${version}-x86_64.apk](${runUrl}#artifacts) |`,
-              `| Universal (all ABIs) | [ClawChat-v${version}-universal.apk](${runUrl}#artifacts) |`,
-              ``,
-              `> Download from [**Actions Artifacts**](${runUrl}#artifacts)`,
-              ``,
-              `---`,
-              `*Built from ${process.env.GITHUB_SHA.substring(0, 7)} by [GitHub Actions](${runUrl})*`,
-            ].join('\n');
-
-            // Find existing bot comment to update instead of spamming
-            const { data: comments } = await github.rest.issues.listComments({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-            });
-            const botComment = comments.find(c =>
-              c.user.type === 'Bot' && c.body.includes('## Build Successful')
-            );
-
-            if (botComment) {
-              await github.rest.issues.updateComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                comment_id: botComment.id,
-                body,
-              });
-            } else {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: context.issue.number,
-                body,
-              });
-            }
-
-      - name: Comment build failure on PR
-        if: github.event_name == 'pull_request' && failure()
-        uses: actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea  # v7.0.1
-        with:
-          script: |
-            const runUrl = `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${process.env.GITHUB_RUN_ID}`;
-
-            await github.rest.issues.createComment({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.issue.number,
-              body: [
-                `## Build Failed`,
-                ``,
-                `The build failed for commit ${process.env.GITHUB_SHA.substring(0, 7)}.`,
-                ``,
-                `[View build logs](${runUrl})`,
-              ].join('\n'),
-            });
 
   release:
     name: Create GitHub Release

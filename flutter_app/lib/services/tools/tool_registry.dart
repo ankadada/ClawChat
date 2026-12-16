@@ -12,6 +12,7 @@ import 'bash_tool.dart';
 import 'browser_tool.dart';
 import 'edit_file_tool.dart';
 import 'env_var_tool.dart';
+import 'gui_control_coordinator.dart';
 import 'load_skill_tool.dart';
 import 'media_tools.dart';
 import 'memory_tools.dart';
@@ -144,8 +145,10 @@ class ToolRegistry {
   final Map<String, ToolRisk> _risks = {};
   final Set<String> _hiddenTools = {};
   final Map<String, bool Function()> _visibleWhen = {};
+  final GuiControlCoordinator _guiCoordinator;
 
-  ToolRegistry();
+  ToolRegistry({GuiControlCoordinator? guiCoordinator})
+      : _guiCoordinator = guiCoordinator ?? GuiControlCoordinator.instance;
 
   factory ToolRegistry.withDefaults({
     PreferencesService? prefs,
@@ -154,8 +157,9 @@ class ToolRegistry {
     String? workspaceRoot,
     ToolApprovalCallback? onEscalateConfirmation,
     PhoneTakeoverStateCallback? onTakeoverStateChanged,
+    GuiControlCoordinator? guiCoordinator,
   }) {
-    final registry = ToolRegistry();
+    final registry = ToolRegistry(guiCoordinator: guiCoordinator);
     final resolvedPrefs = prefs ?? PreferencesService();
     registry.register(
       BashTool(prefs: prefs, workingDir: workspaceRoot),
@@ -320,34 +324,63 @@ class ToolRegistry {
     String name,
     Map<String, dynamic> input, {
     String? sessionId,
+    String? runAttemptId,
     String? operationId,
     ToolCancellationSignal? cancellationSignal,
     RunTaintSet? runTaintSet,
   }) async {
     final tool = _tools[name];
     if (tool == null) throw Exception('Unknown tool: $name');
-    if (operationId != null) {
-      if (cancellationSignal != null) {
-        return tool.executeResultWithOperationAndCancellation(
+
+    Future<ToolResultPayload> invoke() {
+      if (operationId != null) {
+        if (cancellationSignal != null) {
+          return tool.executeResultWithOperationAndCancellation(
+            input,
+            sessionId: sessionId,
+            operationId: operationId,
+            cancellationSignal: cancellationSignal,
+            runTaintSet: runTaintSet,
+          );
+        }
+        return tool.executeResultWithOperation(
           input,
           sessionId: sessionId,
           operationId: operationId,
-          cancellationSignal: cancellationSignal,
           runTaintSet: runTaintSet,
         );
       }
-      return tool.executeResultWithOperation(
+      return tool.executeResult(
         input,
         sessionId: sessionId,
-        operationId: operationId,
         runTaintSet: runTaintSet,
       );
     }
-    return tool.executeResult(
-      input,
-      sessionId: sessionId,
-      runTaintSet: runTaintSet,
-    );
+
+    Future<ToolResultPayload> invokeWithScopes() {
+      if (name == 'browser') {
+        return BrowserService.runWithHandoffScope(
+          sessionId: sessionId,
+          runId: runAttemptId,
+          action: invoke,
+        );
+      }
+      return invoke();
+    }
+
+    if (GuiControlCoordinator.requiresGuiLock(name, input)) {
+      final ownerId = (sessionId != null && sessionId.isNotEmpty)
+          ? sessionId
+          : ((runAttemptId != null && runAttemptId.isNotEmpty)
+              ? runAttemptId
+              : (operationId ?? 'default'));
+      return _guiCoordinator.runExclusive(
+        ownerId: ownerId,
+        cancellationSignal: cancellationSignal,
+        action: invokeWithScopes,
+      );
+    }
+    return invokeWithScopes();
   }
 
   static String sanitizeToolOutput(String output) {

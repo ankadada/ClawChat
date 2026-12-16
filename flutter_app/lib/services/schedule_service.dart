@@ -1,88 +1,149 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
 
 import '../models/scheduled_task.dart';
 
 /// Persists local [ScheduledTask] items and bounded [ScheduleRunRecord] history
-/// to a single JSON file using atomic write-then-rename.
+/// to a single JSON file using serialized atomic write-then-rename.
 class ScheduleService {
-  ScheduleService({Future<Directory> Function()? storageDirProvider})
-      : _storageDirProvider =
+  ScheduleService({
+    Future<Directory> Function()? storageDirProvider,
+    this.onWriteError,
+  }) : _storageDirProvider =
             storageDirProvider ?? getApplicationDocumentsDirectory;
 
   static const String fileName = 'clawchat_schedules.json';
   static const int maxHistoryEntries = 40;
+  static const Uuid _uuid = Uuid();
 
   final Future<Directory> Function() _storageDirProvider;
+  final void Function(Object error)? onWriteError;
   final List<ScheduledTask> _tasks = [];
   final List<ScheduleRunRecord> _history = [];
   bool _loaded = false;
+  Future<void>? _loadFuture;
+  Future<void> _writeQueue = Future<void>.value();
+  Object? _lastWriteError;
 
   List<ScheduledTask> get tasks => List.unmodifiable(_tasks);
   List<ScheduleRunRecord> get history => List.unmodifiable(_history);
+  Object? get lastWriteError => _lastWriteError;
 
   Future<File> _storageFile() async {
     final dir = await _storageDirProvider();
     return File('${dir.path}/$fileName');
   }
 
-  Future<void> load() async {
-    if (_loaded) return;
-    _loaded = true;
+  Future<void> load() {
+    if (_loaded) return Future<void>.value();
+    return _loadFuture ??= _loadInternal();
+  }
+
+  Future<void> _loadInternal() async {
+    var reconciledInterrupted = false;
     try {
       final file = await _storageFile();
-      if (!await file.exists()) return;
-      final raw = await file.readAsString();
-      if (raw.trim().isEmpty) return;
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map<String, dynamic>) return;
+      if (await file.exists()) {
+        final raw = await file.readAsString();
+        if (raw.trim().isNotEmpty) {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map<String, dynamic>) {
+            _tasks.clear();
+            final rawTasks = decoded['tasks'];
+            if (rawTasks is List) {
+              for (final item in rawTasks) {
+                if (item is Map<String, dynamic>) {
+                  final task = ScheduledTask.fromJson(item);
+                  if (task.id.isNotEmpty) _tasks.add(task);
+                }
+              }
+            }
 
-      _tasks.clear();
-      final rawTasks = decoded['tasks'];
-      if (rawTasks is List) {
-        for (final item in rawTasks) {
-          if (item is Map<String, dynamic>) {
-            final task = ScheduledTask.fromJson(item);
-            if (task.id.isNotEmpty) _tasks.add(task);
+            _history.clear();
+            final rawHistory = decoded['history'];
+            if (rawHistory is List) {
+              for (final item in rawHistory) {
+                if (item is Map<String, dynamic>) {
+                  final record = ScheduleRunRecord.fromJson(item);
+                  if (record.id.isNotEmpty) _history.add(record);
+                }
+              }
+            }
+            if (_history.length > maxHistoryEntries) {
+              _history.removeRange(maxHistoryEntries, _history.length);
+            }
+
+            final now = DateTime.now();
+            for (var i = 0; i < _history.length; i++) {
+              final rec = _history[i];
+              if (rec.status == 'running') {
+                _history[i] = rec.copyWith(
+                  status: 'interrupted',
+                  finishedAt: rec.finishedAt ?? now,
+                  summary: rec.summary ?? '应用重启，上次执行状态未知，请核对会话记录',
+                );
+                reconciledInterrupted = true;
+              }
+            }
+            for (var i = 0; i < _tasks.length; i++) {
+              final task = _tasks[i];
+              if (task.lastStatus == 'running') {
+                _tasks[i] = task.copyWith(lastStatus: 'interrupted');
+                reconciledInterrupted = true;
+              }
+            }
           }
         }
       }
-
-      _history.clear();
-      final rawHistory = decoded['history'];
-      if (rawHistory is List) {
-        for (final item in rawHistory) {
-          if (item is Map<String, dynamic>) {
-            final record = ScheduleRunRecord.fromJson(item);
-            if (record.id.isNotEmpty) _history.add(record);
-          }
-        }
-      }
-      if (_history.length > maxHistoryEntries) {
-        _history.removeRange(maxHistoryEntries, _history.length);
-      }
+      _loaded = true;
     } catch (_) {
       // Corrupt schedule file should never crash app startup.
+      _loaded = true;
+    } finally {
+      _loadFuture = null;
+    }
+
+    if (reconciledInterrupted) {
+      try {
+        await _save();
+      } catch (_) {
+        // Error is already recorded in lastWriteError / onWriteError.
+      }
     }
   }
 
-  Future<void> _save() async {
-    try {
-      final file = await _storageFile();
-      await file.parent.create(recursive: true);
-      final tmp = File('${file.path}.tmp');
-      final payload = jsonEncode({
-        'version': 1,
-        'tasks': _tasks.map((t) => t.toJson()).toList(),
-        'history': _history.map((r) => r.toJson()).toList(),
-      });
-      await tmp.writeAsString(payload);
-      await tmp.rename(file.path);
-    } catch (_) {
-      // Best-effort persistence.
-    }
+  Future<void> _save() {
+    final snapshot = jsonEncode({
+      'version': 1,
+      'tasks': _tasks.map((t) => t.toJson()).toList(),
+      'history': _history.map((r) => r.toJson()).toList(),
+    });
+    final op = _writeQueue.catchError((_) {}).then((_) async {
+      File? tmp;
+      try {
+        final file = await _storageFile();
+        await file.parent.create(recursive: true);
+        tmp = File('${file.path}.${_uuid.v4()}.tmp');
+        await tmp.writeAsString(snapshot);
+        await tmp.rename(file.path);
+        _lastWriteError = null;
+      } catch (e) {
+        _lastWriteError = e;
+        onWriteError?.call(e);
+        if (tmp != null) {
+          try {
+            if (await tmp.exists()) await tmp.delete();
+          } catch (_) {}
+        }
+        rethrow;
+      }
+    });
+    _writeQueue = op.catchError((_) {});
+    return op;
   }
 
   Future<ScheduledTask> upsertTask(
@@ -234,7 +295,7 @@ class ScheduleService {
     }
 
     final record = ScheduleRunRecord(
-      id: 'run_${current.microsecondsSinceEpoch}',
+      id: 'run_${_uuid.v4()}',
       taskId: task.id,
       taskTitle: task.title,
       startedAt: current,

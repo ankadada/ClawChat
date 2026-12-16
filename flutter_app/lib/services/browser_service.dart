@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
+import 'package:uuid/uuid.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import 'native_bridge.dart';
@@ -206,18 +207,53 @@ class BrowserHandoffRequest {
   BrowserHandoffRequest({
     required this.reason,
     required this.completer,
+    required this.requestId,
+    this.sessionId,
+    this.runId,
     DateTime? requestedAt,
   }) : requestedAt = requestedAt ?? DateTime.now();
 
+  final String requestId;
+  final String? sessionId;
+  final String? runId;
   final String reason;
   final Completer<bool> completer;
   final DateTime requestedAt;
+
+  bool matchesScope({
+    String? sessionId,
+    String? runId,
+    String? requestId,
+  }) {
+    if (requestId != null && this.requestId != requestId) return false;
+    if (sessionId != null && this.sessionId != sessionId) return false;
+    if (runId != null && this.runId != runId) return false;
+    return true;
+  }
 }
 
 /// Shared live WebView browser service used by both [BrowserTool] and the
 /// interactive [BrowserScreen] so the user can watch or take over at any time.
 class BrowserService extends ChangeNotifier {
   static final BrowserService instance = BrowserService();
+  static const Uuid _uuid = Uuid();
+  static const Object _handoffScopeZoneKey = #clawchatBrowserHandoffScope;
+
+  /// Runs [action] inside a Dart Zone tagged with [sessionId] and [runId] so
+  /// any [requestHumanHandoff] invoked by [BrowserTool] automatically inherits
+  /// ownership metadata without changing tool signatures.
+  static Future<T> runWithHandoffScope<T>({
+    String? sessionId,
+    String? runId,
+    required Future<T> Function() action,
+  }) {
+    return runZoned(
+      action,
+      zoneValues: {
+        _handoffScopeZoneKey: (sessionId: sessionId, runId: runId),
+      },
+    );
+  }
 
   BrowserService({BrowserBackend? backend}) : _injectedBackend = backend;
 
@@ -243,13 +279,31 @@ class BrowserService extends ChangeNotifier {
       _pendingHandoff != null && !_pendingHandoff!.completer.isCompleted;
   String? get handoffReason =>
       isAwaitingHumanHandoff ? _pendingHandoff!.reason : null;
+  String? get handoffRequestId =>
+      isAwaitingHumanHandoff ? _pendingHandoff!.requestId : null;
+  String? get handoffSessionId =>
+      isAwaitingHumanHandoff ? _pendingHandoff!.sessionId : null;
+  String? get handoffRunId =>
+      isAwaitingHumanHandoff ? _pendingHandoff!.runId : null;
 
   /// Pauses browser automation without reloading the current WebView so the
   /// user can sign in, scan a QR code, or complete verification manually, then
   /// tap "交还给 Agent" (`true`) or "取消" (`false`).
   Future<bool> requestHumanHandoff({
     String reason = '请手动完成登录或验证后交还给 Agent',
+    String? sessionId,
+    String? runId,
+    String? requestId,
   }) {
+    final zoneScope =
+        Zone.current[_handoffScopeZoneKey] as ({String? sessionId, String? runId})?;
+    final effectiveSessionId = sessionId ?? zoneScope?.sessionId;
+    final effectiveRunId = runId ?? zoneScope?.runId;
+    final effectiveRequestId =
+        (requestId != null && requestId.trim().isNotEmpty)
+            ? requestId.trim()
+            : _uuid.v4();
+
     final prev = _pendingHandoff;
     if (prev != null && !prev.completer.isCompleted) {
       prev.completer.complete(false);
@@ -258,6 +312,9 @@ class BrowserService extends ChangeNotifier {
         reason.trim().isEmpty ? '请手动完成登录或验证后交还给 Agent' : reason.trim();
     final completer = Completer<bool>();
     _pendingHandoff = BrowserHandoffRequest(
+      requestId: effectiveRequestId,
+      sessionId: effectiveSessionId,
+      runId: effectiveRunId,
       reason: cleanReason,
       completer: completer,
     );
@@ -267,10 +324,47 @@ class BrowserService extends ChangeNotifier {
     return completer.future;
   }
 
+  /// Cancels an active human handoff only when it belongs to the specified
+  /// [sessionId], [runId], and/or [requestId]. Returns `true` if a matching
+  /// handoff was cancelled.
+  bool cancelHumanHandoff({
+    String? sessionId,
+    String? runId,
+    String? requestId,
+  }) {
+    final pending = _pendingHandoff;
+    if (pending == null || pending.completer.isCompleted) return false;
+    if (!pending.matchesScope(
+      sessionId: sessionId,
+      runId: runId,
+      requestId: requestId,
+    )) {
+      return false;
+    }
+    _pendingHandoff = null;
+    pending.completer.complete(false);
+    _lastAction = 'handoff cancelled';
+    notifyListeners();
+    return true;
+  }
+
   /// Resolves an active human handoff request. Never reloads the WebView so
   /// cookies and sign-in state created by the user remain intact.
-  void completeHumanHandoff({required bool handedBack}) {
+  void completeHumanHandoff({
+    required bool handedBack,
+    String? sessionId,
+    String? runId,
+    String? requestId,
+  }) {
     final pending = _pendingHandoff;
+    if (pending != null &&
+        !pending.matchesScope(
+          sessionId: sessionId,
+          runId: runId,
+          requestId: requestId,
+        )) {
+      return;
+    }
     _pendingHandoff = null;
     if (pending != null && !pending.completer.isCompleted) {
       pending.completer.complete(handedBack);

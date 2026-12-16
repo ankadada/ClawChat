@@ -11,7 +11,7 @@ import 'llm_service.dart';
 import 'memory_service.dart';
 import 'privacy_filter.dart';
 import 'skill_service.dart';
-import 'tools/gui_control_coordinator.dart';
+import 'tool_attempt_journal.dart';
 import 'tools/todo_write_tool.dart';
 import 'tools/tool_argument_preflight.dart';
 import 'tools/tool_policy.dart';
@@ -475,16 +475,18 @@ class AgentService {
           );
 
           final toolStopwatch = Stopwatch()..start();
-          final outcome = await _executeSingleTool(
-            toolName: call.name,
-            arguments: repairedInput,
-            operationId: operationId,
-            runId: runId,
-            risk: risk,
-            sessionId: sessionId,
-            runTaintSet: runTaintSet,
-            envVars: envVars,
-          );
+          final ({ToolResultPayload payload, bool isError}) outcome;
+          try {
+            outcome = await _executeSingleTool(
+              toolName: call.name, arguments: repairedInput,
+              operationId: operationId, runId: runId, risk: risk,
+              sessionId: sessionId, runTaintSet: runTaintSet, envVars: envVars,
+            );
+          } on ToolAttemptPersistenceException catch (e) {
+            toolStopwatch.stop();
+            yield AgentError('工具执行前持久化状态失败，已安全暂停执行：${e.cause}', cause: e.cause);
+            return;
+          }
           toolStopwatch.stop();
 
           if (isUntrustedResultTool(call.name) ||
@@ -672,21 +674,15 @@ class AgentService {
     );
 
     try {
-      Future<ToolResultPayload> runTool() => _tools.executeToolResult(
-            toolName,
-            arguments,
-            sessionId: sessionId,
-            operationId: operationId,
-            cancellationSignal: signal,
-            runTaintSet: runTaintSet,
-          );
-      final rawPayload = GuiControlCoordinator.requiresGuiLock(toolName, arguments)
-          ? await GuiControlCoordinator.instance.runExclusive(
-              ownerId: sessionId ?? runId,
-              cancellationSignal: signal,
-              action: runTool,
-            )
-          : await runTool();
+      final rawPayload = await _tools.executeToolResult(
+        toolName,
+        arguments,
+        sessionId: sessionId,
+        runAttemptId: runId,
+        operationId: operationId,
+        cancellationSignal: signal,
+        runTaintSet: runTaintSet,
+      );
       final isError = rawPayload.metadata['isError'] == true ||
           rawPayload.forUser.startsWith('Error:');
       final maskedUser = _sanitize(rawPayload.forUser, envVars);

@@ -168,7 +168,6 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
     'android_ui',
   };
 
-  @override
   bool _shouldAutoApproveRequest(
     ToolApprovalRequest request,
     _SessionRunState run,
@@ -206,6 +205,49 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
   }
 
   @override
+  bool _drainAutoApprovedQueuedApprovals(
+    String sessionId,
+    _SessionRunState run,
+  ) {
+    if (run.pendingApprovals.isEmpty) return false;
+    var drained = false;
+    final remaining = <PendingToolApproval>[];
+    while (run.pendingApprovals.isNotEmpty) {
+      final item = run.pendingApprovals.removeFirst();
+      if (_shouldAutoApproveRequest(item.request, run)) {
+        drained = true;
+        _clearApprovalNotification(item);
+        if (!item.completer.isCompleted) {
+          item.completer.complete(true);
+        }
+      } else {
+        remaining.add(item);
+      }
+    }
+    for (final item in remaining) {
+      run.pendingApprovals.addLast(item);
+    }
+    final nextHead = run.pendingApproval;
+    if (drained && nextHead != null && _isAppInBackground) {
+      unawaited(_showPendingApprovalNotification(nextHead));
+    }
+    return drained;
+  }
+
+  void _clearApprovalNotification(PendingToolApproval pending) {
+    if (pending.notificationShown &&
+        pending.sessionId.isNotEmpty &&
+        pending.approvalId.isNotEmpty) {
+      unawaited(
+        NativeBridge.clearToolApprovalNotification(
+          sessionId: pending.sessionId,
+          approvalId: pending.approvalId,
+        ).catchError((_) => false),
+      );
+    }
+  }
+
+  @override
   void respondToToolApproval(
     bool approved, {
     bool allowForSession = false,
@@ -215,9 +257,8 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
   }) {
     final targetId = sessionId ?? _currentSessionId;
     final run = _existingRunState(targetId);
-    final pending = run?.pendingApproval;
-    if (run == null || pending == null) return;
-    run.pendingApproval = null;
+    if (run == null || run.pendingApprovals.isEmpty) return;
+    final pending = run.pendingApprovals.removeFirst();
     if (approved &&
         allowForSession &&
         !pending.request.forcePromptOnce &&
@@ -228,19 +269,18 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
       final cmd = pending.arguments['command']?.toString() ?? '';
       addAllowedBashPrefix(cmd);
     }
-    if (!fromNative &&
-        pending.notificationShown &&
-        pending.sessionId.isNotEmpty &&
-        pending.approvalId.isNotEmpty) {
-      unawaited(
-        NativeBridge.clearToolApprovalNotification(
-          sessionId: pending.sessionId,
-          approvalId: pending.approvalId,
-        ).catchError((_) => false),
-      );
+    if (!fromNative) {
+      _clearApprovalNotification(pending);
     }
     if (!pending.completer.isCompleted) {
       pending.completer.complete(approved);
+    }
+    if (targetId != null) {
+      _drainAutoApprovedQueuedApprovals(targetId, run);
+    }
+    final nextHead = run.pendingApproval;
+    if (nextHead != null && _isAppInBackground) {
+      unawaited(_showPendingApprovalNotification(nextHead));
     }
     _safeNotify();
   }
@@ -255,21 +295,43 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
     required String approvalId,
     required bool approved,
   }) {
-    final pending = _existingRunState(sessionId)?.pendingApproval;
-    if (pending == null) return false;
-    if (pending.sessionId != sessionId || pending.approvalId != approvalId) {
-      return false;
+    final run = _existingRunState(sessionId);
+    if (run == null || run.pendingApprovals.isEmpty) return false;
+    final head = run.pendingApproval!;
+    if (head.sessionId == sessionId && head.approvalId == approvalId) {
+      final rememberForSession = approved &&
+          !head.request.forcePromptOnce &&
+          _prefs.toolApprovalPolicy != PreferencesService.toolApprovalAlways &&
+          !_neverSessionApproveTools.contains(head.toolName);
+      respondToToolApproval(
+        approved,
+        allowForSession: rememberForSession,
+        sessionId: sessionId,
+        fromNative: true,
+      );
+      return true;
     }
-    final rememberForSession = approved &&
-        !pending.request.forcePromptOnce &&
+
+    PendingToolApproval? matched;
+    for (final item in run.pendingApprovals) {
+      if (item.sessionId == sessionId && item.approvalId == approvalId) {
+        matched = item;
+        break;
+      }
+    }
+    if (matched == null) return false;
+    run.pendingApprovals.remove(matched);
+    if (approved &&
+        !matched.request.forcePromptOnce &&
         _prefs.toolApprovalPolicy != PreferencesService.toolApprovalAlways &&
-        !_neverSessionApproveTools.contains(pending.toolName);
-    respondToToolApproval(
-      approved,
-      allowForSession: rememberForSession,
-      sessionId: sessionId,
-      fromNative: true,
-    );
+        !_neverSessionApproveTools.contains(matched.toolName)) {
+      run.sessionApprovedTools.add(matched.toolName);
+    }
+    if (!matched.completer.isCompleted) {
+      matched.completer.complete(approved);
+    }
+    _drainAutoApprovedQueuedApprovals(sessionId, run);
+    _safeNotify();
     return true;
   }
 
@@ -333,9 +395,9 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
       sessionTitle: resolvedSessionTitle,
       approvalId: approvalId,
     );
-    run.pendingApproval = pending;
+    run.pendingApprovals.addLast(pending);
     _safeNotify();
-    if (_isAppInBackground) {
+    if (_isAppInBackground && identical(run.pendingApproval, pending)) {
       unawaited(_showPendingApprovalNotification(pending));
     }
     return completer.future;

@@ -66,7 +66,7 @@ class GuiControlCoordinator {
       try {
         return await action();
       } finally {
-        _holderDepth--;
+        _release(ownerId);
       }
     }
 

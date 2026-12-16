@@ -187,10 +187,20 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
     void Function(String sessionId)? onSessionCreated,
   }) async {
     if (_runningScheduledTaskIds.contains(task.id)) return null;
-    if (runningSessionCount >= _prefs.maxConcurrentAgents) return null;
+    final pendingSlotKey = 'sched:${task.id}';
+    final slotToken = _concurrencyGuard.tryReserve(
+      pendingSlotKey,
+      maxConcurrent: _prefs.maxConcurrentAgents,
+      runningSessionIds: _sessionRuns.entries
+          .where((e) => e.value.isRunning)
+          .map((e) => e.key),
+    );
+    if (slotToken == null) return null;
+
     _runningScheduledTaskIds.add(task.id);
     ScheduleRunRecord? record;
     String? sessionId;
+    var activeSlotKey = pendingSlotKey;
     try {
       final session = await createNewSession(
         workspaceId: task.workspaceId ?? _prefs.activeWorkspace.id,
@@ -198,6 +208,13 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
         select: selectOnStart,
       );
       sessionId = session.id;
+      _concurrencyGuard.transfer(
+        fromKey: pendingSlotKey,
+        toSessionId: session.id,
+        token: slotToken,
+      );
+      activeSlotKey = session.id;
+
       session.title = '定时 · ${task.title}';
       session.userRenamed = true;
       await _storage.saveSession(session);
@@ -217,39 +234,64 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
           : task.prompt;
       final runState = _runStateFor(session.id);
       runState.silentTaskMode = task.silentWhenUnchanged;
+      runState.lastRunOutcome = null;
+      runState.lastRunOutcomeSummary = null;
+      late final SendMessageStatus sendStatus;
       try {
-        await sendMessage(effectivePrompt, sessionId: session.id);
+        sendStatus = await _sendMessageInternal(
+          effectivePrompt,
+          sessionId: session.id,
+          preReservedSlotToken: slotToken,
+        );
       } finally {
         runState.silentTaskMode = false;
       }
 
       final run = _existingRunState(session.id);
-      final failed = run?.status == AgentStatus.error;
+      final outcome = sendStatus == SendMessageStatus.rejected
+          ? SessionRunOutcome.error
+          : (run?.lastRunOutcome ??
+              (run?.status == AgentStatus.error
+                  ? SessionRunOutcome.error
+                  : SessionRunOutcome.ok));
+      String status;
       String? summary;
-      var silentArchive = false;
-      if (failed) {
-        summary = run?.errorMessage;
-      } else {
-        for (final msg in session.messages.reversed) {
-          if (msg.role == 'assistant' && !msg.isSystemNotice) {
-            final text = msg.textContent.trim();
-            if (text.isNotEmpty) {
-              if (task.silentWhenUnchanged &&
-                  ScheduledTask.isSilentReply(text)) {
-                silentArchive = true;
-                summary = ScheduledTask.stripSilentMarker(text);
-                if (summary.isEmpty) summary = '无重要变化，已静默归档';
-              } else {
-                summary = text;
+      switch (outcome) {
+        case SessionRunOutcome.cancelled:
+          status = 'cancelled';
+          summary = run?.lastRunOutcomeSummary ?? '任务已取消';
+        case SessionRunOutcome.interrupted:
+          status = 'interrupted';
+          summary = run?.lastRunOutcomeSummary ?? '任务被中断';
+        case SessionRunOutcome.error:
+          status = 'error';
+          summary = run?.lastRunOutcomeSummary ?? run?.errorMessage;
+        case SessionRunOutcome.quiet:
+          status = 'silent';
+          summary = run?.lastRunOutcomeSummary ?? '无重要变化，已静默归档';
+        case SessionRunOutcome.ok:
+          var silentArchive = false;
+          for (final msg in session.messages.reversed) {
+            if (msg.role == 'assistant' && !msg.isSystemNotice) {
+              final text = msg.textContent.trim();
+              if (text.isNotEmpty) {
+                if (task.silentWhenUnchanged &&
+                    ScheduledTask.isSilentReply(text)) {
+                  silentArchive = true;
+                  summary = ScheduledTask.stripSilentMarker(text);
+                  if (summary.isEmpty) summary = '无重要变化，已静默归档';
+                } else {
+                  summary = text;
+                }
+                break;
               }
-              break;
             }
           }
-        }
+          status = silentArchive ? 'silent' : 'ok';
       }
       await _scheduleService.recordRunFinish(
         record.id,
-        status: failed ? 'error' : (silentArchive ? 'silent' : 'ok'),
+        status: status,
         summary: summary,
       );
       _safeNotify();
@@ -265,6 +307,7 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
       }
       return sessionId;
     } finally {
+      _concurrencyGuard.release(activeSlotKey, slotToken);
       _runningScheduledTaskIds.remove(task.id);
     }
   }
