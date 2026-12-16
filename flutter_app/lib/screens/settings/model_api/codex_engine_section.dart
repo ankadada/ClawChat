@@ -52,7 +52,15 @@ extension _ModelApiMediaCodexSection on _ModelApiSettingsScreenState {
   Future<void> _pickMediaModels(_MediaKind kind) async {
     final profile = _effectiveMediaProfile();
     if (profile == null || profile.apiKey.trim().isEmpty) {
-      _showModelFetchNotice('请先在上方配置包含 API Key 的代理档案');
+      _showModelFetchNotice('请先在上方配置包含 API Key 的 OpenAI 兼容或聚合网关代理档案');
+      return;
+    }
+    if (!profile.supportsOpenAiCompatibleApis) {
+      _showModelFetchNotice(
+        profile.apiFormat == ProviderProfile.anthropicFormat
+            ? '当前多模态代理为官方或无效地址的 Anthropic 档案，无法拉取 OpenAI 兼容多模态模型。请切换至 OpenAI 兼容代理或填写 https:// 聚合网关地址。'
+            : '当前多模态代理的 Base URL 需留空使用官方地址，或填写 https://（或本地 http://localhost）地址。',
+      );
       return;
     }
 
@@ -392,7 +400,7 @@ extension _ModelApiMediaCodexSection on _ModelApiSettingsScreenState {
                       subtitle: Text(
                         compatible
                             ? '${channel.hostLabel} · ${channel.models.length} 个模型'
-                            : '${channel.hostLabel} · 不兼容 Codex CLI（需 OpenAI 格式或有效 http(s) 网关）',
+                            : '${channel.hostLabel} · 不兼容 Codex CLI（需 OpenAI 格式或 https:// 网关）',
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                       ),

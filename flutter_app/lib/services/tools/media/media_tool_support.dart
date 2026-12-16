@@ -100,8 +100,8 @@ class _MediaToolSupport {
     if (!profile.supportsOpenAiCompatibleApis) {
       throw _MediaConfigException(
         profile.apiFormat == ProviderProfile.anthropicFormat
-            ? '当前多模态代理为官方或无效地址的 Anthropic 档案，无法直接路由至 OpenAI 兼容多模态接口。请在「设置 → 模型与 API → 多模态模型」切换至 OpenAI 兼容代理或填写有效的 http(s) 聚合网关地址。'
-            : '当前多模态代理的 Base URL 格式无效（请留空使用官方地址，或填写以 http:// / https:// 开头的完整地址）。',
+            ? '当前多模态代理为官方或无效地址的 Anthropic 档案，无法直接路由至 OpenAI 兼容多模态接口。请在「设置 → 模型与 API → 多模态模型」切换至 OpenAI 兼容代理或填写有效的 https://（或本地 http://localhost）聚合网关地址。'
+            : '当前多模态代理的 Base URL 格式无效（请留空使用官方地址，或填写 https:// 或本地 http://localhost 地址）。',
       );
     }
     final baseUrl = rawBaseUrl.isNotEmpty

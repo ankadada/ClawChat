@@ -221,13 +221,18 @@ class ProviderProfile {
   bool get hasUsableCredentials =>
       !requiresApiKey || apiKey.trim().isNotEmpty;
 
-  static bool isValidHttpBaseUrl(String rawBaseUrl) {
+  static bool isValidBearerBaseUrl(String rawBaseUrl) {
     final trimmed = rawBaseUrl.trim();
     if (trimmed.isEmpty || RegExp(r'\s').hasMatch(trimmed)) return false;
     final uri = Uri.tryParse(trimmed);
-    if (uri == null || !uri.hasScheme) return false;
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) return false;
     final scheme = uri.scheme.toLowerCase();
-    return (scheme == 'http' || scheme == 'https') && uri.host.isNotEmpty;
+    if (scheme == 'https') return true;
+    if (scheme == 'http') {
+      final host = uri.host.toLowerCase();
+      return host == 'localhost' || host == '127.0.0.1' || host == '::1';
+    }
+    return false;
   }
 
   static bool supportsOpenAiCompatibleEndpoint({
@@ -236,7 +241,7 @@ class ProviderProfile {
   }) {
     final trimmed = baseUrl.trim();
     if (trimmed.isEmpty) return apiFormat != anthropicFormat;
-    if (!isValidHttpBaseUrl(trimmed)) return false;
+    if (!isValidBearerBaseUrl(trimmed)) return false;
     if (apiFormat == anthropicFormat) {
       final host =
           Uri.parse(trimmed).host.toLowerCase().replaceAll(RegExp(r'\.+$'), '');

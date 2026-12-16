@@ -714,6 +714,14 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
           break;
         }
       }
+    } catch (e) {
+      if (!_disposed && runToken == run.runToken) {
+        hadError = true;
+        run.status = AgentStatus.error;
+        run.errorMessage = '启动或保存会话状态失败：$e';
+        unawaited(HapticsService.instance.error());
+        _safeNotify();
+      }
     } finally {
       final isCurrentRun = runToken == run.runToken;
       final outcome = hadError

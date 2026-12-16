@@ -517,7 +517,7 @@ extension _ModelApiProfileSection on _ModelApiSettingsScreenState {
         if (p.id == _mediaProfileId) return p;
       }
     }
-    return _prefs.resolveMediaProfile() ?? _editingProfile;
+    return _prefs.resolveMediaProfile();
   }
 
 }

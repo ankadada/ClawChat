@@ -180,7 +180,7 @@ extension _ModelApiSharedChannelsSection on _ModelApiSettingsScreenState {
       if (targets.isEmpty) {
         _showModelFetchNotice(
           skipped.isNotEmpty
-              ? '「${channel.displayName}」不兼容 ${skipped.join(' / ')}（需 OpenAI 格式或有效 http(s) 聚合网关地址），未修改任何档案'
+              ? '「${channel.displayName}」不兼容 ${skipped.join(' / ')}（需 OpenAI 格式或有效的 https:// / 本地 http://localhost 聚合网关地址），未修改任何档案'
               : '未对「${channel.displayName}」执行同步，请检查同步目标配置',
         );
       } else if (skipped.isNotEmpty) {

@@ -1382,4 +1382,186 @@ void main() {
     expect(provider.statusForSession(deletedId), AgentStatus.idle);
     expect(provider.errorForSession(deletedId), isNull);
   });
+
+  test('round6 #1 unbinding incompatible media profile never auto-falls back to blank-URL Anthropic active profile',
+      () async {
+    final prefs = PreferencesService();
+    await prefs.init();
+    final blankAnthropicActive = prefs.activeProfile.copyWith(
+      name: 'Official Anthropic Active',
+      apiFormat: ProviderProfile.anthropicFormat,
+      baseUrl: '',
+      apiKey: 'sk-ant-active-secret',
+    );
+    final gatewayProfile = ProviderProfile(
+      id: 'prof_gateway_media',
+      name: 'Corporate Gateway',
+      apiFormat: ProviderProfile.anthropicFormat,
+      baseUrl: 'https://gateway.corp.example/v1',
+      apiKey: 'sk-gw-initial',
+      model: 'claude-sonnet-4',
+      maxTokens: 4096,
+      thinkingBudget: 0,
+      temperature: 0.7,
+    );
+    await prefs.setProfiles([blankAnthropicActive, gatewayProfile]);
+    await prefs.setActiveProfileId(blankAnthropicActive.id);
+    prefs.mediaProfileId = gatewayProfile.id;
+    prefs.imageGenModels = const ['gpt-image-1'];
+
+    final service = ModelChannelService(preferencesService: prefs);
+    final updatedOfficial = ModelChannel(
+      id: 'ch_became_official_ant',
+      name: 'Now Official Anthropic',
+      apiFormat: ProviderProfile.anthropicFormat,
+      baseUrl: 'https://api.anthropic.com',
+      models: const ['claude-sonnet-4'],
+      syncToCodex: true,
+      syncToMedia: true,
+    );
+    await service.saveChannel(updatedOfficial, apiKey: 'sk-ant-updated');
+    await service.syncChannelToProfiles(
+      updatedOfficial.id,
+      targetDirectProfileId: gatewayProfile.id,
+    );
+
+    expect(prefs.mediaProfileId, isNull);
+    expect(prefs.resolveMediaProfile(), isNull);
+    final mediaErr = await ImageGenTool(prefs).execute({'prompt': 'cat'});
+    expect(mediaErr, contains('未找到可用的 API 代理配置'));
+  });
+
+  test('round6 #2 persistInitialMarker failure on queued follow-up surfaces error instead of going idle',
+      () async {
+    final markerFailed = Completer<void>();
+    late ChatProvider provider;
+    final storage = SessionStorage(beforeCommitForTesting: (sessionId) async {
+      final session =
+          provider.sessions.where((s) => s.id == sessionId).firstOrNull;
+      final hasFollowUp = session?.messages.any(
+            (m) => m.role == 'user' && m.textContent == 'queued marker fail',
+          ) ??
+          false;
+      // Allow the queued user message save to succeed, then fail specifically
+      // when _runAgentForSession persists the initial recovery marker.
+      if (hasFollowUp &&
+          session?.inFlightAgentRun != null &&
+          !markerFailed.isCompleted) {
+        markerFailed.complete();
+        throw const FileSystemException('simulated persistInitialMarker failure');
+      }
+    });
+    final controllers = <StreamController<AgentEvent>>[];
+    provider = ChatProvider(
+      storage: storage,
+      enableScheduleTicker: false,
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      codexRunnerFactory: () {
+        final ctrl = StreamController<AgentEvent>();
+        controllers.add(ctrl);
+        return _SequencedCodexRunner(ctrl, onPrompt: (_) {});
+      },
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(provider.activeProfile.copyWith(
+      apiFormat: ProviderProfile.codexCliFormat,
+      apiKey: '',
+      baseUrl: '',
+    ));
+
+    final sid = provider.currentSession!.id;
+    final turn1 = provider.sendMessage('turn 1');
+    await until(() => controllers.length == 1 && controllers.first.hasListener);
+    await provider.sendMessage('queued marker fail', sessionId: sid);
+
+    controllers.first.add(AgentTextDelta('done 1'));
+    controllers.first.add(AgentComplete('done 1'));
+    await controllers.first.close();
+    await turn1;
+
+    await markerFailed.future.timeout(const Duration(seconds: 2));
+    await until(() => provider.agentStatus == AgentStatus.error);
+
+    expect(controllers.length, 1);
+    expect(provider.agentStatus, AgentStatus.error);
+    expect(provider.errorMessage, contains('persistInitialMarker'));
+  });
+
+  test('round6 #3 remote HTTP gateways are rejected while localhost/loopback HTTP stays accepted',
+      () async {
+    final prefs = PreferencesService();
+    await prefs.init();
+    final existingMedia = prefs.activeProfile.copyWith(
+      apiFormat: ProviderProfile.openaiFormat,
+      baseUrl: 'https://valid.gateway.example/v1',
+      apiKey: 'sk-valid',
+    );
+    await prefs.updateActiveProfile(existingMedia);
+    prefs.mediaProfileId = existingMedia.id;
+    prefs.imageGenModels = const ['gpt-image-1'];
+
+    // Local development hosts remain compatible across Anthropic & OpenAI.
+    for (final localUrl in const [
+      'http://localhost:8080/v1',
+      'http://127.0.0.1:8080/v1',
+      'http://[::1]:8080/v1',
+    ]) {
+      expect(
+        ProviderProfile.supportsOpenAiCompatibleEndpoint(
+          apiFormat: ProviderProfile.openaiFormat,
+          baseUrl: localUrl,
+        ),
+        isTrue,
+      );
+      expect(
+        ProviderProfile.supportsOpenAiCompatibleEndpoint(
+          apiFormat: ProviderProfile.anthropicFormat,
+          baseUrl: localUrl,
+        ),
+        isTrue,
+      );
+    }
+
+    // Remote cleartext HTTP gateway must be rejected for Codex & Media sync.
+    final remoteHttpChannel = ModelChannel(
+      id: 'ch_remote_http',
+      name: 'Insecure Remote HTTP',
+      apiFormat: ProviderProfile.openaiFormat,
+      baseUrl: 'http://gateway.example/v1',
+      models: const ['gpt-image-1'],
+      syncToCodex: true,
+      syncToMedia: true,
+    );
+    expect(
+      ModelChannelService.isOpenAiCompatibleChannel(remoteHttpChannel),
+      isFalse,
+    );
+    final service = ModelChannelService(preferencesService: prefs);
+    await service.saveChannel(remoteHttpChannel, apiKey: 'sk-remote-http');
+    final res = await service.syncChannelToProfiles(remoteHttpChannel.id);
+    expect(res.codexProfileId, isNull);
+    expect(res.mediaProfileId, isNull);
+    expect(res.codexSkippedIncompatible, isTrue);
+    expect(res.mediaSkippedIncompatible, isTrue);
+    // Existing valid media binding is untouched.
+    expect(prefs.mediaProfileId, existingMedia.id);
+
+    // If a remote HTTP profile is explicitly forced as mediaProfileId,
+    // ImageGenTool returns a clean config error instead of throwing uncaught.
+    final remoteHttpProfile = existingMedia.copyWith(
+      baseUrl: 'http://gateway.example/v1',
+    );
+    await prefs.updateActiveProfile(remoteHttpProfile);
+    prefs.mediaProfileId = remoteHttpProfile.id;
+    final err = await ImageGenTool(prefs).execute({'prompt': 'cat'});
+    expect(err, startsWith('Error: '));
+    expect(err, contains('https://'));
+  });
 }

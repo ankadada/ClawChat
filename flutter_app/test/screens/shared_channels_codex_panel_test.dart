@@ -225,4 +225,85 @@ void main() {
     expect(unchanged.baseUrl, 'https://existing.codex.example/v1');
     expect(unchanged.apiKey, 'sk-old-codex');
   });
+
+  testWidgets(
+      'Media model picker blocks catalog fetch when only an official Anthropic profile exists (unbound or explicit)',
+      (tester) async {
+    final antProfile = ProviderProfile(
+      id: 'ant-only',
+      name: 'Anthropic Official',
+      apiFormat: ProviderProfile.anthropicFormat,
+      apiKey: 'sk-ant-do-not-leak',
+      baseUrl: '',
+      model: 'claude-sonnet-4',
+      maxTokens: 8192,
+      thinkingBudget: 0,
+      temperature: 0.7,
+    );
+    await prefs.setProfiles([antProfile]);
+    await prefs.setActiveProfileId(antProfile.id);
+    prefs.mediaProfileId = null;
+
+    var fetchCalls = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ModelApiSettingsScreen(
+          initialProfileId: antProfile.id,
+          modelFetcher: ({
+            required String apiFormat,
+            required String apiKey,
+            String? baseUrl,
+          }) async {
+            fetchCalls++;
+            return const ['gpt-image-1'];
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final imagePickerBtn = find.byKey(const ValueKey('media-row-image'));
+    await tester.scrollUntilVisible(
+      imagePickerBtn,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+
+    // Case 1: unbound mediaProfileId -> resolveMediaProfile() returns null -> no fetch.
+    await tester.tap(imagePickerBtn);
+    await tester.pumpAndSettle();
+    expect(fetchCalls, 0);
+
+    // Case 2: explicitly bound to the blank-URL Anthropic profile -> blocked before fetch.
+    prefs.mediaProfileId = antProfile.id;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: ModelApiSettingsScreen(
+          key: const ValueKey('explicit-ant-screen'),
+          initialProfileId: antProfile.id,
+          modelFetcher: ({
+            required String apiFormat,
+            required String apiKey,
+            String? baseUrl,
+          }) async {
+            fetchCalls++;
+            return const ['gpt-image-1'];
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final imagePickerBtn2 = find.byKey(const ValueKey('media-row-image'));
+    await tester.scrollUntilVisible(
+      imagePickerBtn2,
+      250,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(imagePickerBtn2);
+    await tester.pumpAndSettle();
+    expect(fetchCalls, 0);
+  });
 }

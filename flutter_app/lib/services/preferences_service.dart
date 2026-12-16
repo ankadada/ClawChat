@@ -1627,20 +1627,20 @@ class PreferencesService {
         if (p.id == preferredId) return p.copyWith();
       }
     }
+    bool usable(ProviderProfile p) =>
+        p.apiKey.trim().isNotEmpty && p.supportsOpenAiCompatibleApis;
     final active = _activeProfile;
-    if (active.apiKey.trim().isNotEmpty &&
-        active.apiFormat == ProviderProfile.openaiFormat) {
+    if (usable(active) && active.apiFormat == ProviderProfile.openaiFormat) {
       return active.copyWith();
     }
     for (final p in _cachedProfiles) {
-      if (p.apiKey.trim().isNotEmpty &&
-          p.apiFormat == ProviderProfile.openaiFormat) {
+      if (usable(p) && p.apiFormat == ProviderProfile.openaiFormat) {
         return p.copyWith();
       }
     }
-    if (active.apiKey.trim().isNotEmpty) return active.copyWith();
+    if (usable(active)) return active.copyWith();
     for (final p in _cachedProfiles) {
-      if (p.apiKey.trim().isNotEmpty) return p.copyWith();
+      if (usable(p)) return p.copyWith();
     }
     return null;
   }
