@@ -2788,6 +2788,7 @@ void main() {
         (request) async {
           requestCount++;
           if (requestCount == 1) {
+            request.response.bufferOutput = false;
             request.response.contentLength = 1024;
             request.response.write(sseData({
               'choices': [
@@ -2867,6 +2868,7 @@ void main() {
         (request) async {
           requestCount++;
           if (requestCount == 1) {
+            request.response.bufferOutput = false;
             request.response.contentLength = 1024;
           }
           request.response.write(sseData({
@@ -2936,6 +2938,7 @@ void main() {
         (request) async {
           requestCount++;
           if (requestCount == 1) {
+            request.response.bufferOutput = false;
             request.response.contentLength = 1024;
           }
           request.response.write(sseData({
@@ -2995,6 +2998,9 @@ void main() {
 }
 
 Future<void> closeIncompleteResponse(HttpResponse response) async {
+  // Yield briefly so the flushed partial SSE frame is read by the loopback
+  // client before the incomplete close triggers a transport error.
+  await Future<void>.delayed(const Duration(milliseconds: 30));
   try {
     await response.close();
   } on HttpException {

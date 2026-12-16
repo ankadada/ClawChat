@@ -295,14 +295,19 @@ class SessionIndexStore {
     return summaries;
   }
 
-  /// Returns a [SessionPreview] from the index if cached, falling back to
-  /// [loadSession] on cache miss.
+  /// Returns a [SessionPreview] from the index if cached and still backed by a
+  /// live file on disk, falling back to [loadSession] on cache miss.
   Future<SessionPreview?> getPreview({
     required Directory sessionsDir,
     required String id,
+    required Future<bool> Function() existsOnDisk,
     required Future<ChatSession?> Function(String id) loadSession,
   }) async {
     await _ensureLoaded(sessionsDir);
+    if (!await existsOnDisk()) {
+      await removeSession(sessionsDir, id);
+      return null;
+    }
     final cached = _entries[id];
     if (cached != null) return cached.toPreview();
     final session = await loadSession(id);

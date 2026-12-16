@@ -183,5 +183,60 @@ void main() {
       final decoded = jsonDecode(await indexFile.readAsString()) as Map;
       expect((decoded['entries'] as Map).containsKey('drop_me'), isFalse);
     });
+
+    test('backup recovery and quarantine keep index and preview in sync',
+        () async {
+      final storage = SessionStorage();
+      await storage.init();
+
+      final session = ChatSession(
+        id: 'recover_idx',
+        title: 'Original Title',
+        messages: [ChatMessage.user('original body')],
+      );
+      await storage.saveSession(session);
+      session.title = 'Newer Title';
+      session.messages
+        ..clear()
+        ..add(ChatMessage.user('newer body'));
+      await storage.saveSession(session);
+
+      final primary =
+          File('${tempDir.path}/clawchat_sessions/recover_idx.json');
+      await primary.writeAsString('{corrupt json');
+
+      // Recover from .bak -> index and preview must update to Original Title.
+      final recovered = await storage.getSession('recover_idx');
+      expect(recovered?.title, 'Original Title');
+      final summaries = await storage.getSessionsSummary();
+      expect(summaries.single.title, 'Original Title');
+      final preview = await storage.getSessionPreview('recover_idx');
+      expect(preview?.preview, 'original body');
+
+      // Corrupt primary with NO backup -> quarantine removes stale index entry.
+      final backup = File('${primary.path}.bak');
+      if (await backup.exists()) await backup.delete();
+      await primary.writeAsString('{corrupt again');
+      expect(await storage.getSession('recover_idx'), isNull);
+      expect(await storage.getSessionsSummary(), isEmpty);
+      expect(await storage.getSessionPreview('recover_idx'), isNull);
+    });
+
+    test('getSessionPreview returns null when backing file was deleted externally',
+        () async {
+      final storage = SessionStorage();
+      await storage.init();
+      await storage.saveSession(ChatSession(
+        id: 'vanished',
+        title: 'Ghost',
+        messages: [ChatMessage.user('boo')],
+      ));
+      expect((await storage.getSessionPreview('vanished'))?.preview, 'boo');
+
+      final primary = File('${tempDir.path}/clawchat_sessions/vanished.json');
+      await primary.delete();
+
+      expect(await storage.getSessionPreview('vanished'), isNull);
+    });
   });
 }

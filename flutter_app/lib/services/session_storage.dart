@@ -409,9 +409,13 @@ class SessionStorage {
   Future<SessionPreview?> getSessionPreview(String id) async {
     if (_tombstonedSessionIds.contains(id)) return null;
     await init();
+    final file = await _sessionFile(id);
+    if (file == null) return null;
     return _indexStore.getPreview(
       sessionsDir: _sessionsDir!,
       id: id,
+      existsOnDisk: () async =>
+          await file.exists() || await _backupFileFor(file).exists(),
       loadSession: getSession,
     );
   }
@@ -437,35 +441,50 @@ class SessionStorage {
   }
 
   Future<ChatSession?> _readSessionWithBackupRecovery(File file) async {
+    final sessionId = _idFromSessionFile(file);
+    final backup = _backupFileFor(file);
     if (await file.exists()) {
       final session = await _tryReadSession(file);
       if (session != null) return session;
-
-      final backup = _backupFileFor(file);
       final backupSession =
           await backup.exists() ? await _tryReadSession(backup) : null;
       await _quarantineCorruptedFile(file);
       if (backupSession != null) {
-        try {
-          await backup.copy(file.path);
-        } catch (_) {
-          // Keep returning the backup even if restoring the primary fails.
-        }
-        _indexStore.invalidateCommitted(backupSession.id);
-        return backupSession;
+        return _restoreBackupSession(file, backup, backupSession);
+      }
+      if (sessionId != null) {
+        await _indexStore.removeSession(_sessionsDir!, sessionId);
       }
       return null;
     }
 
-    final backup = _backupFileFor(file);
-    if (!await backup.exists()) return null;
-    final backupSession = await _tryReadSession(backup);
-    if (backupSession == null) return null;
+    final backupSession =
+        await backup.exists() ? await _tryReadSession(backup) : null;
+    if (backupSession != null) {
+      return _restoreBackupSession(file, backup, backupSession);
+    }
+    if (sessionId != null) {
+      await _indexStore.removeSession(_sessionsDir!, sessionId);
+    }
+    return null;
+  }
+
+  Future<ChatSession> _restoreBackupSession(
+    File primary,
+    File backup,
+    ChatSession backupSession,
+  ) async {
     try {
-      await backup.copy(file.path);
+      await backup.copy(primary.path);
     } catch (_) {
       // Keep returning the backup even if restoring the primary fails.
     }
+    _indexStore.invalidateCommitted(backupSession.id);
+    await _indexStore.upsertSession(
+      _sessionsDir!,
+      backupSession,
+      contentHash: SessionIndexStore.computeContentFingerprint(backupSession),
+    );
     return backupSession;
   }
 

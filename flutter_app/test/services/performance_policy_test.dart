@@ -140,25 +140,25 @@ void main() {
         ),
       );
 
-      // Push BrowserScreen.
+      // Push BrowserScreen -> initial visible mount resumes singleton WebView.
       await tester.tap(find.text('Open'));
       await tester.pumpAndSettle();
-      expect(pauseHistory, isEmpty);
+      expect(pauseHistory, [false]);
 
       // Background app -> pauses.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump();
-      expect(pauseHistory, [true]);
+      expect(pauseHistory, [false, true]);
 
       // Inactive while paused -> stays paused (no duplicate transition).
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       await tester.pump();
-      expect(pauseHistory, [true]);
+      expect(pauseHistory, [false, true]);
 
       // Resume app -> resumes.
       tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await tester.pump();
-      expect(pauseHistory, [true, false]);
+      expect(pauseHistory, [false, true, false]);
 
       // Push another opaque route on top -> route hidden -> pauses.
       final nav = tester.state<NavigatorState>(find.byType(Navigator));
@@ -168,17 +168,22 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(pauseHistory, [true, false, true]);
+      expect(pauseHistory, [false, true, false, true]);
 
       // Pop overlay -> BrowserScreen visible again -> resumes.
       nav.pop();
       await tester.pumpAndSettle();
-      expect(pauseHistory, [true, false, true, false]);
+      expect(pauseHistory, [false, true, false, true, false]);
 
       // Pop BrowserScreen -> pauses on deactivate/dispose.
       nav.pop();
       await tester.pumpAndSettle();
-      expect(pauseHistory, [true, false, true, false, true]);
+      expect(pauseHistory, [false, true, false, true, false, true]);
+
+      // Re-open BrowserScreen -> must explicitly resume the singleton WebView!
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+      expect(pauseHistory, [false, true, false, true, false, true, false]);
     });
   });
 }

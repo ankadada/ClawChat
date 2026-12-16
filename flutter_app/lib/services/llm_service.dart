@@ -1482,6 +1482,7 @@ class LlmService {
     int? cacheCreationInputTokens;
     bool streamFailed = false;
     bool activeContentBlock = false;
+    bool hasEmittedOutput = false;
 
     void resetAnthropicStreamState() {
       collectedBlocks.clear();
@@ -1499,6 +1500,7 @@ class LlmService {
       cacheCreationInputTokens = null;
       streamFailed = false;
       activeContentBlock = false;
+      hasEmittedOutput = false;
     }
 
     String? finishCurrentAnthropicBlock() {
@@ -1719,14 +1721,23 @@ class LlmService {
         isInBackground: _isInBackground,
       )) {
         if (data is _ResilientSseRetry) {
+          final shouldEmitReset = hasEmittedOutput;
           resetAnthropicStreamState();
-          yield const StreamReset();
+          if (shouldEmitReset) {
+            yield const StreamReset();
+          }
           continue;
         }
         if (data is! _ResilientSseData) {
           continue;
         }
         for (final event in parseAnthropicSseData(data.data)) {
+          if (event is TextDelta ||
+              event is ReasoningDelta ||
+              event is ToolUseStart ||
+              event is ToolInputDelta) {
+            hasEmittedOutput = true;
+          }
           yield event;
         }
         if (streamFailed) return;
@@ -2021,6 +2032,7 @@ class LlmService {
     int? cacheReadInputTokens;
     bool receivedFinishReason = false;
     bool streamFailed = false;
+    bool hasEmittedOutput = false;
 
     void resetOpenAiStreamState() {
       currentText = '';
@@ -2034,6 +2046,7 @@ class LlmService {
       cacheReadInputTokens = null;
       receivedFinishReason = false;
       streamFailed = false;
+      hasEmittedOutput = false;
     }
 
     Iterable<StreamEvent> parseOpenAiSseData(String data) sync* {
@@ -2161,14 +2174,23 @@ class LlmService {
         isInBackground: _isInBackground,
       )) {
         if (data is _ResilientSseRetry) {
+          final shouldEmitReset = hasEmittedOutput;
           resetOpenAiStreamState();
-          yield const StreamReset();
+          if (shouldEmitReset) {
+            yield const StreamReset();
+          }
           continue;
         }
         if (data is! _ResilientSseData) {
           continue;
         }
         for (final event in parseOpenAiSseData(data.data)) {
+          if (event is TextDelta ||
+              event is ReasoningDelta ||
+              event is ToolUseStart ||
+              event is ToolInputDelta) {
+            hasEmittedOutput = true;
+          }
           yield event;
         }
         if (streamFailed) return;

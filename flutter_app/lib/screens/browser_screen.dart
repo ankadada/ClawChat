@@ -52,7 +52,9 @@ class _BrowserScreenState extends State<BrowserScreen>
       window.__clawchatDeferredRaf = [];
       window.requestAnimationFrame = function(cb) {
         if (window.__clawchatPaused) {
-          window.__clawchatDeferredRaf.push(cb);
+          if (window.__clawchatDeferredRaf.length < 64) {
+            window.__clawchatDeferredRaf.push(cb);
+          }
           return 0;
         }
         return window.__clawchatOrigRaf(cb);
@@ -90,7 +92,7 @@ class _BrowserScreenState extends State<BrowserScreen>
   bool _editingUrl = false;
   bool _appBackgrounded = false;
   bool _routeVisible = true;
-  bool _webViewPaused = false;
+  bool? _webViewPaused;
 
   @override
   void initState() {

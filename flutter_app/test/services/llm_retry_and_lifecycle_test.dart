@@ -231,11 +231,13 @@ void main() {
         req.response.statusCode = 200;
         req.response.headers.contentType =
             ContentType('text', 'event-stream', charset: 'utf-8');
+        req.response.bufferOutput = false;
         req.response.contentLength = 4096;
         req.response.write(
           'data: ${jsonEncode({'choices': [{'delta': {'content': 'part'}, 'finish_reason': null}]})}\n\n',
         );
         await req.response.flush();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
         try {
           await req.response.close();
         } on HttpException {
@@ -260,6 +262,63 @@ void main() {
         expect(requests, 4);
         expect(events.whereType<StreamReset>().length, 1);
         expect(events.last, isA<StreamError>());
+      } finally {
+        service.dispose();
+        await server.close(force: true);
+      }
+    });
+
+    test('zero-token HTTP 200 stream drop reconnects with 0 StreamReset events',
+        () async {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      var requests = 0;
+      server.listen((req) async {
+        await req.drain<void>();
+        requests += 1;
+        req.response.statusCode = 200;
+        req.response.headers.contentType =
+            ContentType('text', 'event-stream', charset: 'utf-8');
+        if (requests == 1) {
+          // Drop HTTP 200 stream before emitting any content/tool tokens.
+          req.response.contentLength = 1024;
+          req.response.write(': keepalive\n\n');
+          await req.response.flush();
+          try {
+            await req.response.close();
+          } on HttpException {
+            // Expected incomplete stream drop.
+          }
+          return;
+        }
+        req.response.write(
+          'data: ${jsonEncode({'choices': [{'delta': {'content': 'clean'}, 'finish_reason': null}]})}\n\n',
+        );
+        req.response.write(
+          'data: ${jsonEncode({'choices': [{'delta': {}, 'finish_reason': 'stop'}]})}\n\n',
+        );
+        req.response.write('data: [DONE]\n\n');
+        await req.response.close();
+      });
+
+      final scheduler = _RecordingScheduler();
+      final service = LlmService(
+        LlmConfig.openai(
+          apiKey: 'test',
+          model: 'gpt-4o-mini',
+          baseUrl: 'http://127.0.0.1:${server.port}',
+        ),
+        timeoutScheduler: scheduler,
+      );
+
+      try {
+        final events = await service
+            .chatStream(system: '', messages: const [], tools: const [])
+            .toList();
+        expect(requests, 2);
+        expect(events.whereType<StreamReset>(), isEmpty);
+        expect(events.whereType<StreamError>(), isEmpty);
+        final done = events.whereType<StreamDone>().single;
+        expect(done.response.content.single.text, 'clean');
       } finally {
         service.dispose();
         await server.close(force: true);
