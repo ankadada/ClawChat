@@ -31,27 +31,48 @@ class DraftStore {
   /// draft after clear/dispose.
   Future<void> _queue = Future<void>.value();
   bool _disposed = false;
+  int _lastAssignedTimestamp = 0;
 
   /// Restores every persisted draft. Returns an empty map when nothing was
   /// stored or the payload is unreadable.
   Future<Map<String, String>> load() async {
+    final entries = await _loadEntries();
+    return {
+      for (final entry in entries.entries) entry.key: entry.value.text,
+    };
+  }
+
+  Future<Map<String, _StoredDraft>> _loadEntries() async {
     final raw = await _readRaw();
     if (raw == null || raw.isEmpty) return {};
     final drafts = _decode(raw);
     // Evict oldest entries beyond the quota on load as well, so a store written
     // by an older build cannot keep growing.
-    final ordered = drafts.entries.toList()
-      ..sort((a, b) => b.value.updatedAt.compareTo(a.value.updatedAt));
-    final kept = <String, String>{};
+    final ordered = _sortByRecency(drafts);
+    final kept = <String, _StoredDraft>{};
     var total = 0;
-    for (final entry in ordered.take(maxEntries)) {
-      final bytes = utf8.encode(entry.value.text).length;
+    for (final entry in ordered) {
+      if (kept.length >= maxEntries) break;
+      final bytes = _utf8ByteLength(entry.value.text);
       if (bytes > maxDraftBytes) continue;
       if (total + bytes > maxTotalBytes) break;
       total += bytes;
-      kept[entry.key] = entry.value.text;
+      kept[entry.key] = entry.value;
     }
     return kept;
+  }
+
+  int _nextTimestamp(Map<String, _StoredDraft> existing) {
+    var floor = _lastAssignedTimestamp;
+    for (final entry in existing.values) {
+      if (entry.updatedAt > floor) {
+        floor = entry.updatedAt;
+      }
+    }
+    final nowMs = _now().toUtc().millisecondsSinceEpoch;
+    final assigned = nowMs > floor ? nowMs : floor + 1;
+    _lastAssignedTimestamp = assigned;
+    return assigned;
   }
 
   /// Serializes [action] behind every previously queued mutation.
@@ -67,11 +88,14 @@ class DraftStore {
     final bounded = _truncateToBytes(text, maxDraftBytes);
     return _enqueue(() async {
       if (_disposed) return;
-      final drafts = await load();
+      final drafts = await _loadEntries();
       if (bounded.isEmpty) {
         drafts.remove(sessionId);
       } else {
-        drafts[sessionId] = bounded;
+        drafts[sessionId] = _StoredDraft(
+          text: bounded,
+          updatedAt: _nextTimestamp(drafts),
+        );
       }
       await _persist(drafts);
     });
@@ -81,7 +105,7 @@ class DraftStore {
     if (sessionId.isEmpty) return Future<void>.value();
     return _enqueue(() async {
       if (_disposed) return;
-      final drafts = await load();
+      final drafts = await _loadEntries();
       if (drafts.remove(sessionId) == null) return;
       await _persist(drafts);
     });
@@ -106,22 +130,21 @@ class DraftStore {
   /// Entries currently persisted, for the cleanup UI.
   Future<int> entryCount() async => (await load()).length;
 
-  Future<void> _persist(Map<String, String> drafts) async {
+  Future<void> _persist(Map<String, _StoredDraft> drafts) async {
     final payload = <String, dynamic>{};
-    final ordered = drafts.entries.toList()
-      ..sort((a, b) => a.key.compareTo(b.key));
+    final ordered = _sortByRecency(drafts);
     var total = 0;
     var count = 0;
     for (final entry in ordered) {
       if (count >= maxEntries) break;
-      final bytes = utf8.encode(entry.value).length;
+      final bytes = _utf8ByteLength(entry.value.text);
       if (bytes > maxDraftBytes) continue;
       if (total + bytes > maxTotalBytes) break;
       total += bytes;
       count += 1;
       payload[entry.key] = {
-        'text': entry.value,
-        'updatedAt': _now().toUtc().millisecondsSinceEpoch,
+        'text': entry.value.text,
+        'updatedAt': entry.value.updatedAt,
       };
     }
     try {
@@ -133,6 +156,17 @@ class DraftStore {
     } catch (_) {
       // A draft write must never break the composer.
     }
+  }
+
+  static List<MapEntry<String, _StoredDraft>> _sortByRecency(
+    Map<String, _StoredDraft> drafts,
+  ) {
+    final ordered = drafts.entries.toList()
+      ..sort((a, b) {
+        final byTime = b.value.updatedAt.compareTo(a.value.updatedAt);
+        return byTime != 0 ? byTime : a.key.compareTo(b.key);
+      });
+    return ordered;
   }
 
   Future<String?> _readRaw() async {
@@ -164,15 +198,70 @@ class DraftStore {
     }
   }
 
-  static String _truncateToBytes(String value, int maxBytes) {
-    final trimmed = value.trimRight();
-    if (utf8.encode(trimmed).length <= maxBytes) return trimmed;
-    var end = trimmed.length;
-    while (
-        end > 0 && utf8.encode(trimmed.substring(0, end)).length > maxBytes) {
-      end -= 1;
+  /// Counts UTF-8 encoded byte length in a single O(N) pass over UTF-16 code
+  /// units without allocating an encoded byte buffer.
+  static int _utf8ByteLength(String value) {
+    var bytes = 0;
+    final len = value.length;
+    for (var i = 0; i < len; i++) {
+      final cu = value.codeUnitAt(i);
+      if (cu <= 0x7F) {
+        bytes += 1;
+      } else if (cu <= 0x7FF) {
+        bytes += 2;
+      } else if (cu >= 0xD800 && cu <= 0xDBFF && i + 1 < len) {
+        final next = value.codeUnitAt(i + 1);
+        if (next >= 0xDC00 && next <= 0xDFFF) {
+          bytes += 4;
+          i += 1;
+        } else {
+          bytes += 3;
+        }
+      } else {
+        bytes += 3;
+      }
     }
-    return trimmed.substring(0, end);
+    return bytes;
+  }
+
+  /// Truncates [value] to at most [maxBytes] UTF-8 bytes in a single O(N) pass,
+  /// stopping cleanly at a Unicode code-point boundary (never splitting
+  /// multi-byte characters or UTF-16 surrogate pairs).
+  static String _truncateToBytes(String value, int maxBytes) {
+    if (maxBytes <= 0) return '';
+    final trimmed = value.trimRight();
+    if (trimmed.isEmpty) return '';
+    var bytes = 0;
+    final len = trimmed.length;
+    var i = 0;
+    while (i < len) {
+      final cu = trimmed.codeUnitAt(i);
+      int charBytes;
+      int units;
+      if (cu <= 0x7F) {
+        charBytes = 1;
+        units = 1;
+      } else if (cu <= 0x7FF) {
+        charBytes = 2;
+        units = 1;
+      } else if (cu >= 0xD800 &&
+          cu <= 0xDBFF &&
+          i + 1 < len &&
+          trimmed.codeUnitAt(i + 1) >= 0xDC00 &&
+          trimmed.codeUnitAt(i + 1) <= 0xDFFF) {
+        charBytes = 4;
+        units = 2;
+      } else {
+        charBytes = 3;
+        units = 1;
+      }
+      if (bytes + charBytes > maxBytes) {
+        return trimmed.substring(0, i);
+      }
+      bytes += charBytes;
+      i += units;
+    }
+    return trimmed;
   }
 }
 

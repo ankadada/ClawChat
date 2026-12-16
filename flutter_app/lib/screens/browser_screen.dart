@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -9,28 +11,97 @@ import '../services/browser_service.dart';
 ///
 /// Users can watch the agent browse in real time, manually sign in or complete
 /// verification flows, and return directly to Chat with the session intact.
+/// Automatically pauses WebView media playback and `requestAnimationFrame`
+/// loops when the screen is hidden behind another route, popped, or
+/// backgrounded.
 class BrowserScreen extends StatefulWidget {
   const BrowserScreen({
     super.key,
     this.initialUrl,
     this.initialWorkspaceHtmlPath,
+    @visibleForTesting this.onWebViewPauseStateChanged,
   });
 
   final String? initialUrl;
   final String? initialWorkspaceHtmlPath;
 
+  /// Optional test observer notified whenever the screen toggles WebView
+  /// pause/resume state due to app lifecycle or route visibility changes.
+  final void Function(bool paused)? onWebViewPauseStateChanged;
+
   @override
   State<BrowserScreen> createState() => _BrowserScreenState();
 }
 
-class _BrowserScreenState extends State<BrowserScreen> {
+class _BrowserScreenState extends State<BrowserScreen>
+    with WidgetsBindingObserver {
+  static const String _pauseWebViewJs = '''
+(function(){
+  try {
+    window.__clawchatPaused = true;
+    var media = document.querySelectorAll('video,audio');
+    for (var i = 0; i < media.length; i++) {
+      var m = media[i];
+      if (!m.paused) {
+        m.dataset.clawchatWasPlaying = '1';
+        m.pause();
+      }
+    }
+    if (!window.__clawchatOrigRaf && typeof window.requestAnimationFrame === 'function') {
+      window.__clawchatOrigRaf = window.requestAnimationFrame.bind(window);
+      window.__clawchatDeferredRaf = [];
+      window.requestAnimationFrame = function(cb) {
+        if (window.__clawchatPaused) {
+          window.__clawchatDeferredRaf.push(cb);
+          return 0;
+        }
+        return window.__clawchatOrigRaf(cb);
+      };
+    }
+  } catch (_) {}
+})();
+''';
+
+  static const String _resumeWebViewJs = '''
+(function(){
+  try {
+    window.__clawchatPaused = false;
+    var media = document.querySelectorAll('video,audio');
+    for (var i = 0; i < media.length; i++) {
+      var m = media[i];
+      if (m.dataset && m.dataset.clawchatWasPlaying === '1') {
+        delete m.dataset.clawchatWasPlaying;
+        var p = m.play();
+        if (p && typeof p.catch === 'function') p.catch(function(){});
+      }
+    }
+    if (window.__clawchatOrigRaf && Array.isArray(window.__clawchatDeferredRaf)) {
+      var q = window.__clawchatDeferredRaf.splice(0);
+      for (var j = 0; j < q.length; j++) {
+        window.__clawchatOrigRaf(q[j]);
+      }
+    }
+  } catch (_) {}
+})();
+''';
+
   late final TextEditingController _urlController;
+  BrowserService? _browser;
   bool _editingUrl = false;
+  bool _appBackgrounded = false;
+  bool _routeVisible = true;
+  bool _webViewPaused = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    final initialState = WidgetsBinding.instance.lifecycleState;
+    _appBackgrounded = initialState == AppLifecycleState.paused ||
+        initialState == AppLifecycleState.hidden ||
+        initialState == AppLifecycleState.detached;
     final browser = context.read<BrowserService>();
+    _browser = browser;
     final initialDisplay = widget.initialWorkspaceHtmlPath != null
         ? 'workspace://${widget.initialWorkspaceHtmlPath}'
         : (widget.initialUrl ?? browser.currentUrl);
@@ -51,9 +122,69 @@ class _BrowserScreenState extends State<BrowserScreen> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _browser = context.read<BrowserService>();
+    final tickerEnabled = TickerMode.of(context);
+    final routeIsCurrent = ModalRoute.of(context)?.isCurrent ?? true;
+    _routeVisible = tickerEnabled && routeIsCurrent;
+    _syncWebViewPauseState();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.resumed:
+        _appBackgrounded = false;
+        break;
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        _appBackgrounded = true;
+        break;
+      case AppLifecycleState.inactive:
+        return;
+    }
+    _syncWebViewPauseState();
+  }
+
+  @override
+  void deactivate() {
+    _routeVisible = false;
+    _syncWebViewPauseState();
+    super.deactivate();
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _routeVisible = false;
+    _syncWebViewPauseState();
     _urlController.dispose();
     super.dispose();
+  }
+
+  void _syncWebViewPauseState() {
+    final shouldPause = _appBackgrounded || !_routeVisible;
+    if (_webViewPaused == shouldPause) return;
+    _webViewPaused = shouldPause;
+    widget.onWebViewPauseStateChanged?.call(shouldPause);
+    final browser = _browser;
+    if (browser == null || !browser.hasSession) return;
+    _runPauseResumeScript(browser, paused: shouldPause);
+  }
+
+  void _runPauseResumeScript(BrowserService browser, {required bool paused}) {
+    try {
+      final controller = browser.webViewController;
+      unawaited(
+        controller
+            .runJavaScript(paused ? _pauseWebViewJs : _resumeWebViewJs)
+            .catchError((Object _) {}),
+      );
+    } catch (_) {
+      // Safe no-op on host tests or injected non-WebView backends.
+    }
   }
 
   Future<void> _navigateToInput() async {

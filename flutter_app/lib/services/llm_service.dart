@@ -1,6 +1,5 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/widgets.dart';
 import 'package:http/http.dart' as http;
@@ -8,40 +7,23 @@ import '../models/model_capabilities.dart';
 import 'app_http.dart';
 import 'api_validator.dart';
 import 'llm_content_sanitizer.dart';
+import 'llm_lifecycle_bridge.dart';
+import 'llm_retry_policy.dart';
 import 'model_capability_registry.dart';
 import 'provider_message_transform.dart';
 export '../models/model_capabilities.dart' show ApiFormat;
-
-/// Test seam for driving request timeout time and lifecycle transitions.
-///
-/// Production uses [_SystemLlmTimeoutScheduler], whose clock is monotonic and
-/// whose global binding observer publishes precise lifecycle transitions.
-/// Tests can publish transitions at an exact fake-clock instant so foreground
-/// budget accounting has no wall-clock sleeps or polling races.
-@visibleForTesting
-abstract interface class LlmTimeoutScheduler {
-  DateTime now();
-
-  Timer schedule(Duration duration, void Function() callback);
-
-  Future<void> delay(Duration duration);
-
-  void Function()? registerLifecycleListener(
-    void Function(LlmLifecycleTransition transition) listener,
-  );
-}
-
-@immutable
-@visibleForTesting
-final class LlmLifecycleTransition {
-  const LlmLifecycleTransition({
-    required this.isInBackground,
-    required this.timestamp,
-  });
-
-  final bool isInBackground;
-  final DateTime timestamp;
-}
+export 'llm_lifecycle_bridge.dart'
+    show
+        BridgeLlmTimeoutScheduler,
+        LlmLifecycleBridge,
+        LlmLifecycleTransition,
+        LlmTimeoutScheduler;
+export 'llm_retry_policy.dart'
+    show
+        EncryptedContentError,
+        LlmHttpException,
+        LlmRetryBudget,
+        LlmRetryPolicy;
 
 final class _LlmDeadline {
   const _LlmDeadline({
@@ -57,65 +39,18 @@ final class _LlmDeadline {
   Duration remaining(DateTime now) => expiresAt.difference(now);
 }
 
-/// Process-wide precise app lifecycle events in the timeout clock domain.
-final class _LlmLifecycleBroadcaster with WidgetsBindingObserver {
-  _LlmLifecycleBroadcaster()
-      : _origin = DateTime.now(),
+final class _SystemLlmTimeoutScheduler implements LlmTimeoutScheduler {
+  _SystemLlmTimeoutScheduler(this._bridge)
+      : _startedAt = _bridge.now(),
         _clock = Stopwatch()..start();
 
-  static final instance = _LlmLifecycleBroadcaster();
-
-  final DateTime _origin;
+  final LlmLifecycleBridge _bridge;
+  final DateTime _startedAt;
   final Stopwatch _clock;
-  final Set<void Function(LlmLifecycleTransition)> _listeners = {};
-  bool _observing = false;
-  bool? _isInBackground;
-
-  DateTime now() => _origin.add(_clock.elapsed);
-
-  void Function()? addListener(
-    void Function(LlmLifecycleTransition transition) listener,
-  ) {
-    if (!_observing) {
-      late final WidgetsBinding binding;
-      try {
-        binding = WidgetsBinding.instance;
-      } on FlutterError {
-        // Pure Dart/VM tests may exercise LLM services without a Flutter
-        // binding. They use the bounded sampled-lifecycle fallback instead.
-        return null;
-      }
-      binding.addObserver(this);
-      _observing = true;
-    }
-    _listeners.add(listener);
-    return () => _listeners.remove(listener);
-  }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    final isInBackground = state == AppLifecycleState.paused ||
-        state == AppLifecycleState.hidden ||
-        state == AppLifecycleState.detached;
-    if (_isInBackground == isInBackground) return;
-    _isInBackground = isInBackground;
-    final transition = LlmLifecycleTransition(
-      isInBackground: isInBackground,
-      timestamp: now(),
-    );
-    for (final listener in _listeners.toList(growable: false)) {
-      listener(transition);
-    }
-  }
-}
-
-final class _SystemLlmTimeoutScheduler implements LlmTimeoutScheduler {
-  _SystemLlmTimeoutScheduler();
-
-  final _lifecycle = _LlmLifecycleBroadcaster.instance;
-
-  @override
-  DateTime now() => _lifecycle.now();
+  DateTime now() =>
+      _bridge.hasCustomClock ? _bridge.now() : _startedAt.add(_clock.elapsed);
 
   @override
   Timer schedule(Duration duration, void Function() callback) {
@@ -129,23 +64,8 @@ final class _SystemLlmTimeoutScheduler implements LlmTimeoutScheduler {
   void Function()? registerLifecycleListener(
     void Function(LlmLifecycleTransition transition) listener,
   ) {
-    return _lifecycle.addListener(listener);
+    return _bridge.registerListener(listener);
   }
-}
-
-class EncryptedContentError implements Exception {
-  final String message;
-  final String? code;
-  final int? statusCode;
-
-  const EncryptedContentError(
-    this.message, {
-    this.code,
-    this.statusCode,
-  });
-
-  @override
-  String toString() => message;
 }
 
 class LlmConfig {
@@ -458,6 +378,7 @@ class LlmService {
   final Duration _requestMaxWallClockDuration;
   final LlmTimeoutScheduler _timeoutScheduler;
   final CapabilityRegistry _capabilityRegistry;
+  final LlmRetryPolicy _retryPolicy;
   bool _disposed = false;
   bool _reasoningEffortUnsupported = false;
   bool _temperatureUnsupported = false;
@@ -497,13 +418,23 @@ class LlmService {
     Duration? requestTimeout,
     Duration? requestMaxWallClock,
     AppHttpClient? httpClient,
+    LlmLifecycleBridge? lifecycleBridge,
+    LlmRetryPolicy? retryPolicy,
     @visibleForTesting LlmTimeoutScheduler? timeoutScheduler,
   })  : _capabilityRegistry = capabilityRegistry,
-        _isInBackground = isInBackground,
+        _isInBackground = isInBackground ??
+            (timeoutScheduler == null || lifecycleBridge != null
+                ? () => (lifecycleBridge ?? LlmLifecycleBridge.instance)
+                    .isBackground
+                : null),
         _requestTimeoutDuration = requestTimeout ?? _requestTimeout,
         _requestMaxWallClockDuration =
             requestMaxWallClock ?? _requestMaxWallClockTimeout,
-        _timeoutScheduler = timeoutScheduler ?? _SystemLlmTimeoutScheduler(),
+        _timeoutScheduler = timeoutScheduler ??
+            _SystemLlmTimeoutScheduler(
+              lifecycleBridge ?? LlmLifecycleBridge.instance,
+            ),
+        _retryPolicy = retryPolicy ?? LlmRetryPolicy(),
         _client = httpClient ?? AppHttpClientRegistry.instance.client;
 
   /// Validates that [url] uses HTTPS and targets a known AI provider host.
@@ -763,79 +694,65 @@ class LlmService {
   bool get supportsReasoningContentForTransform =>
       resolvedModelProfile.capabilities.supportsReasoningContent;
 
-  /// Sanitize error response bodies to prevent leaking sensitive data
-  /// (e.g. API keys) in exception messages.
-  static String _sanitizeErrorBody(String body) {
-    String sanitized =
-        body.length > 500 ? '${body.substring(0, 500)}...' : body;
-    // Remove potential API key patterns (sk-..., key-..., api-..., etc.)
-    sanitized = sanitized.replaceAll(
-      RegExp(r'(sk-|key-|api-)[a-zA-Z0-9_-]{10,}'),
-      '[REDACTED]',
-    );
-    return const LlmContentSanitizer().sanitizeText(sanitized).text;
-  }
+  static String _sanitizeErrorBody(String body) =>
+      LlmRetryPolicy.sanitizeErrorBody(body);
 
-  static Exception _anthropicApiException(int statusCode, String body) {
-    final sanitizedBody = _sanitizeErrorBody(body);
-    try {
-      final decoded = jsonDecode(body);
-      if (decoded is Map) {
-        final error = decoded['error'];
-        if (error is Map) {
-          final code = error['code']?.toString();
-          final message = error['message']?.toString() ?? sanitizedBody;
-          if (code == 'invalid_encrypted_content') {
-            return EncryptedContentError(
-              'Anthropic API error ($statusCode): ${_sanitizeErrorBody(message)}',
-              code: code,
-              statusCode: statusCode,
-            );
-          }
-        }
-      }
-    } catch (_) {
-      // Fall through to the generic sanitized error.
-    }
-    if (sanitizedBody.contains('invalid_encrypted_content')) {
-      return EncryptedContentError(
-        'Anthropic API error ($statusCode): $sanitizedBody',
-        code: 'invalid_encrypted_content',
-        statusCode: statusCode,
+  Exception _anthropicApiException(
+    int statusCode,
+    String body, {
+    String? retryAfterHeader,
+  }) =>
+      _retryPolicy.buildAnthropicApiException(
+        statusCode,
+        body,
+        retryAfterHeader: retryAfterHeader,
+        now: _timeoutScheduler.now(),
       );
-    }
-    return Exception('Anthropic API error ($statusCode): $sanitizedBody');
-  }
+
+  LlmHttpException _openAiApiException(
+    int statusCode,
+    String body, {
+    String? retryAfterHeader,
+  }) =>
+      _retryPolicy.buildOpenAiApiException(
+        statusCode,
+        body,
+        retryAfterHeader: retryAfterHeader,
+        now: _timeoutScheduler.now(),
+      );
 
   static const Duration _requestTimeout = Duration(seconds: 120);
   static const Duration _requestMaxWallClockTimeout = Duration(minutes: 30);
   static const Duration _streamChunkTimeout = Duration(seconds: 60);
-  static const Duration _streamReconnectBaseDelay = Duration(seconds: 2);
   static const Duration _foregroundTimeoutPollInterval = Duration(seconds: 1);
   static const Duration _sampledLifecyclePollInterval =
       Duration(milliseconds: 100);
   static const String _requestMaxWallClockTimeoutMessage =
       'Request exceeded maximum wall-clock timeout';
-  static const int _maxRetries = 3;
-  static const int _maxStreamReconnects = 2;
   static const Map<String, String> _keepAliveHeaders = {
     'Connection': 'keep-alive',
     'Keep-Alive': 'timeout=120',
   };
 
-  /// Runs [fn] with exponential backoff retry on 429 and 5xx errors.
+  /// Runs [fn] with jittered backoff retry on 429 and 5xx errors within a
+  /// shared [retryBudget] and wall-clock [deadline].
   Future<T> _retryWithBackoff<T>(
     Future<T> Function(
       Future<void> attemptAbortTrigger,
       _LlmDeadline deadline,
     ) fn, {
     _LlmDeadline? deadline,
+    LlmRetryBudget? retryBudget,
   }) async {
     final logicalDeadline = deadline ?? _newDeadline();
-    for (int attempt = 0; attempt <= _maxRetries; attempt++) {
+    final budget = retryBudget ?? _retryPolicy.newBudget();
+    while (true) {
+      if (_disposed) throw http.RequestAbortedException();
       final attemptAbort = Completer<void>();
       late final Future<T> attemptWork;
       _ensureDeadlineRemaining(logicalDeadline);
+      budget.recordAttempt();
+      Object caughtError;
       try {
         attemptWork =
             Future<T>.sync(() => fn(attemptAbort.future, logicalDeadline));
@@ -847,29 +764,42 @@ class LlmService {
           },
         );
       } on TimeoutException catch (e) {
-        if (_isRequestMaxWallClockTimeout(e)) rethrow;
-        if (attempt == _maxRetries) rethrow;
+        if (_isRequestMaxWallClockTimeout(e) || !budget.canRetryConnect) {
+          rethrow;
+        }
+        caughtError = e;
       } catch (e) {
-        if (e is http.RequestAbortedException) rethrow;
-        final isRetryable = e is http.ClientException ||
-            (e is Exception && _isRetryableHttpError(e.toString()));
-        if (!isRetryable || attempt == _maxRetries) rethrow;
+        final isRetryable = _retryPolicy.isRetryableConnectError(
+          e,
+          isMaxWallClockTimeout: false,
+        );
+        if (!isRetryable || !budget.canRetryConnect) rethrow;
+        caughtError = e;
       }
       await _retireAttemptBeforeRetry(attemptAbort, attemptWork);
-      final delay = Duration(seconds: (1 << attempt) * 2);
-      final wallRemaining = _remainingRequestWallClock(logicalDeadline);
-      if (wallRemaining <= Duration.zero) {
+      final retryIndex = budget.consumeConnectRetry();
+      final delay = _retryPolicy.computeDelay(
+        retryIndex: retryIndex,
+        retryAfter: _retryPolicy.retryAfterFromError(caughtError),
+        wallRemaining: _remainingRequestWallClock(logicalDeadline),
+      );
+      if (delay == null) {
         throw _requestMaxWallClockTimeoutException(
           logicalDeadline.maxDuration,
         );
       }
-      if (_disposed) throw http.RequestAbortedException();
-      await _timeoutScheduler.delay(
-        delay <= wallRemaining ? delay : wallRemaining,
-      );
-      if (_disposed) throw http.RequestAbortedException();
+      await _delayOrAbort(delay);
     }
-    throw StateError('unreachable');
+  }
+
+  Future<void> _delayOrAbort(Duration duration) async {
+    if (_disposed) throw http.RequestAbortedException();
+    if (duration <= Duration.zero) return;
+    await Future.any<void>([
+      _timeoutScheduler.delay(duration),
+      _abortTrigger.future,
+    ]);
+    if (_disposed) throw http.RequestAbortedException();
   }
 
   Future<void> _retireAttemptBeforeRetry<T>(
@@ -1106,38 +1036,29 @@ class LlmService {
     );
   }
 
-  static bool _isRetryableHttpError(String msg) {
-    // Match 429 (rate limit) and 5xx status codes in error messages
-    final pattern = RegExp(r'\((429|5\d{2})\)');
-    return pattern.hasMatch(msg);
-  }
-
   bool _isRetryableStreamError(Object error) {
-    if (error is http.RequestAbortedException) return false;
-    if (error is TimeoutException && _isRequestMaxWallClockTimeout(error)) {
-      return false;
-    }
-    return error is http.ClientException ||
-        error is TimeoutException ||
-        error is SocketException ||
-        error is HttpException ||
-        error is IOException ||
-        (error is Exception && _isRetryableHttpError(error.toString()));
+    final isMaxWall =
+        error is TimeoutException && _isRequestMaxWallClockTimeout(error);
+    return _retryPolicy.isRetryableStreamError(
+      error,
+      isMaxWallClockTimeout: isMaxWall,
+    );
   }
 
   Future<void> _delayBeforeStreamReconnect(
-    int completedAttempts,
-    _LlmDeadline deadline,
-  ) async {
-    final multiplier = 1 << completedAttempts;
-    final delay = _streamReconnectBaseDelay * multiplier;
-    final wallRemaining = _remainingRequestWallClock(deadline);
-    if (wallRemaining <= Duration.zero) {
+    int reconnectIndex,
+    _LlmDeadline deadline, {
+    Duration? retryAfter,
+  }) async {
+    final delay = _retryPolicy.computeDelay(
+      retryIndex: reconnectIndex,
+      retryAfter: retryAfter,
+      wallRemaining: _remainingRequestWallClock(deadline),
+    );
+    if (delay == null) {
       throw _requestMaxWallClockTimeoutException(deadline.maxDuration);
     }
-    await _timeoutScheduler.delay(
-      delay <= wallRemaining ? delay : wallRemaining,
-    );
+    await _delayOrAbort(delay);
     if (_remainingRequestWallClock(deadline) <= Duration.zero) {
       throw _requestMaxWallClockTimeoutException(deadline.maxDuration);
     }
@@ -1367,13 +1288,18 @@ class LlmService {
     required Future<http.StreamedResponse> Function() openStream,
     required bool Function(String data) isDoneData,
     required _LlmDeadline deadline,
+    required LlmRetryBudget retryBudget,
     bool Function()? isInBackground,
   }) async* {
-    for (int attempt = 0; attempt <= _maxStreamReconnects; attempt++) {
+    while (true) {
+      if (_disposed) throw http.RequestAbortedException();
+      _ensureDeadlineRemaining(deadline);
+      // Connect retries are owned by [openStream] under the shared
+      // [retryBudget]. Any error escaping [openStream] is already terminal for
+      // the connect phase and must not trigger outer stream-reconnect loops.
+      final response = await openStream();
       final sseDataLines = <String>[];
       try {
-        _ensureDeadlineRemaining(deadline);
-        final response = await openStream();
         await for (final line in _linesWithForegroundTimeout(
           response.stream,
           deadline: deadline,
@@ -1407,11 +1333,18 @@ class LlmService {
         }
         return;
       } catch (e) {
-        if (attempt >= _maxStreamReconnects || !_isRetryableStreamError(e)) {
+        if (_disposed ||
+            !retryBudget.canReconnectStream ||
+            !_isRetryableStreamError(e)) {
           rethrow;
         }
+        final reconnectIndex = retryBudget.consumeStreamReconnect();
         yield const _ResilientSseRetry();
-        await _delayBeforeStreamReconnect(attempt, deadline);
+        await _delayBeforeStreamReconnect(
+          reconnectIndex,
+          deadline,
+          retryAfter: _retryPolicy.retryAfterFromError(e),
+        );
       }
     }
   }
@@ -1423,13 +1356,16 @@ class LlmService {
     ) openStream,
   ) async* {
     final deadline = _newDeadline();
+    final retryBudget = _retryPolicy.newBudget();
     await for (final event in _resilientSseDataStream(
       openStream: () => _retryWithBackoff(
         (attemptAbortTrigger, _) => openStream(attemptAbortTrigger),
         deadline: deadline,
+        retryBudget: retryBudget,
       ),
       isDoneData: (_) => false,
       deadline: deadline,
+      retryBudget: retryBudget,
       isInBackground: _isInBackground,
     )) {
       if (event is _ResilientSseData) {
@@ -1487,7 +1423,11 @@ class LlmService {
         deadline: deadline,
       );
       if (response.statusCode != 200) {
-        throw _anthropicApiException(response.statusCode, response.body);
+        throw _anthropicApiException(
+          response.statusCode,
+          response.body,
+          retryAfterHeader: response.headers['retry-after'],
+        );
       }
       return _parseAnthropicResponse(jsonDecode(response.body));
     });
@@ -1501,6 +1441,7 @@ class LlmService {
     final url = _joinEndpointUrl(config.baseUrl, '/v1/messages');
     _validateApiHost(url);
     final deadline = _newDeadline();
+    final retryBudget = _retryPolicy.newBudget();
     final body = _buildAnthropicBody(system, messages, tools, stream: true);
 
     Future<http.StreamedResponse> openStream() {
@@ -1516,10 +1457,14 @@ class LlmService {
         final response = await _client.send(request);
         if (response.statusCode != 200) {
           final errorBody = await response.stream.bytesToString();
-          throw _anthropicApiException(response.statusCode, errorBody);
+          throw _anthropicApiException(
+            response.statusCode,
+            errorBody,
+            retryAfterHeader: response.headers['retry-after'],
+          );
         }
         return response;
-      }, deadline: deadline);
+      }, deadline: deadline, retryBudget: retryBudget);
     }
 
     final List<ContentBlock> collectedBlocks = [];
@@ -1770,6 +1715,7 @@ class LlmService {
         openStream: openStream,
         isDoneData: (data) => data == '[DONE]',
         deadline: deadline,
+        retryBudget: retryBudget,
         isInBackground: _isInBackground,
       )) {
         if (data is _ResilientSseRetry) {
@@ -1963,8 +1909,10 @@ class LlmService {
           );
           if (recovered) continue;
         }
-        throw Exception(
-          'OpenAI API error (${response.statusCode}): ${_sanitizeErrorBody(response.body)}',
+        throw _openAiApiException(
+          response.statusCode,
+          response.body,
+          retryAfterHeader: response.headers['retry-after'],
         );
       }
       throw StateError('unreachable');
@@ -1994,6 +1942,7 @@ class LlmService {
     final url = _joinEndpointUrl(config.baseUrl, '/v1/chat/completions');
     _validateApiHost(url);
     final deadline = _newDeadline();
+    final retryBudget = _retryPolicy.newBudget();
     var includeUsage = await _capabilityRegistry
         .supportsOpenAIStreamUsage(resolvedModelProfile);
     var body = _buildOpenAIBody(
@@ -2051,12 +2000,14 @@ class LlmService {
               continue;
             }
           }
-          throw Exception(
-            'OpenAI API error (${response.statusCode}): ${_sanitizeErrorBody(errorBody)}',
+          throw _openAiApiException(
+            response.statusCode,
+            errorBody,
+            retryAfterHeader: response.headers['retry-after'],
           );
         }
         throw StateError('unreachable');
-      }, deadline: deadline);
+      }, deadline: deadline, retryBudget: retryBudget);
     }
 
     String currentText = '';
@@ -2206,6 +2157,7 @@ class LlmService {
         openStream: openStream,
         isDoneData: (data) => data == '[DONE]',
         deadline: deadline,
+        retryBudget: retryBudget,
         isInBackground: _isInBackground,
       )) {
         if (data is _ResilientSseRetry) {
