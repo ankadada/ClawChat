@@ -25,6 +25,8 @@ internal object NotificationPrivacy {
     fun sessionStatus(status: String): PublicNotificationCopy = when (status) {
         "complete" -> PublicNotificationCopy(APP_NAME, "机器任务完成，请在应用内查看")
         "error" -> PublicNotificationCopy(APP_NAME, "机器任务出错，请在应用内查看")
+        "approval", "takeover", "ask" ->
+            PublicNotificationCopy(APP_NAME, "有操作等待确认，请在应用内查看")
         "thinking" -> PublicNotificationCopy(APP_NAME, "机器正在执行任务")
         "streaming" -> PublicNotificationCopy(APP_NAME, "机器正在执行任务")
         "tooling" -> PublicNotificationCopy(APP_NAME, "机器正在执行任务")

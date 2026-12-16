@@ -139,6 +139,7 @@ internal object LiveUpdateNotifier {
         return when (status.lowercase()) {
             "complete", "done" -> LiveUpdatePhase.DONE
             "error", "failed" -> LiveUpdatePhase.FAILED
+            "approval", "takeover", "ask" -> LiveUpdatePhase.APPROVAL
             "waiting", "queued", "paused" -> LiveUpdatePhase.WAITING
             else -> LiveUpdatePhase.RUNNING
         }
@@ -386,6 +387,9 @@ internal object LiveUpdateNotifier {
         mainHandler.postDelayed(runnable, decision.holdDurationMs)
         return true
     }
+
+    fun hasPendingHold(sessionId: String): Boolean =
+        pendingHoldDismissals.containsKey(sessionId)
 
     fun cancelPendingHold(sessionId: String) {
         pendingHoldDismissals.remove(sessionId)?.let { mainHandler.removeCallbacks(it) }

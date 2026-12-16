@@ -1041,6 +1041,7 @@ class AgentTaskService : Service() {
     }
 
     private fun retireBaseSession(sessionId: String) {
+        if (LiveUpdateNotifier.hasPendingHold(sessionId)) return
         if (commandContinuations.hasSession(CommandContinuationOwner.AGENT_BASH, sessionId)) {
             retiredBaseSessions.add(sessionId)
             activeSessions[sessionId]?.let { state ->

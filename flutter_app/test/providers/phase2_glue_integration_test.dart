@@ -316,6 +316,7 @@ void main() {
           case 'updateAgentNotification':
           case 'startAgentService':
           case 'stopAgentServiceForSession':
+          case 'showAgentCompleteNotification':
           case 'showToolApprovalNotification':
           case 'clearToolApprovalNotification':
             return true;
@@ -374,6 +375,7 @@ void main() {
       provider.respondToToolApproval(true);
       expect(await approvalFuture, isTrue);
 
+      provider.setAppInBackground(true);
       await provider.sendMessage('run codex');
       expect(
         nativeCalls.any(
@@ -383,6 +385,14 @@ void main() {
         ),
         isTrue,
       );
+      final completeIdx = nativeCalls.indexWhere(
+        (c) => c.method == 'showAgentCompleteNotification',
+      );
+      final stopIdx = nativeCalls.indexWhere(
+        (c) => c.method == 'stopAgentServiceForSession',
+      );
+      expect(completeIdx, greaterThanOrEqualTo(0));
+      expect(stopIdx, greaterThan(completeIdx));
     });
 
     testWidgets(
@@ -510,6 +520,40 @@ void main() {
           capturedPrompts.single,
           contains('Build login screen and verify tests'),
         );
+      },
+    );
+
+    test(
+      'switchProfile clears session apiFormatOverride even when target matches active profile',
+      () async {
+        final provider = ChatProvider(
+          enableScheduleTicker: false,
+          draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+          skillService: makeTestSkillService(),
+        );
+        addTearDown(provider.dispose);
+        await provider.init();
+        final codex = provider.activeProfile.copyWith(
+          id: 'codex-active',
+          name: 'Codex CLI',
+          apiFormat: ProviderProfile.codexCliFormat,
+          apiKey: '',
+          baseUrl: '',
+          model: 'gpt-5-codex',
+        );
+        await provider.prefs.setProfiles([codex]);
+        await provider.prefs.setActiveProfileId(codex.id);
+        final session = provider.currentSession!;
+        session.apiFormatOverride = ProviderProfile.openaiFormat;
+        session.modelOverride = 'gpt-4o';
+        session.baseUrlOverride = 'https://api.openai.com/v1';
+
+        await provider.switchProfile(codex.id);
+
+        expect(session.apiFormatOverride, isNull);
+        expect(session.modelOverride, isNull);
+        expect(session.baseUrlOverride, isNull);
+        expect(session.codexThreadId, isNull);
       },
     );
 

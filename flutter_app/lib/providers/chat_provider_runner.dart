@@ -705,6 +705,12 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
               ? SessionRunOutcome.ok
               : SessionRunOutcome.cancelled);
 
+      final willRunQueuedFollowUp = completedNormally &&
+          !_disposed &&
+          isCurrentRun &&
+          ((_queuedMessages[session.id]?.trim().isNotEmpty ?? false) ||
+              (_queuedAttachments[session.id]?.isNotEmpty ?? false));
+
       if (isCurrentRun) {
         run.streamFlusher.cancel();
         run.cancelLongToolTimer();
@@ -732,6 +738,21 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
             await _storage.saveSession(session);
           }
         } catch (_) {}
+        // Emit completion/failure before retiring the foreground session so
+        // AgentTaskService can hold the DONE/FAILED Live Update capsule for 1.5s.
+        if (!willRunQueuedFollowUp &&
+            !_disposed &&
+            runToken == run.runToken &&
+            (completedNormally || hadError)) {
+          final preview = hadError
+              ? '任务出错：${run.errorMessage ?? '请打开应用查看详情'}'
+              : _latestAssistantCompletionPreview(session);
+          await _notifyBackgroundTaskFinished(
+            session,
+            preview: preview,
+            isError: hadError,
+          );
+        }
         try {
           if (runToken == run.runToken) {
             await NativeBridge.stopAgentServiceForSession(session.id);
@@ -744,12 +765,6 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
       try {
         await tools.dispose();
       } catch (_) {}
-
-      final willRunQueuedFollowUp = completedNormally &&
-          !_disposed &&
-          isCurrentRun &&
-          ((_queuedMessages[session.id]?.trim().isNotEmpty ?? false) ||
-              (_queuedAttachments[session.id]?.isNotEmpty ?? false));
 
       if (completedNormally && !_disposed && isCurrentRun) {
         unawaited(_maybeGenerateAuxTitle(
@@ -776,19 +791,6 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
             spokenText.trim().isNotEmpty) {
           unawaited(speakAssistantText(spokenText));
         }
-      }
-      if (!willRunQueuedFollowUp &&
-          !_disposed &&
-          isCurrentRun &&
-          (completedNormally || hadError)) {
-        final preview = hadError
-            ? '任务出错：${run.errorMessage ?? '请打开应用查看详情'}'
-            : _latestAssistantCompletionPreview(session);
-        await _notifyBackgroundTaskFinished(
-          session,
-          preview: preview,
-          isError: hadError,
-        );
       }
       if (willRunQueuedFollowUp) {
         final nextQueued = _queuedMessages.remove(session.id);

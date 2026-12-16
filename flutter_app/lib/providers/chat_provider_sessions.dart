@@ -441,7 +441,11 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
     final previousId = _prefs.activeProfileId;
     await _prefs.setActiveProfileId(profileId);
     final session = currentSession;
-    if (session != null && previousId != profileId) {
+    final hasSessionOverride = session != null &&
+        (session.modelOverride != null ||
+            session.baseUrlOverride != null ||
+            session.apiFormatOverride != null);
+    if (session != null && (previousId != profileId || hasSessionOverride)) {
       session.modelOverride = null;
       session.baseUrlOverride = null;
       session.apiFormatOverride = null;

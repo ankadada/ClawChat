@@ -547,6 +547,11 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
         run.activeDirectMediaSignal = null;
       }
       final isCurrentRun = runToken == run.runToken;
+      final willRunQueuedFollowUp = completedNormally &&
+          !_disposed &&
+          isCurrentRun &&
+          ((_queuedMessages[session.id]?.trim().isNotEmpty ?? false) ||
+              (_queuedAttachments[session.id]?.isNotEmpty ?? false));
       if (isCurrentRun) {
         run.activeToolName = null;
         run.activeTurnAgentMode = null;
@@ -558,26 +563,23 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
           run.status = AgentStatus.idle;
         }
         _safeNotify();
+        if (!willRunQueuedFollowUp &&
+            !_disposed &&
+            runToken == run.runToken &&
+            completionPreview != null) {
+          await _notifyBackgroundTaskFinished(
+            session,
+            preview: completionPreview,
+            isError: run.status == AgentStatus.error ||
+                completionPreview.startsWith('生成失败') ||
+                completionPreview.startsWith('任务出错'),
+          );
+        }
         try {
-          await NativeBridge.stopAgentServiceForSession(session.id);
+          if (runToken == run.runToken) {
+            await NativeBridge.stopAgentServiceForSession(session.id);
+          }
         } catch (_) {}
-      }
-      final willRunQueuedFollowUp = completedNormally &&
-          !_disposed &&
-          isCurrentRun &&
-          ((_queuedMessages[session.id]?.trim().isNotEmpty ?? false) ||
-              (_queuedAttachments[session.id]?.isNotEmpty ?? false));
-      if (!willRunQueuedFollowUp &&
-          !_disposed &&
-          isCurrentRun &&
-          completionPreview != null) {
-        await _notifyBackgroundTaskFinished(
-          session,
-          preview: completionPreview,
-          isError: run.status == AgentStatus.error ||
-              completionPreview.startsWith('生成失败') ||
-              completionPreview.startsWith('任务出错'),
-        );
       }
       if (willRunQueuedFollowUp) {
         final nextQueued = _queuedMessages.remove(session.id);

@@ -145,4 +145,32 @@ class LiveUpdateNotifierTest {
         assertTrue(LiveUpdateNotifier.isErrorSummary("任务失败：工具超时"))
         assertFalse(LiveUpdateNotifier.isErrorSummary("已完成代码修改并通过测试"))
     }
+
+    @Test
+    fun approvalAndTakeoverStatusesMapToApprovalPhaseEvenWithoutToolCard() {
+        for (status in listOf("approval", "takeover", "ask", "APPROVAL")) {
+            assertEquals(
+                LiveUpdatePhase.APPROVAL,
+                LiveUpdateNotifier.phaseFor(status, needsApproval = false),
+            )
+            val copy = LiveUpdateNotifier.buildDisplayCopy(
+                LiveUpdatePayload(
+                    sessionId = "s-takeover",
+                    sessionTitle = "Private Bank Session",
+                    status = status,
+                    preview = "Sensitive OTP prompt",
+                    needsApproval = false,
+                ),
+                isDeviceLocked = true,
+            )
+            assertEquals("Ask", copy.chip)
+            assertTrue(copy.redacted)
+            assertFalse(copy.title.contains("Bank"))
+            assertFalse(copy.text.contains("OTP"))
+        }
+
+        val publicApproval = NotificationPrivacy.sessionStatus("approval")
+        assertEquals("ClawChat", publicApproval.title)
+        assertEquals("有操作等待确认，请在应用内查看", publicApproval.text)
+    }
 }
