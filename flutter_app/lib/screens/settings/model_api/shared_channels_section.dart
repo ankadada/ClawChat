@@ -35,8 +35,16 @@ extension _ModelApiSharedChannelsSection on _ModelApiSettingsScreenState {
     if (!await _flushSave(showIndicator: false)) return;
     final hasExistingKey =
         existing != null ? (_channelHasKey[existing.id] ?? false) : false;
-    final initialKey =
-        existing != null ? await _channelService.readApiKey(existing.id) : '';
+    var initialKey = '';
+    if (existing != null) {
+      try {
+        initialKey = await _channelService.readApiKey(existing.id);
+      } catch (_) {
+        if (!mounted) return;
+        _showModelFetchNotice('读取通道加密密钥失败，请检查系统安全存储后重试');
+        return;
+      }
+    }
     if (!mounted) return;
 
     final result = await showModalBottomSheet<
@@ -81,7 +89,13 @@ extension _ModelApiSharedChannelsSection on _ModelApiSettingsScreenState {
 
   Future<void> _fetchModelsForChannel(ModelChannel channel) async {
     if (_fetchingChannelId != null) return;
-    final apiKey = await _channelService.readApiKey(channel.id);
+    final String apiKey;
+    try {
+      apiKey = await _channelService.readApiKey(channel.id);
+    } catch (_) {
+      _showModelFetchNotice('读取通道加密密钥失败，请稍后重试');
+      return;
+    }
     if (apiKey.isEmpty) {
       _showModelFetchNotice('该通道尚未配置 API Key，请先点击「编辑」填写');
       return;
@@ -191,8 +205,12 @@ extension _ModelApiSharedChannelsSection on _ModelApiSettingsScreenState {
       ),
     );
     if (confirmed != true || !mounted) return;
-    await _channelService.deleteChannel(channel.id);
-    await _reloadSharedChannels();
+    try {
+      await _channelService.deleteChannel(channel.id);
+      await _reloadSharedChannels();
+    } catch (_) {
+      _showModelFetchNotice('删除共享通道失败，请稍后重试');
+    }
   }
 
   Widget _sharedChannelsSection(ThemeData theme) {

@@ -102,6 +102,42 @@ void main() {
       lessThan(doc.indexOf('boom()')),
     );
 
+    // Regression: commented-out `<head>` must NEVER comment out CSP or bridge.
+    final commentedHead = buildSandboxedHtmlPreviewDocument(
+      '<!-- <head> --><script>evil()</script>',
+    );
+    expect(
+      commentedHead.indexOf('Content-Security-Policy'),
+      lessThan(commentedHead.indexOf('<!-- <head> -->')),
+    );
+    expect(
+      commentedHead.indexOf('window.onerror'),
+      lessThan(commentedHead.indexOf('evil()')),
+    );
+
+    // Regression: early `<script>` before a later `<head>` must NEVER execute
+    // before CSP and error bridge are installed.
+    final earlyScript = buildSandboxedHtmlPreviewDocument(
+      '<script>early()</script><head><title>Late</title></head>',
+    );
+    expect(
+      earlyScript.indexOf('Content-Security-Policy'),
+      lessThan(earlyScript.indexOf('early()')),
+    );
+    expect(
+      earlyScript.indexOf('window.onerror'),
+      lessThan(earlyScript.indexOf('early()')),
+    );
+
+    // Regression: `<head>` inside a JS string literal must not capture injection.
+    final jsStringHead = buildSandboxedHtmlPreviewDocument(
+      '<script>const tag = "<head>"; run();</script>',
+    );
+    expect(
+      jsStringHead.indexOf('Content-Security-Policy'),
+      lessThan(jsStringHead.indexOf('const tag')),
+    );
+
     final parsed = HtmlPreviewRuntimeError.tryParseBridgeMessage(
       jsonEncode({
         'kind': 'onerror',

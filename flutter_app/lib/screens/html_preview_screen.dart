@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -94,7 +96,15 @@ class _HtmlPreviewScreenState extends State<HtmlPreviewScreen> {
         ),
       );
     _controller = controller;
-    _loadHtml();
+    unawaited(_loadHtml());
+  }
+
+  @override
+  void dispose() {
+    final controller = _controller;
+    _controller = null;
+    disposeHtmlPreviewController(controller);
+    super.dispose();
   }
 
   Future<void> _loadHtml() async {
@@ -106,9 +116,20 @@ class _HtmlPreviewScreenState extends State<HtmlPreviewScreen> {
         _errors.clear();
       });
     }
-    await controller.loadHtmlString(
-      buildSandboxedHtmlPreviewDocument(widget.htmlCode),
-    );
+    try {
+      await controller.loadHtmlString(
+        buildSandboxedHtmlPreviewDocument(widget.htmlCode),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      _recordError(
+        HtmlPreviewRuntimeError(
+          kind: 'webview',
+          message: '沙盒预览加载失败，请重试',
+        ),
+      );
+    }
   }
 
   void _recordError(HtmlPreviewRuntimeError error) {

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -161,10 +162,17 @@ String buildSandboxedHtmlPreviewDocument(String rawHtml) {
 </script>''';
 
   const injectedHead = '$cspMeta\n$errorBridgeScript';
-  final headRegex = RegExp(r'<head[^>]*>', caseSensitive: false);
-  if (headRegex.hasMatch(rawHtml)) {
+  // Match `<head>` ONLY in the document prologue (after optional BOM/whitespace,
+  // `<!doctype ...>`, HTML comments, and `<html ...>`) so untrusted markup like
+  // `<!-- <head> -->` or `<script>...</script><head>` can never bypass CSP or
+  // run before the error bridge.
+  final prologueHeadRegex = RegExp(
+    r'^[\uFEFF\s]*(?:<!doctype[^>]*>[\s]*)?(?:<!--[\s\S]*?-->[\s]*)*(?:<html\b[^>]*>[\s]*)?(?:<!--[\s\S]*?-->[\s]*)*<head\b[^>]*>',
+    caseSensitive: false,
+  );
+  if (prologueHeadRegex.hasMatch(rawHtml)) {
     return rawHtml.replaceFirstMapped(
-      headRegex,
+      prologueHeadRegex,
       (m) => '${m.group(0)}\n$injectedHead\n',
     );
   }
@@ -173,6 +181,27 @@ String buildSandboxedHtmlPreviewDocument(String rawHtml) {
       '<meta name="viewport" content="width=device-width,initial-scale=1">'
       '$injectedHead'
       '</head><body>$rawHtml</body></html>';
+}
+
+/// Releases WebView callbacks and halts active sandbox scripts/timers when a
+/// preview card or screen is collapsed/popped.
+void disposeHtmlPreviewController(WebViewController? controller) {
+  if (controller == null) return;
+  unawaited(
+    controller
+        .removeJavaScriptChannel(kHtmlPreviewErrorChannelName)
+        .catchError((Object _) {}),
+  );
+  unawaited(
+    controller
+        .setNavigationDelegate(NavigationDelegate())
+        .catchError((Object _) {}),
+  );
+  unawaited(
+    controller
+        .loadHtmlString('<!doctype html><html><body></body></html>')
+        .catchError((Object _) {}),
+  );
 }
 
 /// Reusable crisp runtime-error banner with a 1-tap 「一键让 AI 修复」 CTA.
@@ -366,7 +395,7 @@ class _HtmlCodePreviewCardState extends State<HtmlCodePreviewCard> {
         ),
       );
     _controller = controller;
-    _loadHtml();
+    unawaited(_loadHtml());
   }
 
   @override
@@ -375,9 +404,17 @@ class _HtmlCodePreviewCardState extends State<HtmlCodePreviewCard> {
     if (oldWidget.htmlCode != widget.htmlCode) {
       setState(() => _errors.clear());
       if (_controller != null) {
-        _loadHtml();
+        unawaited(_loadHtml());
       }
     }
+  }
+
+  @override
+  void dispose() {
+    final controller = _controller;
+    _controller = null;
+    disposeHtmlPreviewController(controller);
+    super.dispose();
   }
 
   Future<void> _loadHtml() async {
@@ -389,9 +426,20 @@ class _HtmlCodePreviewCardState extends State<HtmlCodePreviewCard> {
         _errors.clear();
       });
     }
-    await controller.loadHtmlString(
-      buildSandboxedHtmlPreviewDocument(widget.htmlCode),
-    );
+    try {
+      await controller.loadHtmlString(
+        buildSandboxedHtmlPreviewDocument(widget.htmlCode),
+      );
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      _recordError(
+        HtmlPreviewRuntimeError(
+          kind: 'webview',
+          message: '沙盒预览加载失败，请重试',
+        ),
+      );
+    }
   }
 
   void _recordError(HtmlPreviewRuntimeError error) {
