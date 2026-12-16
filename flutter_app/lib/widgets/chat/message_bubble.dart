@@ -69,6 +69,7 @@ class _MessageBubble extends StatelessWidget {
     this.onSpeak,
     this.onOpenPreviewTarget,
     this.onOpenInAppUrl,
+    this.onRequestHtmlFix,
   });
 
   final ChatMessage message;
@@ -85,6 +86,7 @@ class _MessageBubble extends StatelessWidget {
   final ValueChanged<String>? onSpeak;
   final ValueChanged<ReplyPreviewTarget>? onOpenPreviewTarget;
   final ValueChanged<String>? onOpenInAppUrl;
+  final void Function(String htmlCode, String errorSummary)? onRequestHtmlFix;
 
   static String _formatCompactTokens(int count) {
     if (count >= 1000000) {
@@ -395,6 +397,7 @@ class _MessageBubble extends StatelessWidget {
               child: StreamingText(
                 text: bodyText,
                 onOpenInAppUrl: onOpenInAppUrl,
+                onRequestHtmlFix: onRequestHtmlFix,
                 onOpenFullResponse: () {
                   Navigator.push(
                     context,

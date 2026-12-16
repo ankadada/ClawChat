@@ -319,6 +319,7 @@ extension _ChatScreenActions on _ChatScreenState {
     _loadedDraftSessionId = sid;
     _loadedDraftRevision = rev;
     if (sessionChanged) {
+      _flushPendingDraftSave();
       _userScrolledUp = false;
       _showScrollToBottomButton = false;
     }
@@ -405,6 +406,7 @@ extension _ChatScreenActions on _ChatScreenState {
   Future<void> _send(ChatProvider provider, [String? presetText]) async {
     final text = presetText ?? _inputController.text;
     if (text.trim().isEmpty && provider.pendingAttachments.isEmpty) return;
+    _flushPendingDraftSave();
     final sentText = text;
     var clearedOnAdmission = false;
     final status = await provider.sendMessage(
@@ -435,6 +437,59 @@ extension _ChatScreenActions on _ChatScreenState {
         !_userScrolledUp) {
       _followStreamingBottom();
     }
+  }
+
+  /// Opens the structured cross-engine handoff sheet and, upon confirmation,
+  /// switches the active profile to the selected opposite-engine profile and
+  /// sends the bounded handoff context prompt to continue work seamlessly.
+  Future<void> _openEngineHandoff(
+    ChatProvider provider,
+    ChatSession session,
+  ) async {
+    if (provider.isRunning) return;
+    final currentFormat =
+        session.apiFormatOverride ?? provider.activeProfile.apiFormat;
+    final sourceEngine = HandoffEngineKind.fromApiFormat(currentFormat);
+    final packet = EngineHandoffService.buildPacket(
+      session: session,
+      sourceEngine: sourceEngine,
+      activeTodos: SessionTodoStore.instance.getForSession(session.id),
+    );
+    final selection = await EngineHandoffSheet.show(
+      context,
+      packet: packet,
+      availableProfiles: provider.profiles,
+    );
+    if (selection == null || !mounted) return;
+    await provider.switchProfile(selection.targetProfile.id);
+    if (!mounted) return;
+    await _send(provider, selection.handoffPrompt);
+  }
+
+  /// Sends captured sandboxed HTML preview runtime errors and the HTML snippet
+  /// back to the active session so the AI can produce a fixed version.
+  Future<void> _requestHtmlFix(
+    ChatProvider provider,
+    String htmlCode,
+    String errorSummary,
+  ) async {
+    final trimmedErrors = errorSummary.trim();
+    final boundedHtml = htmlCode.length > 6000
+        ? '${htmlCode.substring(0, 6000)}\n<!-- ...[truncated] -->'
+        : htmlCode;
+    final prompt = StringBuffer()
+      ..writeln('上面的 HTML 预览运行时出现以下错误，请定位原因并直接给出修复后的完整 HTML 代码：')
+      ..writeln()
+      ..writeln('错误信息：')
+      ..writeln('```text')
+      ..writeln(trimmedErrors.isEmpty ? '渲染或脚本运行异常' : trimmedErrors)
+      ..writeln('```')
+      ..writeln()
+      ..writeln('当前 HTML 片段：')
+      ..writeln('```html')
+      ..writeln(boundedHtml)
+      ..write('```');
+    await _send(provider, prompt.toString());
   }
 
   Future<void> _pickAttachment(ChatProvider provider) async {

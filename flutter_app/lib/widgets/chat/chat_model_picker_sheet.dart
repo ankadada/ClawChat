@@ -42,6 +42,19 @@ extension _ChatModelPickerSheet on _ChatScreenState {
                               ?.copyWith(fontWeight: FontWeight.w700),
                         ),
                       ),
+                      if (!provider.isRunning && provider.currentSession != null)
+                        TextButton.icon(
+                          key: const ValueKey('model-picker-engine-handoff'),
+                          onPressed: () {
+                            final session = provider.currentSession;
+                            Navigator.of(ctx).pop();
+                            if (session != null && mounted) {
+                              unawaited(_openEngineHandoff(provider, session));
+                            }
+                          },
+                          icon: const Icon(Icons.swap_horiz_rounded, size: 16),
+                          label: const Text('换引擎接着做'),
+                        ),
                       TextButton.icon(
                         onPressed: () {
                           Navigator.of(ctx)

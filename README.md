@@ -8,17 +8,17 @@
   <img src="assets/ic_launcher.png" alt="ClawChat" width="128"/>
 </p>
 
-> **ClawChat v3.9** — 轻量、本地优先的 Android 口袋 AI Agent 客户端：内置 Alpine Linux（PRoot）沙箱与 Codex CLI、精确文件编辑与差异审批、`Plan / Action` 只读规划硬闸门、工作区规则自动加载、内置可交互 WebView 浏览器、系统悬浮球长读屏总结、定时任务、免 Root 手机操控（不可逆硬拦截 + 增量 Diff + 自适应判效 + 人工接管续跑）、按需加载 `SKILL.md` 与本地持久记忆。
+> **ClawChat v3.10** — 轻量、本地优先的 Android 口袋 AI Agent 客户端：内置 Alpine Linux（PRoot）沙箱与 Codex CLI（支持结构化「换引擎接着做」与共享模型渠道）、全入口 `Plan / Action` 只读规划硬闸门、精确文件编辑与差异审批、沙盒 HTML 实时预览与一键让 AI 修复、Android 16 实况/HyperOS 焦点通知与硬件触感、内置可交互 WebView 浏览器、系统悬浮球长读屏总结、定时任务、免 Root 手机操控（不可逆硬拦截 + 增量 Diff + 自适应判效 + 人工接管续跑）、按需加载 `SKILL.md` 与本地持久记忆。
 
 ---
 
 ## Features
 
 ### AI 对话（BYOM）与执行模式
-- **多模型与双引擎** — Anthropic Claude、OpenAI、DeepSeek、OpenRouter 及任意 OpenAI/Anthropic 兼容端点，支持辅助/回退模型以及 Alpine PRoot 内置 **OpenAI Codex CLI**（通过回环 MCP 桥接本机工具）；API Key 仅加密存储于本机
-- **`Plan / Action` 双闸门模式** — 聊天输入区与设置页一键切换只读规划模式（Plan）：在工具 Schema 层自动隐藏并在执行层硬拦截所有写入、命令与设备动作工具，仅保留只读检查与 `todo_write` 任务清单
-- **流式输出与富媒体呈现** — 实时流式响应、可折叠 Extended Thinking、代码块/表格/LaTeX 数学公式、内联 Chart 图表与 Mermaid 流程图渲染、友好网络错误分类
-- **极简交互与系统协同** — 单手友好胶囊输入栏、跨会话加密草稿自动保存、折叠屏与平板双栏适配、可选全局系统悬浮球速问与基于 `AlarmManager` 的本地定时任务
+- **多模型、共享渠道与双引擎协同** — Anthropic Claude、OpenAI、DeepSeek、OpenRouter 及任意 OpenAI/Anthropic 兼容端点，支持共享模型渠道（Keystore 隔离密钥一键同步）、辅助/回退模型以及 Alpine PRoot 内置 **OpenAI Codex CLI**（会话隔离 `CODEX_HOME` + 应用内诊断面板 + 结构化「换引擎接着做」一键跨引擎交接）；API Key 仅加密存储于本机
+- **`Plan / Action` 全入口双闸门模式** — 聊天输入区与设置页一键切换只读规划模式（Plan）：在工具 Schema 层自动隐藏并在执行层硬拦截所有写入、命令、设备动作、直接媒体命令（`/image`/`/video`）及 Codex CLI 写入操作，仅保留只读检查与 `todo_write` 任务清单
+- **流式输出、沙盒 HTML 预览与后台韧性** — 实时流式响应、可折叠 Extended Thinking、代码块/表格/LaTeX 数学公式、内联 Chart 图表、Mermaid 流程图与带严格 CSP / JS 报错捕获及「一键让 AI 修复」的沙盒 HTML 实时预览；后台自动暂停前台空闲超时（30 分钟墙钟上限）与有界 429 重试预算
+- **原生质感与系统协同** — 带上下文占用指示与全屏编辑的胶囊输入栏、切会话/退后台即时落盘的加密草稿、Android 16 实况通知 / HyperOS 焦点通知与四档触感反馈、折叠屏与平板双栏适配、可选全局系统悬浮球速问与基于 `AlarmManager` 的本地定时任务
 
 ### 工具能力
 - **Alpine Linux 沙箱（`bash` / `read_file` / `edit_file` / `write_file`）** — 嵌入式 PRoot Alpine 多工作区（`/root/workspace`）、文件浏览器与 Git diff 预览、原生终端视图；`edit_file` 支持精确查找替换并在审批横幅中展示红绿高亮上下文 unified diff

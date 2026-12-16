@@ -1,5 +1,24 @@
 # Changelog
 
+## v3.10.0 — 执行可靠性加固、后台性能与网络体验、原生灵动实况交互及多引擎/HTML 工作流升级
+
+围绕核心执行可靠性、移动网络与后台长任务韧性、Android 16 实况通知/触感原生质感、以及多引擎协同与沙盒 HTML 预览完成全面升级：
+
+- **执行可靠性与全入口 Plan 模式加固（Codex 深度审查全量闭环）**
+  - **全入口 Plan 只读硬闸门**：`/image` 与 `/video` 直接媒体命令在 Plan 模式下执行前即拦截并提示；`CodexCliRunner` 传入 `agentMode` 并强制 `--sandbox read-only`（不支持时 fail-closed），同时 `ChatProvider` 区分暴露当前运行回合模式 `runningTurnAgentMode(sessionId)` 与全局模式，避免运行中切换模式产生语义错乱。
+  - **并发、取消与持久化原子边界**：为每次 `CodexCliRunner.run` 引入独立每轮取消令牌（`codex_run_guard.dart`）与 `chat_provider_runner.dart` 世代号 `finally` 守卫（`chat_provider_run_guard.dart`），杜绝取消竞态与旧轮次误清运行态；引入 `ToolAttemptJournal` 在有副作用工具真正执行前持久化 `toolInFlight` 标记，落盘失败则安全中止；并发名额在任何 `await` 前同步预占并把落盘异常与名额释放解耦。
+  - **审批、锁、定时任务与会话隔离**：并发审批升级为按会话 FIFO 队列且取消时全部显式释放；`GuiControlCoordinator` 修复同持有者重入释放顺序并下沉到 `ToolRegistry` 实现 HTTP/Codex 跨引擎共享物理屏锁；`BrowserService` 人工接管按 `sessionId`/`runId` 隔离取消；`ScheduleService` 改用 UUID 历史记录 ID、串行原子持久化、启动时将遗留 `running` 标记为 `interrupted` 并准确区分 `cancelled`/`error`/`ok`；Codex CLI 启用按会话隔离 `CODEX_HOME` 避免并发覆写配置；媒体工具补齐请求级取消与错误响应体大小上限；发送被拒时保留输入框草稿；CI 工作流拆分 PR 验证（含 Android JVM 单测）与签名发布构建。
+- **移动性能、网络韧性与后台超时守护**
+  - **后台感知超时与 429 重试预算**：新增 `LlmLifecycleBridge` 与 `LlmRetryPolicy`，应用退后台时暂停前台空闲/首包超时计时并保留 30 分钟硬墙钟上限，切回前台无缝续算；429/5xx 重试共享单轮总预算（≤4 次请求且零 token 消耗不会无限重置）。
+  - **会话索引与草稿存储优化**：新增可自动重建的 `SessionIndexStore` 与内容指纹无变化跳过写盘；`DraftStore` 改为 O(N) UTF-8 截断与 LRU 淘汰；输入栏草稿防抖保存在切会话、退后台与发送前立即刷盘；隐藏 WebView 自动暂停并在展示时恢复；新增 `PerformancePolicy` 统一高频渲染与后台节能策略。
+- **原生质感：Android 16 实况通知、HyperOS 焦点通知与四档触感反馈**
+  - 新增 `LiveUpdateNotifier.kt`、`HapticFeedbackEngine.kt` 与 `DevicePerformanceHelper.kt`，实现 Android 16 实况通知与 HyperOS 焦点通知（锁屏强制脱敏、终态保留 1.5s 防闪退）、流式/工具步进/审批阈值/完成/错误四档硬件触感、以及刷新率/温控策略设置与通知诊断面板。
+  - 聊天输入栏新增上下文占用环形指示器与全屏编辑弹窗，提升长提示词撰写与草稿可靠性。
+- **多引擎协同与沙盒 HTML 预览工作流**
+  - **共享模型渠道（`ModelChannelService`）**：支持跨模型配置共享供应商渠道与 Keystore 隔离密钥，并提供一键同步能力。
+  - **Codex CLI 应用内诊断与结构化「换引擎接着做」**：设置页内置 Codex CLI 诊断面板；聊天更多菜单与模型选择面板新增「换引擎接着做」（`EngineHandoffService` + `EngineHandoffSheet`），自动打包任务清单、修改文件与最近验证结果并附带来源追踪，一键切换引擎继续推进。
+  - **沙盒 HTML 代码实时预览与「一键让 AI 修复」**：`StreamingText` 内置 `HtmlCodePreviewCard`，支持内联/全屏沙盒 WebView 预览（严格 CSP 与导航白名单）、运行时 JS/渲染异常自动捕获，点击「一键让 AI 修复」自动把错误摘要与 HTML 片段回发当前会话。
+
 ## v3.9.0 — 手机控屏安全与可靠性升级（不可逆硬拦截 + 稳定增量 Diff + 自适应判效 + 人工接管续跑）
 
 在保持 100% 免 Root / 免 Shizuku / 零新增 MethodChannel 的前提下，全面升级无障碍手机控屏的安全性、Token 效率与复杂页面容错能力：

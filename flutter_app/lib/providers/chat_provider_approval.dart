@@ -275,6 +275,7 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
     if (!pending.completer.isCompleted) {
       pending.completer.complete(approved);
     }
+    unawaited(HapticsService.instance.tap());
     if (targetId != null) {
       _drainAutoApprovedQueuedApprovals(targetId, run);
     }
@@ -347,6 +348,22 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
     if (run == null) return;
     if (run.pendingPhoneTakeover?.requestId == prompt?.requestId) return;
     run.pendingPhoneTakeover = prompt;
+    if (prompt != null) {
+      unawaited(HapticsService.instance.threshold());
+      final title = _sessions
+              .where((s) => s.id == targetId)
+              .firstOrNull
+              ?.title ??
+          'ClawChat';
+      unawaited(
+        NativeBridge.updateAgentNotification(
+          sessionId: targetId,
+          sessionTitle: title,
+          status: 'approval',
+          previewText: '等待手动接管：${prompt.reason}',
+        ).catchError((_) => false),
+      );
+    }
     _safeNotify();
   }
 
@@ -396,6 +413,18 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
       approvalId: approvalId,
     );
     run.pendingApprovals.addLast(pending);
+    unawaited(HapticsService.instance.threshold());
+    if (identical(run.pendingApproval, pending)) {
+      unawaited(
+        NativeBridge.updateAgentNotification(
+          sessionId: resolvedSessionId,
+          sessionTitle: resolvedSessionTitle,
+          status: 'approval',
+          toolName: request.toolName,
+          previewText: '等待确认执行：${request.toolName}',
+        ).catchError((_) => false),
+      );
+    }
     _safeNotify();
     if (_isAppInBackground && identical(run.pendingApproval, pending)) {
       unawaited(_showPendingApprovalNotification(pending));

@@ -24,6 +24,7 @@ import '../services/context_manager.dart';
 import '../services/draft_store.dart';
 import '../services/file_attachment_service.dart';
 import '../services/floating_assist_service.dart';
+import '../services/haptics_service.dart';
 import '../services/llm_service.dart';
 import '../services/model_capability_registry.dart';
 import '../services/native_bridge.dart';
@@ -126,9 +127,18 @@ abstract class _ChatProviderBase extends ChangeNotifier {
         _contextManager = contextManager ?? ContextManager(),
         _scheduleService = scheduleService ?? ScheduleService(),
         _codexRunnerFactory = codexRunnerFactory,
-        _llmFactory = llmFactory ?? LlmService.new,
-        _suggestionLlmFactory =
-            suggestionLlmFactory ?? (llmFactory == null ? LlmService.new : null),
+        _llmFactory = llmFactory ??
+            ((config) => LlmService(
+                  config,
+                  lifecycleBridge: LlmLifecycleBridge.instance,
+                )),
+        _suggestionLlmFactory = suggestionLlmFactory ??
+            (llmFactory == null
+                ? ((config) => LlmService(
+                      config,
+                      lifecycleBridge: LlmLifecycleBridge.instance,
+                    ))
+                : null),
         _longCommandThreshold = longCommandThreshold,
         _enableScheduleTicker = enableScheduleTicker;
 
@@ -344,6 +354,7 @@ abstract class _ChatProviderBase extends ChangeNotifier {
   /// completed background agent/media tasks without spamming the user while
   /// they are actively viewing the chat.
   void setAppInBackground(bool inBackground) {
+    LlmLifecycleBridge.instance.setBackground(inBackground);
     if (_isAppInBackground == inBackground) return;
     _isAppInBackground = inBackground;
     if (inBackground) {

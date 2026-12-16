@@ -22,11 +22,11 @@ One-line filter for every feature:
 
 | Surface | Job | Status |
 | --- | --- | --- |
-| Chat | Drive tools, show diff approvals & Plan/Action mode, ask for consent, recover interrupted work | current |
-| Alpine / proot | Workspace (`read_file`/`edit_file`/`write_file`/`bash`), packages, `AGENTS.md` rules, `SKILL.md`, optional Codex CLI | current |
-| Built-in Browser | Live interactive WebView (`browser` + `BrowserScreen`) with user handoff | current |
-| Android APIs | Read calendar/SMS/contacts/clipboard; local actions; gated outbound send; opt-in Accessibility UI & floating ball | current |
-| Terminal & Schedules | First-class view of Alpine Linux + local `AlarmManager` scheduled tasks | current |
+| Chat | Drive tools, show diff approvals, Plan/Action mode, cross-engine handoff, sandboxed HTML preview with AI fix, ask for consent, recover interrupted work | current |
+| Alpine / proot | Workspace (`read_file`/`edit_file`/`write_file`/`bash`), packages, `AGENTS.md` rules, `SKILL.md`, isolated-home Codex CLI with in-app diagnostics | current |
+| Built-in Browser | Live interactive WebView (`browser` + `BrowserScreen`) with session-scoped user handoff and background pause | current |
+| Android APIs | Read calendar/SMS/contacts/clipboard; local actions; gated outbound send; opt-in Accessibility UI & floating ball; Live Updates / HyperOS Focus & haptics | current |
+| Terminal & Schedules | First-class view of Alpine Linux + local `AlarmManager` scheduled tasks with serialized UUID history | current |
 
 ## Tool surface
 

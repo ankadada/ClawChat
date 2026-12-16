@@ -481,6 +481,8 @@ extension _ChatBodySections on _ChatScreenState {
                           : null,
                       onOpenPreviewTarget: _openPreviewTarget,
                       onOpenInAppUrl: _openInAppUrl,
+                      onRequestHtmlFix: (htmlCode, errorSummary) =>
+                          _requestHtmlFix(provider, htmlCode, errorSummary),
                       onOpenBrowser: () {
                         Navigator.push(
                           context,

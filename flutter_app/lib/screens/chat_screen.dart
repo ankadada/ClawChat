@@ -13,11 +13,13 @@ import '../providers/chat_provider.dart';
 import '../services/browser_service.dart';
 import '../services/chat_export_service.dart';
 import '../services/codex_cli_service.dart';
+import '../services/engine_handoff_service.dart';
 import '../services/file_attachment_service.dart';
 import '../services/haptics_service.dart';
 import '../services/llm_service.dart';
 import '../services/native_bridge.dart';
 import '../services/preferences_service.dart';
+import '../services/tools/todo_write_tool.dart';
 import '../widgets/agent_status_bar.dart';
 import '../widgets/claw_brand_mark.dart';
 import '../widgets/pasted_text_blocks.dart';
@@ -35,6 +37,7 @@ import 'workspace_browser_screen.dart';
 
 /// Minimalist pocket-agent Chat screen inspired by OpenMinis.
 import '../widgets/chat/composer_context_ring.dart';
+import '../widgets/chat/engine_handoff_sheet.dart';
 import '../widgets/chat/fullscreen_composer_sheet.dart';
 import '../widgets/chat/phone_takeover_banner.dart';
 import '../widgets/chat/tool_approval_banner.dart';
@@ -64,7 +67,7 @@ class ChatScreen extends StatefulWidget {
   State<ChatScreen> createState() => _ChatScreenState();
 }
 
-class _ChatScreenState extends State<ChatScreen> {
+class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   static const _uuid = Uuid();
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   bool _closingDrawerForDualPane = false;
@@ -94,8 +97,19 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _inputController.addListener(_onInputChanged);
     _inputFocus.addListener(_onInputChanged);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _flushPendingDraftSave();
+    }
   }
 
   @override
@@ -140,6 +154,7 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void dispose() {
     _flushPendingDraftSave();
+    WidgetsBinding.instance.removeObserver(this);
     _inputController.removeListener(_onInputChanged);
     _inputFocus.removeListener(_onInputChanged);
     final activeVoiceOp = _voiceOperationId;
@@ -415,13 +430,34 @@ class _ChatScreenState extends State<ChatScreen> {
                       return;
                     }
                     if (session == null) return;
-                    if (value == 'outline') {
+                    if (value == 'engine_handoff') {
+                      unawaited(_openEngineHandoff(provider, session));
+                    } else if (value == 'outline') {
                       _openMessageOutlineSheet(provider, session);
                     } else if (value == 'export_md') {
                       _exportSessionMarkdown(provider, session);
                     }
                   },
                   itemBuilder: (_) => [
+                    SmoothPopupMenuItem<String>(
+                      key: const ValueKey('chat-menu-engine-handoff'),
+                      value: 'engine_handoff',
+                      enabled: !provider.isRunning && session != null,
+                      child: const Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(Icons.swap_horiz_rounded, size: 18),
+                          SizedBox(width: 10),
+                          Flexible(
+                            child: Text(
+                              '换引擎接着做',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
                     SmoothPopupMenuItem<String>(
                       key: const ValueKey('chat-voice-conversation-toggle'),
                       value: 'voice_mode',

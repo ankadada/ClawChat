@@ -420,6 +420,7 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
                 run.streamFlusher.flushNow(
                   () => syncStreamingBuffers(notifyFull: true),
                 );
+                unawaited(HapticsService.instance.streamTick());
                 _pushAgentNotificationProgress(
                   session,
                   run: run,
@@ -433,6 +434,7 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
                   delta: event.text,
                   flush: () {
                     syncStreamingBuffers();
+                    unawaited(HapticsService.instance.streamTick());
                     _pushAgentNotificationProgress(
                       session,
                       run: run,
@@ -482,6 +484,7 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
                 alreadyExecuting: isCodexCli,
               );
               if (_disposed || runToken != run.runToken) break;
+              unawaited(HapticsService.instance.toolStep());
               _pushAgentNotificationProgress(
                 session,
                 run: run,
@@ -574,6 +577,7 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
               run.streamingReasoning = '';
               run.activeToolName = null;
               completedNormally = true;
+              unawaited(HapticsService.instance.done());
               _safeNotify();
             } else if (event is AgentError) {
               run.streamFlusher.cancel();
@@ -635,6 +639,7 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
               run.streamingText = '';
               run.streamingReasoning = '';
               run.activeToolName = null;
+              unawaited(HapticsService.instance.error());
               _safeNotify();
             }
           }
@@ -669,6 +674,7 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
                   : classified.message;
               run.status = AgentStatus.error;
               hadError = true;
+              unawaited(HapticsService.instance.error());
               _safeNotify();
             }
           }

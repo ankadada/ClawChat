@@ -8,6 +8,7 @@ import 'screens/chat_sessions_screen.dart';
 import 'screens/splash_screen.dart';
 import 'services/app_http.dart';
 import 'services/browser_service.dart';
+import 'services/llm_lifecycle_bridge.dart';
 import 'services/preferences_service.dart';
 import 'widgets/app_hardware_shortcuts.dart';
 import 'widgets/smooth_page_transitions.dart';
@@ -215,6 +216,7 @@ class _ClawChatAppState extends State<ClawChatApp> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    LlmLifecycleBridge.instance.updateAppLifecycleState(state);
     switch (state) {
       case AppLifecycleState.resumed:
         _chatProvider.setAppInBackground(false);
