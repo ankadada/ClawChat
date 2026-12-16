@@ -2633,6 +2633,14 @@ class CommandCleanupCoordinatorTest {
     }
 
     @Test
+    fun stagedGenerationForPidReadsAttemptClaimTicks() {
+        val launchDirectory = Files.createTempDirectory("launch-claim-ticks").toFile()
+        val attemptDir = File(launchDirectory, "attempt-linux-ticks").apply { mkdirs() }
+        File(attemptDir, "claim").writeText("tok-123\n424242\n987654\n")
+        assertEquals(987654L, stagedGenerationForPid(launchDirectory, 424242))
+    }
+
+    @Test
     fun stagingSymlinkAndBackstopFailureFailLaunchClosed() {
         val directory = Files.createTempDirectory("launch-gate-symlink").toFile()
         val ledger = FakeLedger()
@@ -3079,7 +3087,7 @@ class CommandCleanupCoordinatorTest {
     private fun stagedGenerationForPid(directory: File, processId: Int): Long {
         val staged = directory.listFiles().orEmpty()
             .filter { it.isDirectory && it.name.startsWith("attempt-") }
-            .map { File(it, "pid") }
+            .map { File(it, "claim") }
             .firstOrNull { file ->
                 file.isFile && file.readLines().getOrNull(1)?.toIntOrNull() == processId
             } ?: return 1L
