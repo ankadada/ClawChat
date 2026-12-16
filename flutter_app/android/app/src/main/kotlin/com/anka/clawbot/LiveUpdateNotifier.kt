@@ -65,6 +65,14 @@ internal class LiveUpdateTransitionTracker(
     private val phases = ConcurrentHashMap<String, LiveUpdatePhase>()
     private val holdUntilMs = ConcurrentHashMap<String, Long>()
 
+    fun recordActivePhase(sessionId: String, phase: LiveUpdatePhase) {
+        if (phase == LiveUpdatePhase.DONE || phase == LiveUpdatePhase.FAILED) {
+            return
+        }
+        phases[sessionId] = phase
+        holdUntilMs.remove(sessionId)
+    }
+
     fun onTransition(
         sessionId: String,
         nextPhase: LiveUpdatePhase,
@@ -269,8 +277,19 @@ internal object LiveUpdateNotifier {
     }
 
     /**
+     * Always emits redacted public copy into HyperOS Focus (`miui.focus.param`)
+     * because Focus extras are static and are NOT swapped by the OS when an
+     * unlocked device later locks or enters AOD.
+     */
+    fun buildSafeHyperOsFocusParam(payload: LiveUpdatePayload): String =
+        buildHyperOsFocusParam(payload, isDeviceLocked = true)
+
+    /**
      * Decorates a session notification builder with Android 16 promoted ongoing
-     * metadata, reflection-safe ProgressStyle, and HyperOS Focus template.
+     * metadata, reflection-safe ProgressStyle, and lockscreen-safe HyperOS Focus
+     * template. Only records non-terminal phases in [transitionTracker] so a
+     * subsequent [transitionToTerminalWithHold] observes the real active ->
+     * terminal transition and executes the 1.5s hold.
      */
     fun decorateSessionBuilder(
         context: Context,
@@ -279,7 +298,7 @@ internal object LiveUpdateNotifier {
         sdkInt: Int = Build.VERSION.SDK_INT,
     ) {
         val phase = phaseFor(payload.status, payload.needsApproval)
-        transitionTracker.onTransition(payload.sessionId, phase, System.currentTimeMillis())
+        transitionTracker.recordActivePhase(payload.sessionId, phase)
         val locked = isKeyguardLocked(context)
         val copy = buildDisplayCopy(payload, locked)
 
@@ -292,7 +311,7 @@ internal object LiveUpdateNotifier {
             if (isHyperOsDevice(Build.MANUFACTURER, Build.BRAND, readHyperOsVersion())) {
                 putString(
                     EXTRA_HYPEROS_FOCUS_PARAM,
-                    buildHyperOsFocusParam(payload, locked),
+                    buildSafeHyperOsFocusParam(payload),
                 )
             }
         }
@@ -381,98 +400,19 @@ internal object LiveUpdateNotifier {
     }
 
     fun decorateResultBuilder(
-        context: Context,
         builder: Notification.Builder,
         payload: LiveUpdatePayload,
     ) {
         if (isHyperOsDevice(Build.MANUFACTURER, Build.BRAND, readHyperOsVersion())) {
-            val locked = isKeyguardLocked(context)
             builder.addExtras(
                 Bundle().apply {
                     putString(
                         EXTRA_HYPEROS_FOCUS_PARAM,
-                        buildHyperOsFocusParam(payload, locked),
+                        buildSafeHyperOsFocusParam(payload),
                     )
                 },
             )
         }
-    }
-
-    @Suppress("DEPRECATION")
-    fun showResultNotification(
-        context: Context,
-        sessionId: String,
-        sessionTitle: String,
-        summary: String,
-    ) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.POST_NOTIFICATIONS,
-            ) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return
-        }
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        val launchIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-            putExtra("navigateToSession", sessionId)
-        }
-        val notificationId = AgentNotificationIds.completion(sessionId)
-        val pendingIntent = PendingIntent.getActivity(
-            context,
-            notificationId,
-            launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val text = summary.ifBlank { "点击查看回复" }
-        val isError = isErrorSummary(text)
-        val channelSpec = NotificationChannelCatalog.forResult(isError)
-        val titleSuffix = when {
-            isError -> "任务出错"
-            sessionId == "__clawchat_app_update__" -> "下载完成"
-            else -> "回复已完成"
-        }
-        val locked = isKeyguardLocked(context)
-        val payload = LiveUpdatePayload(
-            sessionId = sessionId,
-            sessionTitle = sessionTitle.ifBlank { "ClawChat" },
-            status = if (isError) "error" else "complete",
-            preview = text,
-        )
-        val publicCopy = if (isError) {
-            NotificationPrivacy.sessionStatus("error")
-        } else {
-            NotificationPrivacy.completion()
-        }
-        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(context, channelSpec.id)
-        } else {
-            Notification.Builder(context)
-        }
-        builder
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("${sessionTitle.ifBlank { "ClawChat" }} · $titleSuffix")
-            .setContentText(text)
-            .setStyle(Notification.BigTextStyle().bigText(text))
-            .setContentIntent(pendingIntent)
-            .setAutoCancel(true)
-            .setPriority(Notification.PRIORITY_HIGH)
-            .setDefaults(Notification.DEFAULT_ALL)
-            .setVisibility(Notification.VISIBILITY_PRIVATE)
-            .setPublicVersion(buildPublicNotification(context, channelSpec.id, publicCopy))
-
-        if (isHyperOsDevice(Build.MANUFACTURER, Build.BRAND, readHyperOsVersion())) {
-            builder.addExtras(
-                Bundle().apply {
-                    putString(
-                        EXTRA_HYPEROS_FOCUS_PARAM,
-                        buildHyperOsFocusParam(payload, locked),
-                    )
-                },
-            )
-        }
-        manager.notify(notificationId, builder.build())
     }
 
     /**

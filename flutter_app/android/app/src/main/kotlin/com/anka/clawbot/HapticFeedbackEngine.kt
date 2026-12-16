@@ -99,6 +99,14 @@ internal object HapticFeedbackEngine {
     const val STREAM_TICK_MIN_INTERVAL_TUNED_MS = 70L
     const val STREAM_TICK_MIN_INTERVAL_AMPLITUDE_MS = 220L
 
+    /** Every primitive referenced by [planComposed] must be probed before enabling COMPOSED. */
+    val REQUIRED_COMPOSED_PRIMITIVES: IntArray = intArrayOf(
+        VibrationEffect.Composition.PRIMITIVE_CLICK,
+        VibrationEffect.Composition.PRIMITIVE_TICK,
+        VibrationEffect.Composition.PRIMITIVE_QUICK_RISE,
+        VibrationEffect.Composition.PRIMITIVE_THUD,
+    )
+
     private val lastStreamTickMs = AtomicLong(0L)
 
     /**
@@ -344,12 +352,10 @@ internal object HapticFeedbackEngine {
         val sdkInt = Build.VERSION.SDK_INT
         val hasAmplitude = hasVibrator && vibrator?.hasAmplitudeControl() == true
 
-        // Skip Android 11 (API 30) arePrimitivesSupported HAL quirk: probe only on API 31+.
+        // Skip Android 11 (API 30) arePrimitivesSupported HAL quirk: probe only on API 31+
+        // and verify every primitive used by planComposed() is supported so pulses never drop silently.
         val supportsPrimitives = hasVibrator && sdkInt >= ANDROID_12_API && runCatching {
-            vibrator!!.areAllPrimitivesSupported(
-                VibrationEffect.Composition.PRIMITIVE_CLICK,
-                VibrationEffect.Composition.PRIMITIVE_TICK,
-            )
+            vibrator!!.areAllPrimitivesSupported(*REQUIRED_COMPOSED_PRIMITIVES)
         }.getOrDefault(false)
 
         val supportsEffects = hasVibrator && sdkInt >= ANDROID_11_API && runCatching {

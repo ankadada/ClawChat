@@ -43,15 +43,31 @@ class LiveUpdateNotifierTest {
         assertFalse(lockedCopy.text.contains("sk-secret-12345"))
         assertFalse(lockedCopy.text.contains("bash"))
 
-        val lockedFocusJson = LiveUpdateNotifier.buildHyperOsFocusParam(sensitive, isDeviceLocked = true)
+        val lockedFocusJson = LiveUpdateNotifier.buildSafeHyperOsFocusParam(sensitive)
         assertFalse(lockedFocusJson.contains("Salary"))
         assertFalse(lockedFocusJson.contains("sk-secret-12345"))
+        assertFalse(lockedFocusJson.contains("bash"))
         assertTrue(lockedFocusJson.contains("\"ticker\":\"Ask\""))
 
         val unlockedCopy = LiveUpdateNotifier.buildDisplayCopy(sensitive, isDeviceLocked = false)
         assertFalse(unlockedCopy.redacted)
         assertEquals("Salary Negotiation 2026", unlockedCopy.title)
         assertTrue(unlockedCopy.text.contains("sk-secret-12345"))
+    }
+
+    @Test
+    fun decoratingTerminalNotificationDoesNotConsumeActiveToTerminalHold() {
+        val tracker = LiveUpdateTransitionTracker(holdMs = 1_500L)
+
+        // Simulates decorateSessionBuilder while active, followed by decorating
+        // the terminal notification BEFORE transitionToTerminalWithHold runs.
+        tracker.recordActivePhase("s-hold", LiveUpdatePhase.RUNNING)
+        tracker.recordActivePhase("s-hold", LiveUpdatePhase.DONE)
+        val decision = tracker.onTransition("s-hold", LiveUpdatePhase.DONE, 5_000L)
+
+        assertTrue(decision.shouldHold)
+        assertEquals(1_500L, decision.holdDurationMs)
+        assertEquals(1_500L, tracker.remainingHoldMs("s-hold", 5_000L))
     }
 
     @Test

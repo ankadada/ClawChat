@@ -113,10 +113,16 @@ class _NotificationDiagnosticsSheetState
   }
 
   Future<void> _loadDiagnostics() async {
+    if (!mounted) return;
     setState(() => _loading = true);
     final loader = widget.diagnosticsLoader ??
         NativeFeelAndLiveBridge.getNotificationDiagnostics;
-    final report = await loader();
+    NotificationDiagnosticsReport? report;
+    try {
+      report = await loader();
+    } catch (_) {
+      report = null;
+    }
     if (!mounted) return;
     setState(() {
       _report = report;
@@ -125,14 +131,23 @@ class _NotificationDiagnosticsSheetState
   }
 
   Future<void> _sendTest({String channelKey = 'completion'}) async {
-    if (_sendingTest) return;
+    if (!mounted || _sendingTest) return;
     setState(() {
       _sendingTest = true;
       _testFeedback = null;
     });
     final sender =
         widget.testSender ?? NativeFeelAndLiveBridge.sendTestNotification;
-    final result = await sender(channelKey: channelKey);
+    TestNotificationResult result;
+    try {
+      result = await sender(channelKey: channelKey);
+    } catch (e) {
+      result = TestNotificationResult(
+        sent: false,
+        channelId: '',
+        reason: '发送异常：$e',
+      );
+    }
     if (!mounted) return;
     setState(() {
       _sendingTest = false;
@@ -249,6 +264,7 @@ class _NotificationDiagnosticsSheetState
                       await NativeBridge.openNotificationSettings(
                         openCompletionChannel: false,
                       );
+                      if (!mounted) return;
                       await _loadDiagnostics();
                     },
                     icon: const Icon(Icons.tune_rounded, size: 17),
@@ -392,6 +408,7 @@ class _NotificationDiagnosticsSheetState
                     onPressed: () async {
                       await NativeFeelAndLiveBridge
                           .openNotificationChannelSettings(ch.id);
+                      if (!mounted) return;
                       await _loadDiagnostics();
                     },
                     child: const Text('管理'),

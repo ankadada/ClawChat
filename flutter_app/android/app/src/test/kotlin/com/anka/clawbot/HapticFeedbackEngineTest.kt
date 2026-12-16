@@ -100,6 +100,26 @@ class HapticFeedbackEngineTest {
     }
 
     @Test
+    fun everyComposedPrimitiveUsedInPlansIsProbedInRequiredList() {
+        val probed = HapticFeedbackEngine.REQUIRED_COMPOSED_PRIMITIVES.toSet()
+        for (pattern in HapticPattern.values()) {
+            val plan = HapticFeedbackEngine.planPattern(
+                tier = HapticTier.COMPOSED,
+                pattern = pattern,
+                nowMs = 10_000L,
+                previousStreamTickMs = 0L,
+            )
+            assertEquals(HapticExecutionKind.COMPOSED_PRIMITIVES, plan.kind)
+            for (step in plan.primitives) {
+                assertTrue(
+                    "primitive ${step.primitiveId} used by $pattern must be probed in REQUIRED_COMPOSED_PRIMITIVES",
+                    step.primitiveId in probed,
+                )
+            }
+        }
+    }
+
+    @Test
     fun doneIsTwoPulseAndErrorIsThreePulseAcrossAllTiers() {
         for (tier in HapticTier.values()) {
             val donePlan = HapticFeedbackEngine.planPattern(tier, HapticPattern.DONE)

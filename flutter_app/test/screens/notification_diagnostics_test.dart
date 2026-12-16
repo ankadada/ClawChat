@@ -131,6 +131,34 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+      'NotificationDiagnosticsSheet recovers cleanly when loader or test sender throws',
+      (tester) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(useMaterial3: true),
+        home: Scaffold(
+          body: NotificationDiagnosticsSheet(
+            diagnosticsLoader: () async => throw StateError('bridge error'),
+            testSender: ({String channelKey = 'completion'}) async =>
+                throw StateError('send failed'),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(find.textContaining('暂不支持原生通知诊断'), findsOneWidget);
+
+    await tester.tap(
+      find.byKey(const ValueKey('notification-send-test-button')),
+    );
+    await tester.pumpAndSettle();
+
+    expect(tester.takeException(), isNull);
+  });
+
   test('NotificationStatusSummaryTile formats readiness states cleanly', () {
     expect(
       NotificationStatusSummaryTile.subtitleFor(null),

@@ -374,7 +374,7 @@ class AgentTaskService : Service() {
                 .setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setPublicVersion(buildPublicNotification(context, channelId, publicCopy))
             LiveUpdateNotifier.decorateResultBuilder(
-                context, builder, LiveUpdatePayload(sessionId, sessionTitle, if (isError) "error" else "complete", text)
+                builder, LiveUpdatePayload(sessionId, sessionTitle, if (isError) "error" else "complete", text)
             )
             manager.notify(notifId, builder.build())
             instance?.holdTerminalLiveUpdate(sessionId, isError)
