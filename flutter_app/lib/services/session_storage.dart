@@ -9,38 +9,10 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import '../l10n/app_strings.dart';
 import '../models/chat_models.dart';
+import 'session_index_store.dart';
 import 'usage_summary_service.dart';
-
-class SessionSummary {
-  final String id;
-  final String title;
-  final DateTime createdAt;
-  final DateTime updatedAt;
-  final String? folder;
-
-  SessionSummary({
-    required this.id,
-    required this.title,
-    required this.createdAt,
-    required this.updatedAt,
-    this.folder,
-  });
-}
-
-class SessionPreview {
-  final String? preview;
-  final String? modelOverride;
-
-  /// The workspace the session belongs to, or null for sessions written
-  /// before workspaces existed (they resolve to the active workspace).
-  final String? workspaceId;
-
-  const SessionPreview({
-    this.preview,
-    this.modelOverride,
-    this.workspaceId,
-  });
-}
+export 'session_index_store.dart'
+    show SessionIndexEntry, SessionIndexStore, SessionPreview, SessionSummary;
 
 class SessionSearchResult {
   final SessionSummary summary;
@@ -225,6 +197,7 @@ class SessionStorage {
   final List<String> _quarantinedFileNames = [];
   final Expando<int> _sessionObjectGenerations =
       Expando<int>('sessionStorageGeneration');
+  final SessionIndexStore _indexStore = SessionIndexStore();
 
   /// Returns and clears names of corrupted session files quarantined during
   /// startup/load so the UI can show a calm recovery notice.
@@ -249,6 +222,7 @@ class SessionStorage {
       return;
     }
     _sessionGenerations[id] = sessionGeneration(id) + 1;
+    _indexStore.invalidateCommitted(id);
   }
 
   Future<void> init() async {
@@ -332,10 +306,8 @@ class SessionStorage {
     final ids = <String>[];
     await for (final entity in _sessionsDir!.list()) {
       if (entity is! File || !entity.path.endsWith('.json')) continue;
-      final filename = entity.uri.pathSegments.last;
-      final id = filename.substring(0, filename.length - 5); // strip .json
-      if (_validSessionIdPattern.hasMatch(id) &&
-          !_tombstonedSessionIds.contains(id)) {
+      final id = _idFromSessionFile(entity);
+      if (id != null && !_tombstonedSessionIds.contains(id)) {
         ids.add(id);
       }
     }
@@ -375,23 +347,12 @@ class SessionStorage {
 
   Future<List<SessionSummary>> getSessionsSummary() async {
     await init();
-    final summaries = <SessionSummary>[];
-    await for (final entity in _sessionsDir!.list()) {
-      if (entity is! File || !entity.path.endsWith('.json')) continue;
-      final id = _idFromSessionFile(entity);
-      if (id == null || _tombstonedSessionIds.contains(id)) continue;
-      final session = await getSession(id);
-      if (session == null) continue;
-      summaries.add(SessionSummary(
-        id: session.id,
-        title: session.title,
-        createdAt: session.createdAt,
-        updatedAt: session.updatedAt,
-        folder: session.folder,
-      ));
-    }
-    summaries.sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
-    return summaries;
+    final liveIds = (await getSessionIds()).toSet();
+    return _indexStore.getSummaries(
+      sessionsDir: _sessionsDir!,
+      liveIds: liveIds,
+      loadSession: getSession,
+    );
   }
 
   Future<List<SessionSearchResult>> searchSessions(String query) async {
@@ -446,63 +407,24 @@ class SessionStorage {
   }
 
   Future<SessionPreview?> getSessionPreview(String id) async {
+    if (_tombstonedSessionIds.contains(id)) return null;
     await init();
-    final session = await getSession(id);
-    if (session == null) return null;
-    final map = session.toJson();
-    final messages = map['messages'];
-    String? preview;
-    if (messages is List) {
-      for (final message in messages.reversed) {
-        preview = _previewTextFromMessage(message);
-        if (preview != null) break;
-      }
-    }
-    return SessionPreview(
-      preview: preview,
-      modelOverride: map['modelOverride'] as String?,
-      workspaceId: map['workspaceId'] as String?,
+    final file = await _sessionFile(id);
+    if (file == null) return null;
+    return _indexStore.getPreview(
+      sessionsDir: _sessionsDir!,
+      id: id,
+      existsOnDisk: () async =>
+          await file.exists() || await _backupFileFor(file).exists(),
+      loadSession: getSession,
     );
-  }
-
-  String? _previewTextFromMessage(Object? rawMessage) {
-    if (rawMessage is! Map) return null;
-    final activeAlternative = rawMessage['activeAlternative'];
-    final alternatives = rawMessage['alternatives'];
-    if (activeAlternative is int &&
-        activeAlternative >= 0 &&
-        alternatives is List &&
-        activeAlternative < alternatives.length) {
-      final alternative = alternatives[activeAlternative];
-      if (alternative is String) return _nonEmptyText(alternative);
-    }
-    final content = rawMessage['content'];
-    return _previewTextFromContent(content);
-  }
-
-  String? _previewTextFromContent(Object? content) {
-    if (content is String) return _nonEmptyText(content);
-    if (content is! List) return null;
-
-    final parts = <String>[];
-    for (final block in content) {
-      if (block is! Map || block['type'] != 'text') continue;
-      final text = block['text'];
-      if (text is! String) continue;
-      final compact = _nonEmptyText(text);
-      if (compact != null) parts.add(compact);
-    }
-    return parts.isEmpty ? null : parts.join('\n');
-  }
-
-  String? _nonEmptyText(String text) {
-    final trimmed = text.trim();
-    return trimmed.isEmpty ? null : trimmed;
   }
 
   String? _idFromSessionFile(File file) {
     final filename = file.uri.pathSegments.last;
-    if (!filename.endsWith('.json')) return null;
+    if (!filename.endsWith('.json') || _indexStore.isIndexFileName(filename)) {
+      return null;
+    }
     final id = filename.substring(0, filename.length - 5);
     return _validSessionIdPattern.hasMatch(id) ? id : null;
   }
@@ -519,34 +441,50 @@ class SessionStorage {
   }
 
   Future<ChatSession?> _readSessionWithBackupRecovery(File file) async {
+    final sessionId = _idFromSessionFile(file);
+    final backup = _backupFileFor(file);
     if (await file.exists()) {
       final session = await _tryReadSession(file);
       if (session != null) return session;
-
-      final backup = _backupFileFor(file);
       final backupSession =
           await backup.exists() ? await _tryReadSession(backup) : null;
       await _quarantineCorruptedFile(file);
       if (backupSession != null) {
-        try {
-          await backup.copy(file.path);
-        } catch (_) {
-          // Keep returning the backup even if restoring the primary fails.
-        }
-        return backupSession;
+        return _restoreBackupSession(file, backup, backupSession);
+      }
+      if (sessionId != null) {
+        await _indexStore.removeSession(_sessionsDir!, sessionId);
       }
       return null;
     }
 
-    final backup = _backupFileFor(file);
-    if (!await backup.exists()) return null;
-    final backupSession = await _tryReadSession(backup);
-    if (backupSession == null) return null;
+    final backupSession =
+        await backup.exists() ? await _tryReadSession(backup) : null;
+    if (backupSession != null) {
+      return _restoreBackupSession(file, backup, backupSession);
+    }
+    if (sessionId != null) {
+      await _indexStore.removeSession(_sessionsDir!, sessionId);
+    }
+    return null;
+  }
+
+  Future<ChatSession> _restoreBackupSession(
+    File primary,
+    File backup,
+    ChatSession backupSession,
+  ) async {
     try {
-      await backup.copy(file.path);
+      await backup.copy(primary.path);
     } catch (_) {
       // Keep returning the backup even if restoring the primary fails.
     }
+    _indexStore.invalidateCommitted(backupSession.id);
+    await _indexStore.upsertSession(
+      _sessionsDir!,
+      backupSession,
+      contentHash: SessionIndexStore.computeContentFingerprint(backupSession),
+    );
     return backupSession;
   }
 
@@ -568,9 +506,6 @@ class SessionStorage {
     int? expectedGeneration,
     SessionCommitGuard? commitGuard,
   }) {
-    // Snapshot synchronously at invocation time. A queued older write must not
-    // serialize fields mutated by a newer lifecycle update while it waits.
-    session.updatedAt = DateTime.now();
     final sessionId = session.id;
     final objectGeneration = _sessionObjectGenerations[session];
     if (_tombstonedSessionIds.contains(sessionId) ||
@@ -590,14 +525,28 @@ class SessionStorage {
       return Future<void>.error(const SessionCommitRejectedException());
     }
     _sessionObjectGenerations[session] = generation;
+    final fingerprint = SessionIndexStore.computeContentFingerprint(session);
+    final previous = _saveTails[sessionId];
+    if (commitGuard == null &&
+        previous == null &&
+        _indexStore.matchesCommitted(sessionId, generation, fingerprint)) {
+      return Future<void>.value();
+    }
+
+    // Snapshot synchronously at invocation time. A queued older write must not
+    // serialize fields mutated by a newer lifecycle update while it waits.
+    session.updatedAt = DateTime.now();
     final payload = jsonEncode(session.toJson());
+    final indexEntry = SessionIndexEntry.fromSession(
+      session,
+      contentHash: fingerprint,
+    );
     final commitToken = commitGuard == null
         ? null
         : _SessionCommitToken(
             guard: commitGuard,
             payloadDigest: sha256.convert(utf8.encode(payload)).toString(),
           );
-    final previous = _saveTails[sessionId];
 
     final operation = _saveSessionInOrder(
       sessionId,
@@ -605,6 +554,8 @@ class SessionStorage {
       generation: generation,
       previous: previous,
       commitToken: commitToken,
+      fingerprint: fingerprint,
+      indexEntry: indexEntry,
     );
     _saveTails[sessionId] = operation;
     unawaited(operation.then<void>(
@@ -622,6 +573,8 @@ class SessionStorage {
     required int generation,
     required Future<void>? previous,
     required _SessionCommitToken? commitToken,
+    required String fingerprint,
+    required SessionIndexEntry indexEntry,
   }) async {
     if (previous != null) {
       try {
@@ -635,6 +588,8 @@ class SessionStorage {
       payload,
       generation,
       commitToken: commitToken,
+      fingerprint: fingerprint,
+      indexEntry: indexEntry,
     );
   }
 
@@ -646,10 +601,16 @@ class SessionStorage {
 
   Future<void> _writeSessionPayload(
       String sessionId, String payload, int generation,
-      {required _SessionCommitToken? commitToken}) async {
+      {required _SessionCommitToken? commitToken,
+      required String fingerprint,
+      required SessionIndexEntry indexEntry}) async {
     _throwIfSessionGenerationStale(sessionId, generation);
     await init();
     _throwIfSessionGenerationStale(sessionId, generation);
+    if (commitToken == null &&
+        _indexStore.matchesCommitted(sessionId, generation, fingerprint)) {
+      return;
+    }
     final file = await _sessionFile(sessionId);
     if (file == null) {
       throw Exception('Invalid session id');
@@ -698,6 +659,11 @@ class SessionStorage {
       } finally {
         permit?.complete();
       }
+      _indexStore.recordCommitted(sessionId, generation, fingerprint);
+      await _indexStore.upsertEntry(_sessionsDir!, indexEntry);
+    } catch (_) {
+      _indexStore.invalidateCommitted(sessionId);
+      rethrow;
     } finally {
       if (sink != null) {
         try {
@@ -770,6 +736,7 @@ class SessionStorage {
       if (await file.exists()) await file.delete();
       final backup = _backupFileFor(file);
       if (await backup.exists()) await backup.delete();
+      await _indexStore.removeSession(_sessionsDir!, id);
     } catch (_) {
       if (await file.exists()) {
         if (trashFile != null && await trashFile.exists()) {
@@ -868,6 +835,7 @@ class SessionStorage {
       tombstoneSession(id);
     }
     await Future.wait(ids.map(deleteSession));
+    _indexStore.resetInMemory();
     await for (final entity in _sessionsDir!.list()) {
       if (entity is File) await entity.delete();
     }
@@ -1258,6 +1226,17 @@ class SessionStorage {
       await _atomicWrite(file, jsonEncode(original.toJson()));
     }
     await marker.delete();
+    await _invalidateIndexAfterReconciliation();
+  }
+
+  Future<void> _invalidateIndexAfterReconciliation() async {
+    _indexStore.resetInMemory();
+    final idxFile = _indexStore.indexFile(_sessionsDir!);
+    if (await idxFile.exists()) {
+      try {
+        await idxFile.delete();
+      } catch (_) {}
+    }
   }
 
   void _validateImportedSessionJson(Map<String, dynamic> json) {
@@ -1401,6 +1380,7 @@ class SessionStorage {
   Future<void> _reconcileTrash() async {
     final directory = _trashDirectory;
     if (!await directory.exists()) return;
+    var reconciledAny = false;
     await for (final entity in directory.list()) {
       if (entity is! File || !entity.path.endsWith('.json')) continue;
       final envelope = await _readTrashEnvelope(entity);
@@ -1409,7 +1389,10 @@ class SessionStorage {
       if (file == null) continue;
       if (envelope.state == 'trashed') {
         tombstoneSession(envelope.session.id);
-        if (await file.exists()) await file.delete();
+        if (await file.exists()) {
+          await file.delete();
+          reconciledAny = true;
+        }
         final backup = _backupFileFor(file);
         if (await backup.exists()) await backup.delete();
       } else if (envelope.state == 'restoring') {
@@ -1418,9 +1401,13 @@ class SessionStorage {
             sessionGeneration(envelope.session.id) + 1;
         await _atomicWrite(file, jsonEncode(envelope.session.toJson()));
         await entity.delete();
+        reconciledAny = true;
       }
     }
     await _pruneTrash();
+    if (reconciledAny) {
+      await _invalidateIndexAfterReconciliation();
+    }
   }
 
   Future<File?> _latestTrashFile(String id) async {
