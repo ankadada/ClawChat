@@ -142,4 +142,87 @@ void main() {
     expect(channelCard, findsOneWidget);
     expect(find.text('统一企业网关'), findsOneWidget);
   });
+
+  testWidgets(
+      'Codex quick-bind picker disables incompatible official Anthropic channels',
+      (tester) async {
+    final codexProfile = ProviderProfile(
+      id: 'codex-prof',
+      name: '官方 Codex CLI',
+      apiFormat: ProviderProfile.codexCliFormat,
+      apiKey: 'sk-old-codex',
+      baseUrl: 'https://existing.codex.example/v1',
+      model: 'gpt-5-codex',
+      maxTokens: 8192,
+      thinkingBudget: 0,
+      temperature: 0.7,
+    );
+    await prefs.setProfiles([codexProfile]);
+    await prefs.setActiveProfileId(codexProfile.id);
+
+    final channelService = ModelChannelService(preferencesService: prefs);
+    await channelService.saveChannel(
+      ModelChannel(
+        id: 'ch-ant-official',
+        name: 'Anthropic 官方',
+        apiFormat: ProviderProfile.anthropicFormat,
+        baseUrl: 'https://api.anthropic.com',
+        models: const ['claude-sonnet-4'],
+        syncToCodex: true,
+        syncToMedia: true,
+      ),
+      apiKey: 'sk-ant-secret',
+    );
+    await channelService.saveChannel(
+      ModelChannel(
+        id: 'ch-valid-oai',
+        name: '兼容聚合网关',
+        apiFormat: ProviderProfile.openaiFormat,
+        baseUrl: 'https://gateway.example/v1',
+        models: const ['gpt-5-codex'],
+        syncToCodex: true,
+        syncToMedia: true,
+      ),
+      apiKey: 'sk-oai-secret',
+    );
+
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: ModelApiSettingsScreen(initialProfileId: 'codex-prof'),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final bindBtn = find.byKey(const ValueKey('codex-bind-channel-button'));
+    await tester.scrollUntilVisible(
+      bindBtn,
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(bindBtn);
+    await tester.pumpAndSettle();
+
+    final antTileFinder =
+        find.byKey(const ValueKey('codex-bind-option-ch-ant-official'));
+    final validTileFinder =
+        find.byKey(const ValueKey('codex-bind-option-ch-valid-oai'));
+    expect(antTileFinder, findsOneWidget);
+    expect(validTileFinder, findsOneWidget);
+
+    final antTile = tester.widget<ListTile>(antTileFinder);
+    final validTile = tester.widget<ListTile>(validTileFinder);
+    expect(antTile.enabled, isFalse);
+    expect(antTile.onTap, isNull);
+    expect(validTile.enabled, isTrue);
+
+    // Tapping the disabled official Anthropic option does not close the sheet
+    // or overwrite the existing Codex profile.
+    await tester.tap(antTileFinder, warnIfMissed: false);
+    await tester.pumpAndSettle();
+    expect(antTileFinder, findsOneWidget);
+    final unchanged = prefs.profiles.firstWhere((p) => p.id == 'codex-prof');
+    expect(unchanged.baseUrl, 'https://existing.codex.example/v1');
+    expect(unchanged.apiKey, 'sk-old-codex');
+  });
 }

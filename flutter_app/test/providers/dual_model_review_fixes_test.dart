@@ -1160,4 +1160,226 @@ void main() {
     expect(failedEdit.command, 'edit_file(lib/second_failed.dart)');
     expect(failedEdit.provenance.messageIndex, 3);
   });
+
+  test('round5 #1+#2 scheme-less/malformed & explicit official Anthropic URLs are blocked for Codex & Media',
+      () async {
+    final prefs = PreferencesService();
+    await prefs.init();
+
+    // Start with a media-bound gateway profile that will later be updated to
+    // explicit https://api.anthropic.com.
+    final gatewayProfile = prefs.activeProfile.copyWith(
+      apiFormat: ProviderProfile.openaiFormat,
+      baseUrl: 'https://gateway.corp.example/v1',
+      apiKey: 'sk-gateway-initial',
+    );
+    await prefs.updateActiveProfile(gatewayProfile);
+    prefs.mediaProfileId = gatewayProfile.id;
+    prefs.imageGenModels = const ['gpt-image-1'];
+
+    final service = ModelChannelService(preferencesService: prefs);
+
+    // 1. Scheme-less & malformed Anthropic URLs + malformed OpenAI URL must be
+    // rejected for Codex & Media and report explicit skipped flags.
+    for (final (id, format, url) in const [
+      ('ch_ant_schemeless', ProviderProfile.anthropicFormat, 'api.anthropic.com'),
+      ('ch_ant_fqdn_dot', ProviderProfile.anthropicFormat, 'https://api.anthropic.com.'),
+      ('ch_ant_bad_url', ProviderProfile.anthropicFormat, 'not a url'),
+      ('ch_oai_schemeless', ProviderProfile.openaiFormat, 'proxy.example.com'),
+    ]) {
+      final ch = ModelChannel(
+        id: id,
+        name: id,
+        baseUrl: url,
+        apiFormat: format,
+        models: const ['claude-sonnet-4'],
+        syncToCodex: true,
+        syncToMedia: true,
+      );
+      expect(ModelChannelService.isOpenAiCompatibleChannel(ch), isFalse);
+      await service.saveChannel(ch, apiKey: 'sk-secret-$id');
+      final res = await service.syncChannelToProfiles(
+        ch.id,
+        syncDirect: false,
+        syncCodex: true,
+        syncMedia: true,
+      );
+      expect(res.codexProfileId, isNull);
+      expect(res.mediaProfileId, isNull);
+      expect(res.codexSkippedIncompatible, isTrue);
+      expect(res.mediaSkippedIncompatible, isTrue);
+      expect(res.hasSkippedTargets, isTrue);
+      expect(res.totalAffectedProfiles, 0);
+    }
+    expect(
+      prefs.profiles.where((p) => p.apiFormat == ProviderProfile.codexCliFormat),
+      isEmpty,
+    );
+
+    // 2. Updating the media-bound gateway profile to explicit official
+    // https://api.anthropic.com unbinds mediaProfileId and media tools refuse it.
+    final explicitOfficialAnt = ModelChannel(
+      id: 'ch_ant_explicit_official',
+      name: 'Official Anthropic Explicit',
+      baseUrl: 'https://api.anthropic.com',
+      apiFormat: ProviderProfile.anthropicFormat,
+      models: const ['claude-sonnet-4'],
+      syncToCodex: true,
+      syncToMedia: true,
+    );
+    await service.saveChannel(explicitOfficialAnt, apiKey: 'sk-ant-official-key');
+    final explicitRes = await service.syncChannelToProfiles(
+      explicitOfficialAnt.id,
+      targetDirectProfileId: gatewayProfile.id,
+    );
+    expect(explicitRes.codexProfileId, isNull);
+    expect(explicitRes.mediaProfileId, isNull);
+    expect(explicitRes.codexSkippedIncompatible, isTrue);
+    expect(explicitRes.mediaSkippedIncompatible, isTrue);
+    expect(prefs.mediaProfileId, isNull);
+
+    // Even if forced back to that explicit official Anthropic profile,
+    // ImageGenTool refuses to route to it.
+    prefs.mediaProfileId = gatewayProfile.id;
+    final officialMediaErr = await ImageGenTool(prefs).execute({'prompt': 'cat'});
+    expect(officialMediaErr, contains('Anthropic'));
+
+    // Also verify malformed OpenAI URL is rejected by media tools.
+    final badOpenAi = gatewayProfile.copyWith(
+      apiFormat: ProviderProfile.openaiFormat,
+      baseUrl: 'proxy.example.com',
+      apiKey: 'sk-proxy',
+    );
+    await prefs.updateActiveProfile(badOpenAi);
+    prefs.mediaProfileId = badOpenAi.id;
+    final badUrlMediaErr = await ImageGenTool(prefs).execute({'prompt': 'cat'});
+    expect(badUrlMediaErr, contains('Base URL'));
+  });
+
+  test('round5 #4 late queued-send save failure after cancelAgent preserves cancelled state',
+      () async {
+    final saveReached = Completer<void>();
+    final releaseSave = Completer<void>();
+    late ChatProvider provider;
+    final storage = SessionStorage(beforeCommitForTesting: (_) async {
+      final hasFollowUp = provider.currentSession?.messages.any(
+            (m) => m.role == 'user' && m.textContent == 'queued before cancel',
+          ) ??
+          false;
+      if (hasFollowUp && !saveReached.isCompleted) {
+        saveReached.complete();
+        await releaseSave.future;
+        throw const FileSystemException('late disk error after cancel');
+      }
+    });
+    final controllers = <StreamController<AgentEvent>>[];
+    provider = ChatProvider(
+      storage: storage,
+      enableScheduleTicker: false,
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      codexRunnerFactory: () {
+        final ctrl = StreamController<AgentEvent>();
+        controllers.add(ctrl);
+        return _SequencedCodexRunner(ctrl, onPrompt: (_) {});
+      },
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(provider.activeProfile.copyWith(
+      apiFormat: ProviderProfile.codexCliFormat,
+      apiKey: '',
+      baseUrl: '',
+    ));
+
+    final sid = provider.currentSession!.id;
+    final turn1 = provider.sendMessage('turn 1');
+    await until(() => controllers.length == 1 && controllers.first.hasListener);
+    await provider.sendMessage('queued before cancel', sessionId: sid);
+
+    controllers.first.add(AgentTextDelta('done 1'));
+    controllers.first.add(AgentComplete('done 1'));
+    await controllers.first.close();
+    await turn1;
+
+    await saveReached.future.timeout(const Duration(seconds: 2));
+    provider.cancelAgent(sessionId: sid);
+    releaseSave.complete();
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    expect(controllers.length, 1);
+    expect(provider.statusForSession(sid), AgentStatus.idle);
+    expect(provider.errorForSession(sid), isNull);
+  });
+
+  test('round5 #4 late queued-send save failure after deleteSession does not recreate run state or error',
+      () async {
+    final saveReached = Completer<void>();
+    final releaseSave = Completer<void>();
+    late ChatProvider provider;
+    late String deletedId;
+    final storage = SessionStorage(beforeCommitForTesting: (sessionId) async {
+      final session =
+          provider.sessions.where((s) => s.id == sessionId).firstOrNull;
+      final hasFollowUp = session?.messages.any(
+            (m) => m.role == 'user' && m.textContent == 'queued before delete',
+          ) ??
+          false;
+      if (hasFollowUp && !saveReached.isCompleted) {
+        saveReached.complete();
+        await releaseSave.future;
+        throw const FileSystemException('session tombstoned on delete');
+      }
+    });
+    final controllers = <StreamController<AgentEvent>>[];
+    provider = ChatProvider(
+      storage: storage,
+      enableScheduleTicker: false,
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      codexRunnerFactory: () {
+        final ctrl = StreamController<AgentEvent>();
+        controllers.add(ctrl);
+        return _SequencedCodexRunner(ctrl, onPrompt: (_) {});
+      },
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(provider.activeProfile.copyWith(
+      apiFormat: ProviderProfile.codexCliFormat,
+      apiKey: '',
+      baseUrl: '',
+    ));
+
+    deletedId = provider.currentSession!.id;
+    final turn1 = provider.sendMessage('turn 1');
+    await until(() => controllers.length == 1 && controllers.first.hasListener);
+    await provider.sendMessage('queued before delete', sessionId: deletedId);
+
+    controllers.first.add(AgentTextDelta('done 1'));
+    controllers.first.add(AgentComplete('done 1'));
+    await controllers.first.close();
+    await turn1;
+
+    await saveReached.future.timeout(const Duration(seconds: 2));
+    final deleteFuture = provider.deleteSession(deletedId);
+    releaseSave.complete();
+    await deleteFuture;
+    await Future<void>.delayed(const Duration(milliseconds: 50));
+
+    expect(controllers.length, 1);
+    expect(provider.sessions.any((s) => s.id == deletedId), isFalse);
+    expect(provider.statusForSession(deletedId), AgentStatus.idle);
+    expect(provider.errorForSession(deletedId), isNull);
+  });
 }

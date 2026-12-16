@@ -380,19 +380,32 @@ extension _ModelApiMediaCodexSection on _ModelApiSettingsScreenState {
               ),
               const SizedBox(height: 8),
               for (final channel in _channels)
-                ListTile(
-                  key: ValueKey('codex-bind-option-${channel.id}'),
-                  leading: const Icon(Icons.hub_rounded),
-                  title: Text(channel.displayName),
-                  subtitle: Text(
-                    '${channel.hostLabel} · ${channel.models.length} 个模型',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  trailing: (_channelHasKey[channel.id] ?? false)
-                      ? const Icon(Icons.lock_outline, size: 18)
-                      : const Icon(Icons.warning_amber_rounded, size: 18),
-                  onTap: () => Navigator.of(ctx).pop(channel),
+                Builder(
+                  builder: (_) {
+                    final compatible =
+                        ModelChannelService.isOpenAiCompatibleChannel(channel);
+                    return ListTile(
+                      key: ValueKey('codex-bind-option-${channel.id}'),
+                      enabled: compatible,
+                      leading: const Icon(Icons.hub_rounded),
+                      title: Text(channel.displayName),
+                      subtitle: Text(
+                        compatible
+                            ? '${channel.hostLabel} · ${channel.models.length} 个模型'
+                            : '${channel.hostLabel} · 不兼容 Codex CLI（需 OpenAI 格式或有效 http(s) 网关）',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: !compatible
+                          ? const Icon(Icons.block_rounded, size: 18)
+                          : ((_channelHasKey[channel.id] ?? false)
+                              ? const Icon(Icons.lock_outline, size: 18)
+                              : const Icon(Icons.warning_amber_rounded,
+                                  size: 18)),
+                      onTap:
+                          compatible ? () => Navigator.of(ctx).pop(channel) : null,
+                    );
+                  },
                 ),
             ],
           ),

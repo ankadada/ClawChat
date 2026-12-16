@@ -221,6 +221,37 @@ class ProviderProfile {
   bool get hasUsableCredentials =>
       !requiresApiKey || apiKey.trim().isNotEmpty;
 
+  static bool isValidHttpBaseUrl(String rawBaseUrl) {
+    final trimmed = rawBaseUrl.trim();
+    if (trimmed.isEmpty || RegExp(r'\s').hasMatch(trimmed)) return false;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme) return false;
+    final scheme = uri.scheme.toLowerCase();
+    return (scheme == 'http' || scheme == 'https') && uri.host.isNotEmpty;
+  }
+
+  static bool supportsOpenAiCompatibleEndpoint({
+    required String apiFormat,
+    required String baseUrl,
+  }) {
+    final trimmed = baseUrl.trim();
+    if (trimmed.isEmpty) return apiFormat != anthropicFormat;
+    if (!isValidHttpBaseUrl(trimmed)) return false;
+    if (apiFormat == anthropicFormat) {
+      final host =
+          Uri.parse(trimmed).host.toLowerCase().replaceAll(RegExp(r'\.+$'), '');
+      if (host == 'anthropic.com' || host.endsWith('.anthropic.com')) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  bool get supportsOpenAiCompatibleApis => supportsOpenAiCompatibleEndpoint(
+        apiFormat: apiFormat,
+        baseUrl: baseUrl,
+      );
+
   ProviderProfile copyWith({
     String? id,
     String? name,

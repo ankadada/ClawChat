@@ -279,7 +279,8 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
       }
 
       onAdmission?.call(SendMessageStatus.accepted);
-      final preRunToken = _runStateFor(targetSession.id).runToken;
+      final preRunState = _runStateFor(targetSession.id);
+      final preRunToken = preRunState.runToken;
       var shouldDispatchQueue = false;
       try {
         targetSession.messages.add(ChatMessage(
@@ -296,7 +297,7 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
         }
         await _storage.saveSession(targetSession);
         _safeNotify();
-        if (_disposed || _runStateFor(targetSession.id).runToken != preRunToken) {
+        if (!_isCurrentDispatch(targetSession.id, preRunState, preRunToken)) {
           return SendMessageStatus.accepted;
         }
         shouldDispatchQueue = await _runDirectMediaCommand(
@@ -350,7 +351,8 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
     }
 
     onAdmission?.call(SendMessageStatus.accepted);
-    final preRunToken = _runStateFor(targetSession.id).runToken;
+    final preRunState = _runStateFor(targetSession.id);
+    final preRunToken = preRunState.runToken;
     var shouldDispatchQueue = false;
     try {
       // Build user content blocks (text + images/file references).
@@ -388,7 +390,7 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
       await _storage.saveSession(targetSession);
       _safeNotify();
 
-      if (_disposed || _runStateFor(targetSession.id).runToken != preRunToken) {
+      if (!_isCurrentDispatch(targetSession.id, preRunState, preRunToken)) {
         return SendMessageStatus.accepted;
       }
       final outcome = await _runAgentForSession(targetSession);
@@ -404,12 +406,18 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
     return SendMessageStatus.accepted;
   }
 
+  bool _isCurrentDispatch(String sid, _SessionRunState expected, int token) {
+    if (_disposed || !_sessions.any((s) => s.id == sid)) return false;
+    final cur = _existingRunState(sid);
+    return identical(cur, expected) && cur!.runToken == token;
+  }
+
   void _restoreQueuedFollowUpIfEmpty(
     String sessionId,
     String? queuedText,
     List<PreparedAttachment>? queuedAttachments,
   ) {
-    if (_disposed) return;
+    if (_disposed || !_sessions.any((s) => s.id == sessionId)) return;
     final hasNewerText = _queuedMessages[sessionId]?.trim().isNotEmpty ?? false;
     final hasNewerFiles = _queuedAttachments[sessionId]?.isNotEmpty ?? false;
     if (hasNewerText || hasNewerFiles) return;
@@ -434,6 +442,7 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
         _concurrencyGuard.isReserved(sessionId)) {
       return;
     }
+    final dispatchRunToken = run.runToken;
     final hasQueuedText = _queuedMessages[sessionId]?.trim().isNotEmpty ?? false;
     final hasQueuedFiles = _queuedAttachments[sessionId]?.isNotEmpty ?? false;
     if (!hasQueuedText && !hasQueuedFiles) return;
@@ -461,12 +470,12 @@ mixin _ChatProviderExecutionMixin on _ChatProviderBase {
         _restoreQueuedFollowUpIfEmpty(sessionId, nextQueued, nextAttachments);
         return;
       }
-      if (!isSessionRunning(sessionId)) {
-        final runState = _runStateFor(sessionId);
-        runState.status = AgentStatus.error;
-        runState.errorMessage = '自动发送排队消息失败：$e';
-        runState.lastRunOutcome = SessionRunOutcome.error;
-        runState.lastRunOutcomeSummary = '$e';
+      if (_isCurrentDispatch(sessionId, run, dispatchRunToken) &&
+          !run.isRunning) {
+        run.status = AgentStatus.error;
+        run.errorMessage = '自动发送排队消息失败：$e';
+        run.lastRunOutcome = SessionRunOutcome.error;
+        run.lastRunOutcomeSummary = '$e';
         _safeNotify();
       }
     }));

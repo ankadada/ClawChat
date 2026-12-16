@@ -680,6 +680,7 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
 
   Future<void> deleteSession(String sessionId) async {
     if (isSessionRunning(sessionId) ||
+        _concurrencyGuard.isReserved(sessionId) ||
         pendingApprovalForSession(sessionId) != null) {
       cancelAgent(sessionId: sessionId);
     }
@@ -708,11 +709,13 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
     final session = currentSession;
     if (session == null) return;
     if (isSessionRunning(session.id) ||
+        _concurrencyGuard.isReserved(session.id) ||
         pendingApprovalForSession(session.id) != null) {
       cancelAgent(sessionId: session.id);
     }
     final run = _existingRunState(session.id);
     if (run != null) {
+      run.runToken++;
       run.errorMessage = null;
       run.status = AgentStatus.idle;
       run.sessionApprovedTools.clear();

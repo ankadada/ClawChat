@@ -173,10 +173,27 @@ extension _ModelApiSharedChannelsSection on _ModelApiSettingsScreenState {
         if (result.codexProfileId != null) 'Codex CLI',
         if (result.mediaProfileId != null) '多模态',
       ];
-      _showModelFetchNotice(
-        '已同步「${channel.displayName}」至 ${targets.isEmpty ? '代理档案' : targets.join(' / ')}',
-      );
-      _flashSavedBadge();
+      final skipped = <String>[
+        if (result.codexSkippedIncompatible) 'Codex CLI',
+        if (result.mediaSkippedIncompatible) '多模态',
+      ];
+      if (targets.isEmpty) {
+        _showModelFetchNotice(
+          skipped.isNotEmpty
+              ? '「${channel.displayName}」不兼容 ${skipped.join(' / ')}（需 OpenAI 格式或有效 http(s) 聚合网关地址），未修改任何档案'
+              : '未对「${channel.displayName}」执行同步，请检查同步目标配置',
+        );
+      } else if (skipped.isNotEmpty) {
+        _showModelFetchNotice(
+          '已同步「${channel.displayName}」至 ${targets.join(' / ')}；已跳过不兼容的 ${skipped.join(' / ')}',
+        );
+        _flashSavedBadge();
+      } else {
+        _showModelFetchNotice(
+          '已同步「${channel.displayName}」至 ${targets.join(' / ')}',
+        );
+        _flashSavedBadge();
+      }
     } catch (_) {
       _showModelFetchNotice('同步通道失败，请确认配置与加密存储可用');
     } finally {

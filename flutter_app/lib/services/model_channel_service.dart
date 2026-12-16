@@ -19,6 +19,8 @@ class ChannelSyncResult {
   final String? mediaProfileId;
   final int createdCount;
   final int updatedCount;
+  final bool codexSkippedIncompatible;
+  final bool mediaSkippedIncompatible;
 
   const ChannelSyncResult({
     required this.channel,
@@ -27,9 +29,13 @@ class ChannelSyncResult {
     this.mediaProfileId,
     required this.createdCount,
     required this.updatedCount,
+    this.codexSkippedIncompatible = false,
+    this.mediaSkippedIncompatible = false,
   });
 
   int get totalAffectedProfiles => createdCount + updatedCount;
+  bool get hasSkippedTargets =>
+      codexSkippedIncompatible || mediaSkippedIncompatible;
 }
 
 /// Manages shared model channels: non-secret metadata in `SharedPreferences`,
@@ -58,6 +64,12 @@ class ModelChannelService {
         _modelFetcher = modelFetcher;
 
   static String secureKeyFor(String channelId) => '$secureKeyPrefix$channelId';
+
+  static bool isOpenAiCompatibleChannel(ModelChannel channel) =>
+      ProviderProfile.supportsOpenAiCompatibleEndpoint(
+        apiFormat: channel.apiFormat,
+        baseUrl: channel.baseUrl,
+      );
 
   Future<List<ModelChannel>> loadChannels() async {
     final sp = await SharedPreferences.getInstance();
@@ -212,16 +224,13 @@ class ModelChannelService {
     final channel = channels[channelIndex];
     final apiKey = await readApiKey(channel.id);
 
-    final trimmedChannelUrl = channel.baseUrl.trim();
-    final isOfficialAnthropicChannel =
-        channel.apiFormat == ProviderProfile.anthropicFormat &&
-            (trimmedChannelUrl.isEmpty ||
-                Uri.tryParse(trimmedChannelUrl)?.host.toLowerCase() ==
-                    'api.anthropic.com');
-    final shouldSyncCodex =
-        (syncCodex ?? channel.syncToCodex) && !isOfficialAnthropicChannel;
-    final shouldSyncMedia =
-        (syncMedia ?? channel.syncToMedia) && !isOfficialAnthropicChannel;
+    final openAiCompatible = isOpenAiCompatibleChannel(channel);
+    final requestedCodex = syncCodex ?? channel.syncToCodex;
+    final requestedMedia = syncMedia ?? channel.syncToMedia;
+    final shouldSyncCodex = requestedCodex && openAiCompatible;
+    final shouldSyncMedia = requestedMedia && openAiCompatible;
+    final codexSkippedIncompatible = requestedCodex && !openAiCompatible;
+    final mediaSkippedIncompatible = requestedMedia && !openAiCompatible;
 
     final profiles = List<ProviderProfile>.from(_prefsService.profiles);
     final linkedIds = List<String>.from(channel.linkedProfileIds);
@@ -400,19 +409,14 @@ class ModelChannelService {
     await _prefsService.setProfiles(profiles);
 
     // 3. Multimodal Media profile binding.
-    bool isMediaCompatibleProfile(ProviderProfile p) =>
-        !(p.apiFormat == ProviderProfile.anthropicFormat &&
-            p.baseUrl.trim().isEmpty);
-
-    // If a profile updated by THIS sync became an incompatible blank-URL
-    // Anthropic profile while bound as mediaProfileId, unbind it so its
-    // Anthropic key is never routed to OpenAI's default media endpoint.
-    // Unrelated explicit media selections are never touched.
+    // If a profile updated by THIS sync became incompatible with OpenAI media
+    // APIs while bound as mediaProfileId, unbind it so its key is never routed
+    // to an invalid/official endpoint. Unrelated selections are untouched.
     final currentMediaId = _prefsService.mediaProfileId;
     if (currentMediaId != null && updatedDirectIds.contains(currentMediaId)) {
       final currentMedia =
           profiles.where((p) => p.id == currentMediaId).firstOrNull;
-      if (currentMedia != null && !isMediaCompatibleProfile(currentMedia)) {
+      if (currentMedia != null && !currentMedia.supportsOpenAiCompatibleApis) {
         _prefsService.mediaProfileId = null;
       }
     }
@@ -421,7 +425,7 @@ class ModelChannelService {
     if (shouldSyncMedia) {
       for (final id in updatedDirectIds) {
         final match = profiles.where((p) => p.id == id).firstOrNull;
-        if (match != null && isMediaCompatibleProfile(match)) {
+        if (match != null && match.supportsOpenAiCompatibleApis) {
           syncedMediaProfileId = match.id;
           break;
         }
@@ -431,7 +435,7 @@ class ModelChannelService {
           final match = profiles.where((p) => p.id == id).firstOrNull;
           if (match != null &&
               match.apiFormat != ProviderProfile.codexCliFormat &&
-              isMediaCompatibleProfile(match)) {
+              match.supportsOpenAiCompatibleApis) {
             syncedMediaProfileId = match.id;
             break;
           }
@@ -440,7 +444,7 @@ class ModelChannelService {
       if (syncedMediaProfileId == null && syncedCodexId != null) {
         final codexMatch =
             profiles.where((p) => p.id == syncedCodexId).firstOrNull;
-        if (codexMatch != null && isMediaCompatibleProfile(codexMatch)) {
+        if (codexMatch != null && codexMatch.supportsOpenAiCompatibleApis) {
           syncedMediaProfileId = codexMatch.id;
         }
       }
@@ -464,6 +468,8 @@ class ModelChannelService {
       mediaProfileId: syncedMediaProfileId,
       createdCount: createdCount,
       updatedCount: updatedCount,
+      codexSkippedIncompatible: codexSkippedIncompatible,
+      mediaSkippedIncompatible: mediaSkippedIncompatible,
     );
   }
 
