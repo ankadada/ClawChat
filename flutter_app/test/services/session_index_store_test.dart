@@ -216,6 +216,52 @@ void main() {
       expect(summaries.map((s) => s.id), contains('session_index'));
     });
 
+    test('upgrade with legacy session_index.json calling getAllSessions first migrates with zero quarantine',
+        () async {
+      final sessionsDir = Directory('${tempDir.path}/clawchat_sessions')
+        ..createSync(recursive: true);
+      final validSession = ChatSession(
+        id: 'upgraded_s1',
+        title: 'Upgraded Session',
+        messages: [ChatMessage.user('hello after upgrade')],
+      );
+      await File('${sessionsDir.path}/upgraded_s1.json')
+          .writeAsString(jsonEncode(validSession.toJson()));
+
+      // Legacy v3.9/pre-fix index file named session_index.json carrying schema.
+      final legacyIndex = File('${sessionsDir.path}/session_index.json');
+      await legacyIndex.writeAsString(jsonEncode({
+        'schema': SessionIndexStore.indexSchema,
+        'version': SessionIndexStore.indexVersion,
+        'entries': {
+          'upgraded_s1': {
+            'id': 'upgraded_s1',
+            'title': 'Upgraded Session',
+            'createdAt': validSession.createdAt.toIso8601String(),
+            'updatedAt': validSession.updatedAt.toIso8601String(),
+            'messageCount': 1,
+            'preview': 'hello after upgrade',
+          },
+        },
+      }));
+
+      final storage = SessionStorage();
+      final all = await storage.getAllSessions();
+      expect(all.map((s) => s.id), ['upgraded_s1']);
+      expect(storage.consumeQuarantinedFileNames(), isEmpty);
+      expect(await legacyIndex.exists(), isFalse);
+      expect(
+        await File('${sessionsDir.path}/${SessionIndexStore.indexFileName}')
+            .exists(),
+        isTrue,
+      );
+      final corruptFiles = sessionsDir
+          .listSync()
+          .where((e) => e.path.contains('.corrupt-'))
+          .toList();
+      expect(corruptFiles, isEmpty);
+    });
+
     test('backup recovery and quarantine keep index and preview in sync',
         () async {
       final storage = SessionStorage();

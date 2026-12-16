@@ -232,7 +232,8 @@ class SessionStorage {
     if (!await _sessionsDir!.exists()) {
       await _sessionsDir!.create(recursive: true);
     }
-    // One-time migration from SharedPreferences
+    // One-time migration from SharedPreferences & legacy index filename
+    await _indexStore.migrateLegacyIndexIfPresent(_sessionsDir!);
     await _migrateFromSharedPreferences();
     await _reconcileImportTransaction();
     await _reconcileTrash();

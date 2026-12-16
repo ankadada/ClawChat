@@ -156,6 +156,7 @@ class SessionIndexStore {
   final Map<String, SessionIndexEntry> _entries = {};
   final Map<String, _CommittedFingerprint> _committed = {};
   bool _loaded = false;
+  bool _legacyMigrationChecked = false;
   Future<void> _writeTail = Future<void>.value();
 
   File indexFile(Directory sessionsDir) =>
@@ -191,6 +192,7 @@ class SessionIndexStore {
     _entries.clear();
     _committed.clear();
     _loaded = false;
+    _legacyMigrationChecked = false;
   }
 
   /// Loads `.session_index.meta` once if present and valid. Corrupted or
@@ -198,7 +200,7 @@ class SessionIndexStore {
   Future<bool> _ensureLoaded(Directory sessionsDir) async {
     if (_loaded) return true;
     _loaded = true;
-    await _migrateLegacyIndexIfPresent(sessionsDir);
+    await migrateLegacyIndexIfPresent(sessionsDir);
     final file = indexFile(sessionsDir);
     if (!await file.exists()) return false;
     try {
@@ -226,14 +228,18 @@ class SessionIndexStore {
 
   /// Moves a legacy `session_index.json` ONLY when it contains our index
   /// schema header, leaving any real user/imported session named
-  /// `session_index` completely untouched.
-  Future<void> _migrateLegacyIndexIfPresent(Directory sessionsDir) async {
+  /// `session_index` completely untouched. Safe to call during storage init
+  /// before any session directory enumeration.
+  Future<void> migrateLegacyIndexIfPresent(Directory sessionsDir) async {
+    if (_legacyMigrationChecked) return;
+    _legacyMigrationChecked = true;
     final legacy = File(
       '${sessionsDir.path}${Platform.pathSeparator}$_legacyIndexFileName',
     );
     if (!await legacy.exists()) return;
     try {
-      final decoded = jsonDecode(await legacy.readAsString());
+      final raw = await legacy.readAsString();
+      final decoded = jsonDecode(raw);
       if (decoded is Map && decoded['schema'] == indexSchema) {
         final target = indexFile(sessionsDir);
         if (!await target.exists()) {

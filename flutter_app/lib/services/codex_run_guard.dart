@@ -198,24 +198,23 @@ class CodexHomeCoordinator {
     }
   }
 
-  static const String _homeReadyMarker = '.clawchat_home_ready';
+  static const String _knownThreadsFile = '.clawchat_known_threads';
 
   /// Prepares [effectiveCodexHome] under [rootfsDir], copying managed auth
   /// credentials and migrating matching legacy thread logs from the shared
   /// primary home when upgrading an existing conversation.
   ///
-  /// Returns `false` only when [threadId] was requested for a brand-new
-  /// isolated session home and no matching legacy thread state could be found
-  /// to migrate, signaling the runner to fall back to a fresh thread with full
-  /// conversation context.
+  /// Returns `false` when [threadId] is requested for an isolated session home
+  /// and that specific thread ID is neither recorded as known for this home nor
+  /// found/migrated on disk, signaling the runner to fall back to a fresh
+  /// thread with full conversation context.
   static Future<bool> prepareSessionHome({
     required String rootfsDir,
     required String effectiveCodexHome,
     String? threadId,
   }) async {
     final codexHomeHost = Directory('$rootfsDir$effectiveCodexHome');
-    final existedBefore = codexHomeHost.existsSync();
-    if (!existedBefore) {
+    if (!codexHomeHost.existsSync()) {
       codexHomeHost.createSync(recursive: true);
     }
     final cleanThread = threadId?.trim();
@@ -234,33 +233,68 @@ class CodexHomeCoordinator {
       }
     }
 
-    final marker = File('${codexHomeHost.path}/$_homeReadyMarker');
-    final alreadyManagedHome = existedBefore && marker.existsSync();
-    var hasThreadState =
-        cleanThread == null || cleanThread.isEmpty || alreadyManagedHome;
+    if (cleanThread == null || cleanThread.isEmpty) {
+      return true;
+    }
 
-    if (!hasThreadState) {
-      final migrated = await _migrateLegacyThreadFiles(
-        primaryHomePath: primaryHomePath,
-        targetHomePath: codexHomeHost.path,
+    final knownThreads = _readKnownThreads(codexHomeHost.path);
+    if (knownThreads.contains(cleanThread)) {
+      return true;
+    }
+
+    final migrated = await _migrateLegacyThreadFiles(
+      primaryHomePath: primaryHomePath,
+      targetHomePath: codexHomeHost.path,
+      threadId: cleanThread,
+    );
+    if (migrated || _homeContainsThreadFile(codexHomeHost.path, cleanThread)) {
+      await recordKnownThread(
+        rootfsDir: rootfsDir,
+        effectiveCodexHome: effectiveCodexHome,
         threadId: cleanThread,
       );
-      if (migrated) {
-        hasThreadState = true;
-      } else {
-        hasThreadState = _homeContainsThreadFile(
-          codexHomeHost.path,
-          cleanThread,
-        );
-      }
+      return true;
     }
+    return false;
+  }
 
-    if (!marker.existsSync()) {
-      try {
-        await marker.writeAsString('v1\n');
-      } catch (_) {}
+  /// Persists [threadId] as a verified thread belonging to [effectiveCodexHome]
+  /// so subsequent resumes recognize it without relying on a home-wide boolean.
+  static Future<void> recordKnownThread({
+    required String rootfsDir,
+    required String effectiveCodexHome,
+    required String threadId,
+  }) async {
+    final cleanThread = threadId.trim();
+    if (rootfsDir.isEmpty ||
+        cleanThread.isEmpty ||
+        effectiveCodexHome == CodexCliService.managedCodexHomeGuest) {
+      return;
     }
-    return hasThreadState;
+    final homePath = '$rootfsDir$effectiveCodexHome';
+    final known = _readKnownThreads(homePath);
+    if (known.contains(cleanThread)) return;
+    known.add(cleanThread);
+    try {
+      final dir = Directory(homePath);
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      await File('$homePath/$_knownThreadsFile')
+          .writeAsString('${known.join('\n')}\n');
+    } catch (_) {}
+  }
+
+  static Set<String> _readKnownThreads(String homePath) {
+    final file = File('$homePath/$_knownThreadsFile');
+    if (!file.existsSync()) return <String>{};
+    try {
+      return file
+          .readAsLinesSync()
+          .map((l) => l.trim())
+          .where((l) => l.isNotEmpty)
+          .toSet();
+    } catch (_) {
+      return <String>{};
+    }
   }
 
   static bool _homeContainsThreadFile(String homePath, String threadId) {

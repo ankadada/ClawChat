@@ -477,17 +477,18 @@ void main() {
       () async {
     final enteredPersist = Completer<void>();
     final releasePersist = Completer<void>();
-    var commits = 0;
+    var initialized = false;
+    late ChatProvider provider;
     final storage = SessionStorage(beforeCommitForTesting: (_) async {
-      commits++;
-      // Commit 1 = user message save, commit 2 = initial recovery marker persist.
-      if (commits == 2) {
+      if (initialized &&
+          provider.currentSession?.inFlightAgentRun != null &&
+          !enteredPersist.isCompleted) {
         enteredPersist.complete();
         await releasePersist.future;
       }
     });
 
-    final provider = ChatProvider(
+    provider = ChatProvider(
       storage: storage,
       enableScheduleTicker: false,
       draftStore: DraftStore(storage: _InMemoryDraftStorage()),
@@ -509,10 +510,12 @@ void main() {
       apiKey: '',
       baseUrl: '',
     ));
+    initialized = true;
     nativeMethods.clear();
 
     final run = provider.sendMessage('cancel during initial marker');
     await enteredPersist.future.timeout(const Duration(seconds: 2));
+    expect(provider.currentSession!.inFlightAgentRun, isNotNull);
     provider.cancelAgent();
     releasePersist.complete();
     await run.timeout(const Duration(seconds: 2));
@@ -543,12 +546,34 @@ void main() {
     );
 
     final homeB = CodexHomeCoordinator.sessionCodexHomeGuest('sess_missing');
-    final missingOk = await CodexHomeCoordinator.prepareSessionHome(
+    final missingFirst = await CodexHomeCoordinator.prepareSessionHome(
       rootfsDir: rootfs.path,
       effectiveCodexHome: homeB,
       threadId: 'thread_nonexistent',
     );
-    expect(missingOk, isFalse);
+    expect(missingFirst, isFalse);
+
+    // Consecutive attempt for the same missing thread (e.g. after cancelled
+    // fallback) must STILL return false, never falsely treated as ready.
+    final missingSecond = await CodexHomeCoordinator.prepareSessionHome(
+      rootfsDir: rootfs.path,
+      effectiveCodexHome: homeB,
+      threadId: 'thread_nonexistent',
+    );
+    expect(missingSecond, isFalse);
+
+    // Once a real thread ID is recorded, it IS recognized as ready.
+    await CodexHomeCoordinator.recordKnownThread(
+      rootfsDir: rootfs.path,
+      effectiveCodexHome: homeB,
+      threadId: 'thread_fresh_1',
+    );
+    final freshReady = await CodexHomeCoordinator.prepareSessionHome(
+      rootfsDir: rootfs.path,
+      effectiveCodexHome: homeB,
+      threadId: 'thread_fresh_1',
+    );
+    expect(freshReady, isTrue);
   });
 
   test('#8 & #9 AndroidManifest declares VIBRATE and POST_PROMOTED_NOTIFICATIONS',
@@ -708,5 +733,190 @@ void main() {
       expect(requests, greaterThanOrEqualTo(2));
       expect(requests, lessThanOrEqualTo(4));
     }, _RealHttpOverrides());
+  });
+
+  test('follow-up #1 blank base URL sync across Anthropic -> OpenAI clears old API key',
+      () async {
+    final prefs = PreferencesService();
+    await prefs.init();
+    final anthropicDefault = prefs.activeProfile.copyWith(
+      apiFormat: ProviderProfile.anthropicFormat,
+      baseUrl: '',
+      apiKey: 'sk-ant-secret-key',
+    );
+    await prefs.updateActiveProfile(anthropicDefault);
+
+    final service = ModelChannelService(preferencesService: prefs);
+    final openaiBlankChannel = ModelChannel(
+      id: 'ch_openai_blank',
+      name: 'OpenAI Default',
+      baseUrl: '',
+      apiFormat: ProviderProfile.openaiFormat,
+      models: const ['gpt-4o'],
+      syncToCodex: false,
+      syncToMedia: false,
+    );
+    await service.saveChannel(openaiBlankChannel); // keyless
+
+    await service.syncChannelToProfiles(
+      openaiBlankChannel.id,
+      targetDirectProfileId: anthropicDefault.id,
+    );
+
+    final updated = prefs.profiles.firstWhere((p) => p.id == anthropicDefault.id);
+    expect(updated.apiFormat, ProviderProfile.openaiFormat);
+    expect(updated.apiKey, isEmpty);
+  });
+
+  test('follow-up #3 rejected automatic follow-up restores queued text and attachments',
+      () async {
+    final controllers = <StreamController<AgentEvent>>[];
+    final provider = ChatProvider(
+      enableScheduleTicker: false,
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      codexRunnerFactory: () {
+        final ctrl = StreamController<AgentEvent>();
+        controllers.add(ctrl);
+        return _SequencedCodexRunner(ctrl, onPrompt: (_) {});
+      },
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(provider.activeProfile.copyWith(
+      apiFormat: ProviderProfile.codexCliFormat,
+      apiKey: '',
+      baseUrl: '',
+    ));
+
+    final sid = provider.currentSession!.id;
+    final turn1 = provider.sendMessage('turn 1');
+    await until(() => controllers.length == 1 && controllers.first.hasListener);
+
+    final qStatus = await provider.sendMessage(
+      'queued text must not be lost',
+      attachments: [
+        PreparedAttachment(
+          inputText: 'doc.txt',
+          content: TextContent('doc body'),
+          includeAsContentBlock: true,
+        ),
+      ],
+      sessionId: sid,
+    );
+    expect(qStatus, SendMessageStatus.queued);
+
+    // Switch to a keyless OpenAI profile so automatic follow-up gets rejected.
+    await provider.prefs.updateActiveProfile(provider.activeProfile.copyWith(
+      apiFormat: ProviderProfile.openaiFormat,
+      apiKey: '',
+      baseUrl: 'https://api.openai.com',
+    ));
+
+    controllers.first.add(AgentTextDelta('done 1'));
+    controllers.first.add(AgentComplete('done 1'));
+    await controllers.first.close();
+    await turn1;
+
+    await until(() => provider.currentQueuedMessage != null);
+    expect(provider.currentQueuedMessage, contains('queued text must not be lost'));
+    expect(provider.currentQueuedMessage, contains('+1 个附件'));
+    // Restore valid Codex profile and steer to verify both text & attachment survived.
+    await provider.prefs.updateActiveProfile(provider.activeProfile.copyWith(
+      apiFormat: ProviderProfile.codexCliFormat,
+      apiKey: '',
+      baseUrl: '',
+    ));
+    final steered = provider.steerWithQueuedMessage();
+    await until(() => controllers.length == 2 && controllers[1].hasListener);
+    controllers[1].add(AgentTextDelta('done after restore'));
+    controllers[1].add(AgentComplete('done after restore'));
+    await controllers[1].close();
+    await steered;
+    final restoredUser = provider.currentSession!.messages
+        .where((m) => m.role == 'user')
+        .last;
+    expect(restoredUser.textContent, contains('queued text must not be lost'));
+    expect(restoredUser.textContent, contains('doc body'));
+  });
+
+  test('follow-up #6 EngineHandoffService matches reused tool IDs chronologically across turns',
+      () {
+    final session = ChatSession(
+      id: 'reused_ids',
+      title: 'Reused Tool IDs',
+      messages: [
+        ChatMessage.user('Edit a.dart then b.dart'),
+        // Turn 1: item_1 succeeds on lib/a.dart, item_2 fails on lib/c.dart
+        ChatMessage(
+          role: 'assistant',
+          content: [
+            ToolUseContent(
+              id: 'item_1',
+              name: 'edit_file',
+              input: {'path': 'lib/a.dart'},
+            ),
+            ToolUseContent(
+              id: 'item_2',
+              name: 'edit_file',
+              input: {'path': 'lib/c.dart'},
+            ),
+          ],
+        ),
+        ChatMessage(
+          role: 'user',
+          content: [
+            ToolResultContent(toolUseId: 'item_1', output: 'ok'),
+            ToolResultContent(
+              toolUseId: 'item_2',
+              output: 'Error: failed',
+              isError: true,
+            ),
+          ],
+        ),
+        // Turn 2: item_1 fails on lib/b.dart, item_2 succeeds on lib/d.dart
+        ChatMessage(
+          role: 'assistant',
+          content: [
+            ToolUseContent(
+              id: 'item_1',
+              name: 'edit_file',
+              input: {'path': 'lib/b.dart'},
+            ),
+            ToolUseContent(
+              id: 'item_2',
+              name: 'edit_file',
+              input: {'path': 'lib/d.dart'},
+            ),
+          ],
+        ),
+        ChatMessage(
+          role: 'user',
+          content: [
+            ToolResultContent(
+              toolUseId: 'item_1',
+              output: 'Error: denied',
+              isError: true,
+            ),
+            ToolResultContent(toolUseId: 'item_2', output: 'ok'),
+          ],
+        ),
+      ],
+    );
+
+    final packet = EngineHandoffService.buildPacket(
+      session: session,
+      sourceEngine: HandoffEngineKind.codexCli,
+    );
+    final changedPaths = packet.filesChanged.map((f) => f.path).toSet();
+    expect(changedPaths, {'lib/a.dart', 'lib/d.dart'});
+    final failedCommands =
+        packet.verifications.where((v) => !v.passed).map((v) => v.command).toSet();
+    expect(failedCommands, containsAll(['edit_file(lib/c.dart)', 'edit_file(lib/b.dart)']));
   });
 }

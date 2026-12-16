@@ -201,6 +201,7 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
     ScheduleRunRecord? record;
     String? sessionId;
     var activeSlotKey = pendingSlotKey;
+    var shouldDispatchQueue = false;
     try {
       final session = await createNewSession(
         workspaceId: task.workspaceId ?? _prefs.activeWorkspace.id,
@@ -254,6 +255,7 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
               (run?.status == AgentStatus.error
                   ? SessionRunOutcome.error
                   : SessionRunOutcome.ok));
+      shouldDispatchQueue = outcome == SessionRunOutcome.ok && !_disposed;
       String status;
       String? summary;
       switch (outcome) {
@@ -309,7 +311,7 @@ mixin _ChatProviderSessionsMixin on _ChatProviderBase {
     } finally {
       _concurrencyGuard.release(activeSlotKey, slotToken);
       _runningScheduledTaskIds.remove(task.id);
-      if (sessionId != null) {
+      if (shouldDispatchQueue && sessionId != null) {
         _dispatchQueuedFollowUp(sessionId);
       }
     }

@@ -246,14 +246,30 @@ class ModelChannelService {
               existing.savedModels,
               ensureModel: nextModel,
             );
-      final normalizedOldBase =
-          existing.baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
-      final normalizedNewBase =
-          channel.baseUrl.trim().replaceAll(RegExp(r'/+$'), '');
-      final sameEndpoint = normalizedOldBase == normalizedNewBase;
+      String effectiveEndpoint(String format, String rawUrl) {
+        final trimmed = rawUrl.trim().replaceAll(RegExp(r'/+$'), '');
+        final resolved = trimmed.isNotEmpty
+            ? trimmed
+            : switch (format) {
+                ProviderProfile.anthropicFormat => 'https://api.anthropic.com',
+                ProviderProfile.openaiFormat => 'https://api.openai.com',
+                _ => '',
+              };
+        final uri = Uri.tryParse(resolved);
+        if (uri == null || uri.scheme.isEmpty || uri.host.isEmpty) {
+          return resolved.toLowerCase();
+        }
+        final portPart = uri.hasPort ? ':${uri.port}' : '';
+        final pathPart = uri.path.replaceAll(RegExp(r'/+$'), '');
+        return '${uri.scheme.toLowerCase()}://${uri.host.toLowerCase()}$portPart$pathPart';
+      }
+
+      final sameProviderEndpoint = existing.apiFormat == apiFormat &&
+          effectiveEndpoint(existing.apiFormat, existing.baseUrl) ==
+              effectiveEndpoint(apiFormat, channel.baseUrl);
       final resolvedApiKey = apiKey.isNotEmpty
           ? apiKey
-          : (sameEndpoint ? existing.apiKey : '');
+          : (sameProviderEndpoint ? existing.apiKey : '');
       return existing.copyWith(
         apiFormat: apiFormat,
         apiKey: resolvedApiKey,

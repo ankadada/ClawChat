@@ -284,15 +284,30 @@ class EngineHandoffService {
   }) {
     final resolvedTarget = targetEngine ?? sourceEngine.opposite;
 
-    // Index all tool results by toolUseId across the transcript.
-    final resultsByToolId = <String, ToolResultContent>{};
-    for (final msg in session.messages) {
+    // Index all tool results chronologically per toolUseId so reused IDs
+    // across separate turns never overwrite earlier or later outcomes.
+    final resultsByToolId = <String, List<({int msgIdx, ToolResultContent result})>>{};
+    for (var msgIdx = 0; msgIdx < session.messages.length; msgIdx++) {
+      final msg = session.messages[msgIdx];
       if (msg.isSystemNotice || msg.hasAssistantError) continue;
       for (final res in msg.toolResults) {
         if (res.toolUseId.isNotEmpty) {
-          resultsByToolId[res.toolUseId] = res;
+          resultsByToolId
+              .putIfAbsent(res.toolUseId, () => [])
+              .add((msgIdx: msgIdx, result: res));
         }
       }
+    }
+
+    ToolResultContent? consumeNextResult(String toolId, int afterMsgIdx) {
+      final queue = resultsByToolId[toolId];
+      if (queue == null || queue.isEmpty) return null;
+      for (var i = 0; i < queue.length; i++) {
+        if (queue[i].msgIdx >= afterMsgIdx) {
+          return queue.removeAt(i).result;
+        }
+      }
+      return null;
     }
 
     final goals = <HandoffGoalItem>[];
@@ -339,7 +354,7 @@ class EngineHandoffService {
           toolName: tool.name,
           toolUseId: tool.id,
         );
-        final matchedResult = resultsByToolId[tool.id];
+        final matchedResult = consumeNextResult(tool.id, msgIdx);
         final outputText = matchedResult?.output ?? tool.output ?? '';
         final isError = matchedResult?.isError ?? tool.isError;
         final toolName = tool.name.trim().toLowerCase();

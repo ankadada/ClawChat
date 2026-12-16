@@ -1301,6 +1301,7 @@ class CodexCliRunner {
           final events = parser.parseLine(line);
           if (!reportedThreadId && parser.threadId != null) {
             reportedThreadId = true;
+            unawaited(CodexHomeCoordinator.recordKnownThread(rootfsDir: rootfsDir, effectiveCodexHome: effectiveCodexHome, threadId: parser.threadId!));
             onThreadId?.call(parser.threadId!);
           }
           for (final evt in events) {
