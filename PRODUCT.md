@@ -31,13 +31,14 @@ One-line filter for every feature:
 ## Tool surface
 
 - `edit_file` / `write_file` / `read_file` / `list_dir` / `grep` — workspace-scoped Alpine file tools
-  under `/root/workspace`; `list_dir` and `grep` are bounded read-only tools available
-  in Plan mode; `edit_file` performs exact search-and-replace and generates contextual
-  unified diffs in the approval banner.
+  under `/root/workspace`; `list_dir` and `grep` are read-only tools available in Plan mode
+  (`grep` enforces depth, directory-count, file-count, file-size, line-length, and output caps;
+  no wall-clock regex timeout); `edit_file` performs exact search-and-replace and generates
+  contextual unified diffs in the approval banner.
 - `todo_write` — read-only per-session structured task checklist injected across
   agent iterations; remains available in Plan mode.
 - `phone_read` — `listCalendarEvents`, `listSms`, `getSms`, `listContacts`,
-  `readClipboard`, `listInstalledApps`, `getDeviceInfo`.
+  `readClipboard`, `listInstalledApps`, `getDeviceInfo`, `listNotifications`.
   Read access is requested from Android at first use of that data. Results are
   bounded (window, limit caps, redacted calendar descriptions) and treated as
   untrusted input.
@@ -58,8 +59,12 @@ One-line filter for every feature:
 - No mobile IDE: no LSP, repo index, code completion, or IDE chrome.
 - No resident system assistant: no boot-start model run, no automatic background
   notification/accessibility takeover, and no silent outbound send. Optional
-  `ClawNotificationListenerService` (in-memory ring buffer only, never persisted)
-  and `ClawAccessibilityService` require explicit user opt-in.
+  `ClawNotificationListenerService` (its own ring buffer is in-memory only;
+  results explicitly returned to chat via `phone_read.listNotifications` can
+  be persisted in conversation history and sent to the configured provider)
+  and `ClawAccessibilityService` require explicit user opt-in. `ScheduleBootReceiver`
+  re-arms local alarms after reboot/upgrade/time change and may notify or
+  dispatch already-overdue tasks to an attached Flutter engine.
 - No cloud agent with a phone skin: local state stays authoritative; there is no
   mandatory account and no hosted control plane.
 - No required account, cloud backup/sync, remote policy authority, or
@@ -88,15 +93,19 @@ Every manifest permission has a written owner scenario:
 | `READ_CONTACTS` | `phone_read.listContacts`; requested at first use, never written |
 | `READ_SMS` | `phone_read.listSms` / `getSms`; requested at first use. No `RECEIVE_SMS`, no broadcast watcher, no background read |
 | `CALL_PHONE` / `SEND_SMS` | `phone_send`; unused until the matching outbound setting is on **and** the OS permission is granted |
-| `RECEIVE_BOOT_COMPLETED` | **Retained.** The persisted cleanup job (`CommandCleanupCoordinator.kt` `.setPersisted(true)` on `CommandCleanupJobService`) and `ScheduleBootReceiver` (re-arming local `AlarmManager` schedule alarms after reboot/upgrade/time change) need it. It must never start a model or tool run directly. Not paired with `MANAGE_EXTERNAL_STORAGE` |
+| `INTERNET` / `ACCESS_NETWORK_STATE` | User-configured LLM/media API calls, web fetch/search, rootfs setup, and optional update checks |
+| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | User-initiated foreground services: agent runs (`AgentTaskService`), terminal sessions (`TerminalSessionService`), opt-in floating assistant (`FloatingAssistService`), and initial setup (`SetupService`) |
+| `POST_NOTIFICATIONS` / `POST_PROMOTED_NOTIFICATIONS` | Foreground task status, completion/approval notifications, and Android 16 Live Updates promotion (`LiveUpdateNotifier`) |
+| `WAKE_LOCK` | Holds partial CPU wake-lock during active agent/command foreground runs |
+| `RECEIVE_BOOT_COMPLETED` | **Retained.** The persisted cleanup job (`CommandCleanupCoordinator.kt` `.setPersisted(true)` on `CommandCleanupJobService`) and `ScheduleBootReceiver` (re-arming local `AlarmManager` schedule alarms and notifying/dispatching overdue tasks to an attached engine after reboot/upgrade/time change) need it. It does not cold-start a model run by itself |
 | `SCHEDULE_EXACT_ALARM` | User-configured local scheduled tasks (`ScheduleWakeupScheduler` via `AlarmManager`) |
-| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | Optional user-initiated exemption so long foreground agent runs are not killed by OEM battery managers |
+| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | Optional user-initiated request/settings shortcut to reduce OEM background kills (cannot guarantee runs are never terminated) |
 | `RECORD_AUDIO` | Optional voice input / transcription triggered explicitly by the user |
-| `BIND_NOTIFICATION_LISTENER_SERVICE` (`ClawNotificationListenerService`) | Opt-in in-memory ring buffer (never persisted, excludes sensitive apps) for `phone_read.listNotifications` |
-| `MANAGE_EXTERNAL_STORAGE` | **Retained for now.** This version does not prove that no user-initiated maintenance flow still uses it; removing it without that proof could break a supported flow. It is not a product default and agent bash still does not mount `/storage`; user-picked files go through SAF |
+| `BIND_JOB_SERVICE` | System binding restriction protecting `CommandCleanupJobService` |
+| `BIND_ACCESSIBILITY_SERVICE` | System binding restriction protecting opt-in `ClawAccessibilityService` |
+| `BIND_NOTIFICATION_LISTENER_SERVICE` | System binding restriction protecting opt-in `ClawNotificationListenerService` (separate from the user's Notification Access grant; the listener ring buffer is in-memory only and uses known-package + keyword heuristics to exclude sensitive apps, while explicit `phone_read.listNotifications` tool outputs may enter chat history) |
+| `MANAGE_EXTERNAL_STORAGE` | **Retained for now.** Opt-in maintenance/storage flow only; agent `bash` shared-storage mounting is disabled by default unless explicitly opted in and granted by the OS; user-picked files go through SAF |
 | `SYSTEM_ALERT_WINDOW` | Optional overlay; never requested during onboarding (I6) |
-| `FOREGROUND_SERVICE_SPECIAL_USE` | User-started agent run only |
-| `POST_PROMOTED_NOTIFICATIONS` | Android 16 Live Updates promotion for running/approval/terminal agent sessions (`LiveUpdateNotifier`) |
 | `VIBRATE` | Hardware-tiered haptic feedback (`HapticFeedbackEngine`), strictly honoring system silent/DND and in-app toggle |
 | `REQUEST_INSTALL_PACKAGES` | Sideload update flow |
 
@@ -137,9 +146,9 @@ command did not finish.
   `completed`, `cancelled`, or `interrupted-unknown`. If Android kills the app
   mid-command, the card says the command did not finish and the command is
   **not** retried silently.
-- **Workspace boundary.** Agent bash does not bind `/storage` or `/sdcard`; the
-  regression tests pin both the Dart argument and the native flag builder.
-  Whole-disk access is never re-enabled for agent commands.
+- **Workspace boundary.** Agent bash does not bind `/storage` or `/sdcard`
+  by default; shared-storage mounting is opt-in and additionally gated by OS
+  authorization (`AgentBashStorageBindTest` pins the default-off behavior).
 - **Personal-script baseline.** The supported packages are the Alpine
   minirootfs plus `busybox`, `python3`, `git`, `curl`, and `jq`. There is no
   Node, no language server, and no second runtime manager on device.

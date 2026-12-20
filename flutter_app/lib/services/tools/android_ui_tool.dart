@@ -220,7 +220,7 @@ class AndroidUiTool extends Tool {
     // Security invariant: strip any LLM-supplied irreversible bypass flag.
     final sanitized = Map<String, dynamic>.from(input)
       ..remove('confirmed_irreversible');
-    if ((action == 'dump' || action == 'screenshot') &&
+    if ((action == 'dump' || action == 'screenshot' || action == 'type') &&
         sessionId != null &&
         sessionId.isNotEmpty) {
       sanitized['session_id'] = sessionId;

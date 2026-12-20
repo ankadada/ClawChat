@@ -1290,7 +1290,7 @@ class CodexCliRunner {
       final controller = StreamController<AgentEvent>();
       var reportedThreadId = false;
       var processExited = false;
-      unawaited(process.exitCode.whenComplete(() => processExited = true));
+      unawaited(process.exitCode.then((_) => processExited = true, onError: (_) => processExited = true));
       final eventTrace = <String>[];
 
       final stdoutSub = process.stdout

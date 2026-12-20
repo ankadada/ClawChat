@@ -299,7 +299,7 @@ class PreferencesService {
         }
       } catch (e) {
         _profilesCorruptedOnLoad = true;
-        debugPrint('Failed to read provider profiles (preserving raw secret): $e');
+        debugPrint('Failed to read provider profiles (preserving raw secret): ${e.runtimeType}');
       }
     }
     if (_profilesCorruptedOnLoad) {
@@ -417,10 +417,10 @@ class PreferencesService {
     );
   }
 
-  Future<void> _persistProfilesNow() => _secureStorage.write(
-        key: _keyProviderProfiles,
-        value: jsonEncode(_cachedProfiles.map((p) => p.toJson()).toList()),
-      );
+  Future<void> _persistProfilesNow() {
+    if (_profilesCorruptedOnLoad) throw StateError('Refusing to overwrite corrupted provider profiles');
+    return _secureStorage.write(key: _keyProviderProfiles, value: jsonEncode(_cachedProfiles.map((p) => p.toJson()).toList()));
+  }
 
   Future<void> _persistProfiles() async {
     try {
@@ -493,7 +493,7 @@ class PreferencesService {
       }
     }
     _cachedActiveModelGroupId = _prefs.getString(_keyActiveModelGroupId);
-    await _sanitizeCachedModelGroups();
+    if (!_profilesCorruptedOnLoad) await _sanitizeCachedModelGroups();
   }
 
   Future<void> _sanitizeCachedModelGroups() async {
@@ -596,6 +596,7 @@ class PreferencesService {
   }
 
   Future<void> setProfiles(List<ProviderProfile> value) async {
+    final prevCorrupted = _profilesCorruptedOnLoad;
     final previousProfiles = _copyProfiles(_cachedProfiles);
     final previousActiveProfileId = _cachedActiveProfileId;
     final previousModelGroups = _copyModelGroups(_cachedModelGroups);
@@ -605,19 +606,17 @@ class PreferencesService {
       _cachedActiveProfileId = _cachedProfiles.first.id;
     }
     _cachedModelGroups = _sanitizeModelGroups(_cachedModelGroups);
-    if (_cachedActiveModelGroupId != null &&
-        !_cachedModelGroups
-            .any((group) => group.id == _cachedActiveModelGroupId)) {
+    if (_cachedActiveModelGroupId != null && !_cachedModelGroups.any((g) => g.id == _cachedActiveModelGroupId)) {
       _cachedActiveModelGroupId = null;
     }
-
     try {
-      await _persistProfiles();
       _profilesCorruptedOnLoad = false;
+      await _persistProfiles();
       await _prefs.setString(_keyActiveProfileId, _cachedActiveProfileId!);
       await _persistModelGroups();
       await _persistActiveModelGroupId();
     } catch (e) {
+      _profilesCorruptedOnLoad = prevCorrupted;
       _cachedProfiles = previousProfiles;
       _cachedActiveProfileId = previousActiveProfileId;
       _cachedModelGroups = previousModelGroups;

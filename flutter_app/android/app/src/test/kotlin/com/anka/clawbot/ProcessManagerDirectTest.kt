@@ -362,19 +362,91 @@ class ProcessManagerDirectTest {
         val payload = buildString {
             repeat(totalLines) { appendLine(largeLine) }
         }
+        val counting = CountingByteStream(payload.toByteArray(Charsets.UTF_8))
         val manager = ProcessManager(
             filesDir = root.absolutePath,
             nativeLibDir = File(root, "lib").absolutePath,
             cleanupCoordinator = null,
-            processStarter = { CompletedProcess(payload) },
+            processStarter = { StreamProcess(counting) },
         )
         try {
             val output = manager.runInProotSync("cat huge.log", operationId = "bounded-op")
+            assertTrue(counting.eofReached)
+            assertEquals(payload.toByteArray(Charsets.UTF_8).size.toLong(), counting.bytesRead)
             assertTrue(output.contains("output truncated"))
             assertTrue(output.length <= ProcessManager.MAX_SYNC_OUTPUT_CHARS + 128)
         } finally {
             root.deleteRecursively()
         }
+    }
+
+    @Test
+    fun syncSingleOversizedLineWithSurrogatePairIsBoundedAndSafe() {
+        val root = Files.createTempDirectory("bounded-single-line").toFile()
+        val prefix = "a".repeat(ProcessManager.MAX_SYNC_OUTPUT_CHARS - 1)
+        val payload = prefix + "\uD83D\uDE00" + "z".repeat(4096)
+        val counting = CountingByteStream(payload.toByteArray(Charsets.UTF_8))
+        val manager = ProcessManager(
+            filesDir = root.absolutePath,
+            nativeLibDir = File(root, "lib").absolutePath,
+            cleanupCoordinator = null,
+            processStarter = { StreamProcess(counting) },
+        )
+        try {
+            val output = manager.runInProotSync("cat line.txt", operationId = "single-line-op")
+            assertTrue(counting.eofReached)
+            assertTrue(output.contains("output truncated"))
+            val body = output.substringBefore("\n... [output truncated")
+            assertFalse(Character.isHighSurrogate(body.last()))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun syncFailureReportsLatestTailAfterHugeOutput() {
+        val root = Files.createTempDirectory("bounded-tail").toFile()
+        val payload = "a".repeat(ProcessManager.MAX_SYNC_OUTPUT_CHARS + 10_000) + "\nFATAL_TAIL_SENTINEL\n"
+        val manager = ProcessManager(
+            filesDir = root.absolutePath,
+            nativeLibDir = File(root, "lib").absolutePath,
+            cleanupCoordinator = null,
+            processStarter = {
+                object : StreamProcess(CountingByteStream(payload.toByteArray(Charsets.UTF_8))) {
+                    override fun exitValue(): Int = 1
+                }
+            },
+        )
+        try {
+            val err = assertThrows(RuntimeException::class.java) {
+                manager.runInProotSync("boom", operationId = "tail-op")
+            }
+            assertTrue(err.message.orEmpty().contains("FATAL_TAIL_SENTINEL"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    private class CountingByteStream(data: ByteArray) : InputStream() {
+        private val delegate = ByteArrayInputStream(data)
+        var bytesRead = 0L
+        var eofReached = false
+
+        override fun read(): Int {
+            val b = delegate.read()
+            if (b < 0) eofReached = true else bytesRead++
+            return b
+        }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = delegate.read(b, off, len)
+            if (n < 0) eofReached = true else bytesRead += n
+            return n
+        }
+    }
+
+    private open class StreamProcess(private val stream: InputStream) : CompletedProcess("") {
+        override fun getInputStream(): InputStream = stream
     }
 
     private fun withManager(block: (ProcessManager, MutableList<List<String>>) -> Unit) {

@@ -296,21 +296,18 @@ class SessionStorage {
           remainingIds.add(id);
           continue;
         }
-        if (!await file.exists()) {
-          await file.writeAsString(jsonEncode(session.toJson()));
+        var validExisting = false;
+        if (await file.exists()) {
+          try { ChatSession.fromJson(jsonDecode(await file.readAsString())); validExisting = true; } catch (_) {}
         }
+        if (!validExisting) await _atomicWrite(file, jsonEncode(session.toJson()));
         await prefs.remove('clawchat_session_$id');
       } catch (_) {
-        // Preserve legacy session record so transient I/O or decode errors
-        // never permanently discard user history.
-        remainingIds.add(id);
+        remainingIds.add(id); // Keep legacy record on transient I/O or decode error.
       }
     }
-    if (remainingIds.isEmpty) {
-      await prefs.remove('clawchat_session_ids');
-    } else {
-      await prefs.setStringList('clawchat_session_ids', remainingIds);
-    }
+    if (remainingIds.isEmpty) { await prefs.remove('clawchat_session_ids'); }
+    else { await prefs.setStringList('clawchat_session_ids', remainingIds); }
   }
 
   Future<List<String>> getSessionIds() async {

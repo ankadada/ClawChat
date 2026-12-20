@@ -69,22 +69,26 @@ void main() {
   group('GrepTool', () {
     test('is read-only, recurses directories, skips .git/symlinks/binary',
         () async {
+      final listedPaths = <String>[];
+      final readPaths = <String>[];
       final files = <String, Uint8List>{
         '/root/workspace/lib/main.dart':
-            Uint8List.fromList(utf8.encode('void main() {\n  // TODO fix\n}\n')),
-        '/root/workspace/bin.dat': Uint8List.fromList([0x41, 0x00, 0x42]),
+            Uint8List.fromList(utf8.encode('void main() {\r\n  // TODO fix\r\n}\r\n')),
+        '/root/workspace/bin.dat':
+            Uint8List.fromList([0x74, 0x6f, 0x64, 0x6f, 0x00, 0x42]),
       };
       final tool = GrepTool(
         listDirectory: ({required path, allowedRoots, maxEntries = 200}) async {
+          listedPaths.add(path);
           if (path == '/root/workspace') {
             return {
               'entries': [
                 dirEntry('.git', '/root/workspace/.git'),
                 dirEntry('lib', '/root/workspace/lib'),
-                fileEntry('bin.dat', '/root/workspace/bin.dat', 3),
+                fileEntry('bin.dat', '/root/workspace/bin.dat', 6),
                 symlinkEntry('bad.txt', '/root/workspace/bad.txt'),
               ],
-              'truncated': false,
+              'truncated': true,
             };
           }
           if (path == '/root/workspace/lib') {
@@ -97,12 +101,30 @@ void main() {
           }
           throw StateError('unexpected path: $path');
         },
-        readBytes: (path, {allowedRoots, maxBytes = 0}) async => files[path],
+        readBytes: (path, {allowedRoots, maxBytes = 0}) async {
+          readPaths.add(path);
+          return files[path];
+        },
       );
 
       expect(tool.isMutating, isFalse);
-      final out = await tool.execute(const {'pattern': 'todo'});
-      expect(out, '/root/workspace/lib/main.dart:2:   // TODO fix');
+      final out = await tool.execute(const {'pattern': r'todo fix$'});
+      expect(out, contains('/root/workspace/lib/main.dart:2:   // TODO fix'));
+      expect(out, contains('results truncated'));
+      expect(listedPaths, isNot(contains('/root/workspace/.git')));
+      expect(readPaths, isNot(contains('/root/workspace/bad.txt')));
+      expect(out, isNot(contains('bin.dat')));
+    });
+
+    test('discloses unreadable files on zero matches', () async {
+      final tool = GrepTool(
+        listDirectory: ({required path, allowedRoots, maxEntries = 200}) async =>
+            throw StateError('not a directory'),
+        readBytes: (path, {allowedRoots, maxBytes = 0}) async => null,
+      );
+
+      final out = await tool.execute(const {'pattern': 'needle', 'path': 'missing.txt'});
+      expect(out, contains('unreadable'));
     });
 
     test('falls back to single-file scan when directory list fails', () async {

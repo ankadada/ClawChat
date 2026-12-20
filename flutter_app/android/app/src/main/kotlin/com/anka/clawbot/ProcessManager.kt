@@ -4,13 +4,14 @@ import android.os.Build
 import android.os.Environment
 import android.util.Log
 import java.io.BufferedInputStream
-import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStreamReader
+import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Manages proot process execution, matching Termux proot-distro as closely
@@ -352,55 +353,93 @@ internal class ProcessManager(
             injectedEnvironment.clear()
         }
         val output = StringBuilder()
-        val errorLines = StringBuilder()
+        val tailChunks = ArrayDeque<String>()
+        var tailChars = 0
         var outputTruncated = false
         val outputLock = Any()
-        var readerFailure: Exception? = null
+        val readerFailure = AtomicReference<Exception?>(null)
+        val overlapLen = (secretValues.maxOfOrNull { it.length } ?: 0).let { if (it > 1) it - 1 else 0 }
+
+        fun appendBoundedOutputLocked(text: String) {
+            if (text.isEmpty()) return
+            val remaining = MAX_SYNC_OUTPUT_CHARS - output.length
+            if (remaining > 0) {
+                var end = minOf(text.length, remaining)
+                if (end < text.length && end > 0 && Character.isHighSurrogate(text[end - 1])) {
+                    end--
+                }
+                if (end > 0) output.append(text, 0, end)
+                if (end < text.length) outputTruncated = true
+            } else {
+                outputTruncated = true
+            }
+            val safeTail = if (text.length > MAX_SYNC_ERROR_CHARS) {
+                text.substring(text.length - MAX_SYNC_ERROR_CHARS)
+            } else {
+                text
+            }
+            tailChunks.addLast(safeTail)
+            tailChars += safeTail.length
+            while (tailChars > MAX_SYNC_ERROR_CHARS && tailChunks.isNotEmpty()) {
+                val removed = tailChunks.removeFirst()
+                tailChars -= removed.length
+            }
+        }
+
+        fun snapshotTailLocked(maxChars: Int = 3000): String {
+            if (tailChunks.isEmpty()) return ""
+            val joined = StringBuilder(tailChars)
+            for (c in tailChunks) joined.append(c)
+            return joined.toString().takeLast(maxChars)
+        }
 
         val readerThread = Thread {
-            BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
-                var line: String?
-                while (reader.readLine().also { line = it } != null) {
-                    val l = line ?: continue
-                    if (l.contains("proot warning") || l.contains("can't sanitize")) {
-                        continue
-                    }
-                    val safeLine = redactCredentialValues(l, secretValues)
-                    synchronized(outputLock) {
-                        val remaining = MAX_SYNC_OUTPUT_CHARS - output.length
-                        if (remaining > 0) {
-                            if (safeLine.length + 1 <= remaining) {
-                                output.appendLine(safeLine)
-                            } else {
-                                output.append(safeLine.take(remaining))
-                                outputTruncated = true
-                            }
+            val buf = CharArray(4096)
+            var carry = ""
+            try {
+                InputStreamReader(process.inputStream, Charsets.UTF_8).use { reader ->
+                    while (true) {
+                        val n = reader.read(buf)
+                        if (n < 0) break
+                        if (n == 0) continue
+                        val combined = carry + String(buf, 0, n)
+                        val emitLen = if (overlapLen > 0 && combined.length > overlapLen) {
+                            combined.length - overlapLen
+                        } else if (overlapLen > 0) {
+                            0
                         } else {
-                            outputTruncated = true
+                            combined.length
                         }
-                        // Collect error-relevant lines (skip apt download noise)
-                        if (!safeLine.startsWith("Get:") && !safeLine.startsWith("Fetched ") &&
-                            !safeLine.startsWith("Hit:") && !safeLine.startsWith("Ign:") &&
-                            !safeLine.contains(" kB]") && !safeLine.contains(" MB]") &&
-                            !safeLine.startsWith("Reading package") &&
-                            !safeLine.startsWith("Building dependency") &&
-                            !safeLine.startsWith("Reading state") &&
-                            !safeLine.startsWith("The following") &&
-                            !safeLine.startsWith("Need to get") &&
-                            !safeLine.startsWith("After this") &&
-                            safeLine.trim().isNotEmpty()) {
-                            errorLines.appendLine(safeLine)
-                            if (errorLines.length > MAX_SYNC_ERROR_CHARS) {
-                                errorLines.delete(0, errorLines.length - MAX_SYNC_ERROR_CHARS)
+                        if (emitLen > 0) {
+                            var safeEmit = emitLen
+                            if (overlapLen > 0) {
+                                val searchFrom = maxOf(0, emitLen - overlapLen)
+                                for (secret in secretValues) {
+                                    val idx = combined.indexOf(secret, searchFrom)
+                                    if (idx in 0 until safeEmit && idx + secret.length > safeEmit) safeEmit = idx
+                                }
                             }
+                            if (safeEmit > 0) {
+                                val redacted = redactCredentialValues(combined.substring(0, safeEmit), secretValues)
+                                synchronized(outputLock) { appendBoundedOutputLocked(redacted) }
+                            }
+                            carry = combined.substring(safeEmit)
+                        } else {
+                            carry = combined
                         }
+                    }
+                    if (carry.isNotEmpty()) {
+                        val redacted = redactCredentialValues(carry, secretValues)
+                        synchronized(outputLock) { appendBoundedOutputLocked(redacted) }
                     }
                 }
+            } catch (e: Exception) {
+                readerFailure.compareAndSet(null, e)
             }
         }.apply {
             isDaemon = true
             setUncaughtExceptionHandler { _, e ->
-                if (e is Exception) readerFailure = e
+                if (e is Exception) readerFailure.compareAndSet(null, e)
             }
             start()
         }
@@ -417,7 +456,7 @@ internal class ProcessManager(
                 retireRunningCommand(process, operationId, continuationKey)
                 readerThread.join(1000)
                 val partialOutput = synchronized(outputLock) {
-                    output.toString().takeLast(3000)
+                    snapshotTailLocked(3000)
                 }
                 val suffix = if (partialOutput.isBlank()) {
                     ""
@@ -427,14 +466,16 @@ internal class ProcessManager(
                 throw RuntimeException("Command timed out after ${timeoutSeconds}s.$suffix")
             }
             readerThread.join(1000)
-            readerFailure?.let { throw it }
+            if (readerThread.isAlive) {
+                synchronized(outputLock) { outputTruncated = true }
+                readerThread.interrupt()
+            }
+            readerFailure.get()?.let { throw it }
 
             val exitCode = process.exitValue()
             if (exitCode != 0) {
                 val errorOutput = synchronized(outputLock) {
-                    errorLines.toString().takeLast(3000).ifEmpty {
-                        output.toString().takeLast(3000)
-                    }
+                    snapshotTailLocked(3000)
                 }
                 throw RuntimeException(
                     "Command failed (exit code $exitCode): $errorOutput"
@@ -443,7 +484,7 @@ internal class ProcessManager(
 
             synchronized(outputLock) {
                 if (outputTruncated) {
-                    "$output\n... [output truncated at ${MAX_SYNC_OUTPUT_CHARS / 1024}KB]\n"
+                    "$output\n... [output truncated at $MAX_SYNC_OUTPUT_CHARS chars]\n"
                 } else {
                     output.toString()
                 }

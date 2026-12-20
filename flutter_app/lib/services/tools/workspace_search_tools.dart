@@ -119,10 +119,13 @@ class ListDirTool extends Tool {
 /// Stays available in `AgentMode.plan` where `bash` is disabled.
 class GrepTool extends Tool {
   static const int _maxDepth = 8;
+  static const int _maxDirsVisited = 100;
   static const int _maxFilesScanned = 200;
   static const int _maxFileBytes = 256 * 1024;
   static const int _maxOutputChars = 32 * 1024;
   static const int _maxLineChars = 300;
+  static const int _maxRegexLineChars = 4096;
+  static const int _maxPatternChars = 256;
   static const int _maxDirEntries = 200;
   static const Set<String> _skippedDirs = {
     '.git',
@@ -195,6 +198,9 @@ class GrepTool extends Tool {
     if (pattern.isEmpty) {
       return 'Error: pattern is required.';
     }
+    if (pattern.length > _maxPatternChars) {
+      return 'Error: pattern too long (max $_maxPatternChars chars).';
+    }
     final caseSensitive = input['case_sensitive'] == true;
     final RegExp regex;
     try {
@@ -218,15 +224,18 @@ class GrepTool extends Tool {
     final maxMatches = (rawMax is num ? rawMax.toInt() : 50).clamp(1, 200);
     final matches = <String>[];
     var filesScanned = 0;
+    var unreadableFiles = 0;
+    var dirsVisited = 0;
     var outputChars = 0;
-    var truncated = false;
+    var hasTruncated = false;
+    var stopScanning = false;
 
     Future<void> scanFile(String filePath) async {
-      if (truncated || matches.length >= maxMatches || filesScanned >= _maxFilesScanned) {
-        truncated = true;
+      if (stopScanning || matches.length >= maxMatches || filesScanned >= _maxFilesScanned) {
+        hasTruncated = true;
+        stopScanning = true;
         return;
       }
-      filesScanned++;
       Uint8List? bytes;
       try {
         bytes = await _readBytes(
@@ -235,37 +244,58 @@ class GrepTool extends Tool {
           maxBytes: _maxFileBytes,
         );
       } catch (_) {
+        unreadableFiles++;
         return;
       }
-      if (bytes == null || bytes.isEmpty) return;
+      if (bytes == null) {
+        unreadableFiles++;
+        return;
+      }
+      if (bytes.isEmpty) {
+        filesScanned++;
+        return;
+      }
       // Skip binary files containing NUL bytes.
       for (final b in bytes) {
         if (b == 0) return;
       }
+      filesScanned++;
       final text = utf8.decode(bytes, allowMalformed: true);
-      final lines = text.split('\n');
+      final lines = const LineSplitter().convert(text);
       for (var i = 0; i < lines.length; i++) {
         final line = lines[i];
+        if (line.length > _maxRegexLineChars) {
+          hasTruncated = true;
+          continue;
+        }
         if (!regex.hasMatch(line)) continue;
         final trimmed = line.length > _maxLineChars
             ? '${line.substring(0, _maxLineChars - 3)}...'
             : line;
         final formatted = '$filePath:${i + 1}: $trimmed';
         if (outputChars + formatted.length > _maxOutputChars) {
-          truncated = true;
+          hasTruncated = true;
+          stopScanning = true;
           return;
         }
         matches.add(formatted);
         outputChars += formatted.length + 1;
         if (matches.length >= maxMatches) {
-          truncated = true;
+          hasTruncated = true;
+          stopScanning = true;
           return;
         }
       }
     }
 
     Future<bool> walkDir(String dirPath, int depth) async {
-      if (depth > _maxDepth || truncated) return false;
+      if (stopScanning) return true;
+      if (depth > _maxDepth || dirsVisited >= _maxDirsVisited) {
+        hasTruncated = true;
+        if (dirsVisited >= _maxDirsVisited) stopScanning = true;
+        return true;
+      }
+      dirsVisited++;
       final Map<String, dynamic> raw;
       try {
         raw = await _listDirectory(
@@ -277,10 +307,11 @@ class GrepTool extends Tool {
         return false;
       }
       final listing = WorkspaceFileListing.fromNative(raw);
-      if (listing.truncated) truncated = true;
+      if (listing.truncated) hasTruncated = true;
       for (final entry in listing.entries) {
-        if (truncated || matches.length >= maxMatches || filesScanned >= _maxFilesScanned) {
-          truncated = true;
+        if (stopScanning || matches.length >= maxMatches || filesScanned >= _maxFilesScanned) {
+          hasTruncated = true;
+          stopScanning = true;
           break;
         }
         if (entry.isSymbolicLink) continue;
@@ -300,13 +331,22 @@ class GrepTool extends Tool {
     }
 
     if (matches.isEmpty) {
+      final notes = <String>[
+        if (unreadableFiles > 0) '$unreadableFiles unreadable',
+        if (hasTruncated) 'search truncated',
+      ];
+      final suffix = notes.isEmpty ? '' : ' (${notes.join(', ')})';
       return filesScanned == 0
-          ? 'No readable files found at "$resolved".'
-          : 'No matches found for "$pattern" in "$resolved" ($filesScanned files scanned).';
+          ? 'No readable text files found at "$resolved"$suffix.'
+          : 'No matches found for "$pattern" in "$resolved" ($filesScanned files scanned)$suffix.';
     }
     final buf = StringBuffer(matches.join('\n'));
-    if (truncated) {
-      buf.write('\n... [results truncated]');
+    if (hasTruncated || unreadableFiles > 0) {
+      final notes = <String>[
+        if (hasTruncated) 'results truncated',
+        if (unreadableFiles > 0) '$unreadableFiles unreadable skipped',
+      ];
+      buf.write('\n... [${notes.join(', ')}]');
     }
     return buf.toString();
   }

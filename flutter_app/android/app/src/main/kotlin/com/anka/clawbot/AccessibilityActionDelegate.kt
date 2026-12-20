@@ -24,6 +24,9 @@ internal class AccessibilityActionDelegate(
     private var lastSnapshotMeta: SnapshotMeta? = null
 
     @Volatile
+    private var lastSnapshotSessionKey: String? = null
+
+    @Volatile
     private var lastDeliveredDump: DeliveredDumpBaseline? = null
 
     private val refStabilizer = UiSnapshotRefStabilizer()
@@ -31,6 +34,7 @@ internal class AccessibilityActionDelegate(
     fun reset() {
         lastSnapshot = emptyList()
         lastSnapshotMeta = null
+        lastSnapshotSessionKey = null
         lastDeliveredDump = null
         refStabilizer.reset()
     }
@@ -100,6 +104,7 @@ internal class AccessibilityActionDelegate(
             )
             val primaryWinId = roots.first().windowId
             lastSnapshot = stabilized
+            lastSnapshotSessionKey = sessionKey
             lastSnapshotMeta = SnapshotMeta(
                 packageName = primaryPkg,
                 windowId = primaryWinId,
@@ -424,11 +429,53 @@ internal class AccessibilityActionDelegate(
         return base + effect.toExtraFields()
     }
 
+    private fun parseOptionalPositiveInt(params: Map<String, Any?>, key: String): Pair<Boolean, Int?> {
+        if (!params.containsKey(key) || params[key] == null) return true to null
+        val raw = params[key]
+        val value = when (raw) {
+            is Int -> raw
+            is Long -> if (raw in 1..Int.MAX_VALUE) raw.toInt() else return false to null
+            is Short -> raw.toInt()
+            is Byte -> raw.toInt()
+            else -> return false to null
+        }
+        return if (value > 0) true to value else false to null
+    }
+
+    private fun matchesSnapshotIdentity(
+        live: AccessibilityNodeInfo,
+        target: ClawAccessibilityService.SnapshotNode,
+    ): Boolean {
+        if (!live.isVisibleToUser || !live.isEnabled) return false
+        if (target.resourceId.isNotEmpty() && live.viewIdResourceName.orEmpty() != target.resourceId) {
+            return false
+        }
+        if (target.className.isNotEmpty()) {
+            val liveShort = live.className?.toString()?.substringAfterLast('.').orEmpty()
+            val targetShort = target.className.substringAfterLast('.')
+            if (liveShort != targetShort) return false
+        }
+        return true
+    }
+
     private fun performType(params: Map<String, Any?>): Map<String, Any?> {
         blockedSensitiveResult()?.let { return it }
         val text = params["text"] as? String
             ?: return mapOf("ok" to false, "error" to "Parameter 'text' is required for type.")
-        val nodeId = (params["node_id"] as? Number)?.toInt()
+        val (nodeIdValid, nodeId) = parseOptionalPositiveInt(params, "node_id")
+        if (!nodeIdValid) {
+            return mapOf("ok" to false, "error" to "Parameter 'node_id' must be a positive integer.")
+        }
+        if (nodeId != null) {
+            val callerSession = params["session_id"]?.toString()?.trim().orEmpty()
+            val snapSession = lastSnapshotSessionKey
+            if (callerSession.isNotEmpty() && snapSession != null && callerSession != snapSession) {
+                return mapOf(
+                    "ok" to false,
+                    "error" to "Snapshot belongs to another session. Call dump to refresh before typing.",
+                )
+            }
+        }
         checkSnapshotFreshnessIfTargetingSnapshot(params, usesSnapshot = nodeId != null)?.let { return it }
         val submit = (params["submit"] as? Boolean) ?: false
         val mode = (params["mode"] as? String)?.trim()?.lowercase() ?: "replace"
@@ -452,7 +499,7 @@ internal class AccessibilityActionDelegate(
                     AccessibilityTreeCollector.findLiveNodeByBounds(r, snapshotTarget.bounds, editableOnly = false)
                 } ?: return mapOf(
                     "ok" to false,
-                    "error" to "Node #$nodeId is no longer visible on screen. Call dump to refresh before typing.",
+                    "error" to "Target node #$nodeId no longer matches a visible enabled control on screen. Call dump to refresh before typing.",
                 )
             } else {
                 roots.firstNotNullOfOrNull { r -> r.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
@@ -462,6 +509,12 @@ internal class AccessibilityActionDelegate(
                 return mapOf("ok" to false, "error" to "No editable text field found. Tap the input field first or pass node_id from dump.")
             }
             try {
+                if (snapshotTarget != null && !matchesSnapshotIdentity(node, snapshotTarget)) {
+                    return mapOf(
+                        "ok" to false,
+                        "error" to "Target node #$nodeId no longer matches a visible enabled control on screen. Call dump to refresh before typing.",
+                    )
+                }
                 if (node.isPassword) {
                     return mapOf("ok" to false, "blocked" to true, "error" to "Password fields are protected from automated text entry.")
                 }

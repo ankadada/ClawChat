@@ -776,7 +776,8 @@ class LlmService {
         if (!isRetryable || !budget.canRetryConnect) rethrow;
         caughtError = e;
       }
-      await _retireAttemptBeforeRetry(attemptAbort, attemptWork);
+      final retired = await _retireAttemptBeforeRetry(attemptAbort, attemptWork, logicalDeadline);
+      if (!retired) throw _requestMaxWallClockTimeoutException(logicalDeadline.maxDuration);
       final retryIndex = budget.consumeConnectRetry();
       final delay = _retryPolicy.computeDelay(
         retryIndex: retryIndex,
@@ -802,17 +803,21 @@ class LlmService {
     if (_disposed) throw http.RequestAbortedException();
   }
 
-  Future<void> _retireAttemptBeforeRetry<T>(
-    Completer<void> attemptAbort,
-    Future<T> attemptWork,
-  ) async {
+  Future<bool> _retireAttemptBeforeRetry<T>(Completer<void> attemptAbort, Future<T> attemptWork, _LlmDeadline deadline) async {
     if (!attemptAbort.isCompleted) attemptAbort.complete();
     await attemptAbort.future;
+    final remaining = _remainingRequestWallClock(deadline);
+    if (remaining <= Duration.zero || _disposed) { attemptWork.ignore(); return false; }
+    var settled = false;
     try {
-      await attemptWork;
-    } catch (_) {
-      // The retry classifier already handled this attempt's terminal error.
-    }
+      await Future.any<void>([
+        attemptWork.then<void>((_) => settled = true, onError: (_) => settled = true),
+        _timeoutScheduler.delay(remaining),
+        _abortTrigger.future,
+      ]);
+    } catch (_) {}
+    attemptWork.ignore();
+    return settled && !_disposed && _remainingRequestWallClock(deadline) > Duration.zero;
   }
 
   @visibleForTesting
