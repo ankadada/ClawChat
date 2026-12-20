@@ -595,7 +595,10 @@ class PreferencesService {
     }));
   }
 
-  Future<void> setProfiles(List<ProviderProfile> value) async {
+  Future<void> setProfiles(List<ProviderProfile> value, {bool allowOverwriteCorrupted = false}) async {
+    if (_profilesCorruptedOnLoad && !allowOverwriteCorrupted) {
+      throw StateError('Refusing to overwrite corrupted provider profiles');
+    }
     final prevCorrupted = _profilesCorruptedOnLoad;
     final previousProfiles = _copyProfiles(_cachedProfiles);
     final previousActiveProfileId = _cachedActiveProfileId;

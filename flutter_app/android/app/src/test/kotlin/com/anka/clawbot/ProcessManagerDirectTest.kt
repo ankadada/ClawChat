@@ -427,6 +427,31 @@ class ProcessManagerDirectTest {
         }
     }
 
+    @Test
+    fun syncRedactsRepeatedSecretsAcrossChunkBoundary() {
+        val root = Files.createTempDirectory("boundary-secret").toFile()
+        val longSecret = "S".repeat(32)
+        val shortSecret = "tokenXYZ"
+        val payload = "a".repeat(4053) + "$shortSecret $shortSecret" + "b".repeat(26)
+        val manager = ProcessManager(
+            filesDir = root.absolutePath,
+            nativeLibDir = File(root, "lib").absolutePath,
+            cleanupCoordinator = null,
+            processStarter = { StreamProcess(CountingByteStream(payload.toByteArray(Charsets.UTF_8))) },
+        )
+        try {
+            val output = manager.runInProotSync(
+                "echo secrets",
+                operationId = "secret-boundary-op",
+                skillEnvironment = mapOf("LONG_KEY" to longSecret, "SHORT_KEY" to shortSecret),
+            )
+            assertFalse(output.contains(shortSecret))
+            assertTrue(output.contains("[REDACTED] [REDACTED]"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private class CountingByteStream(data: ByteArray) : InputStream() {
         private val delegate = ByteArrayInputStream(data)
         var bytesRead = 0L

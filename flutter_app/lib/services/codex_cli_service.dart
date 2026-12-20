@@ -1330,46 +1330,26 @@ class CodexCliRunner {
           }
         },
         onDone: () async {
-          final code = await process.exitCode;
-          await stderrSub.cancel();
-          final stderrText = redact(stderrBuf.toString().trim());
-          final stderrPreview = stderrText.length > 900
-              ? '${stderrText.substring(0, 900)}...'
-              : stderrText;
-          NativeBridge.logDiagnostic(
-            'codex_done exit=$code bridgeReqs=${toolBridge?.requestCount ?? -1} '
-            'init=${toolBridge?.initialized ?? false} '
-            'listed=${toolBridge?.toolsListed ?? false} '
-            'calls=${toolBridge?.toolCallCount ?? 0} '
-            'hadTools=${parser.hadToolCalls} '
-            'events=[${eventTrace.join(',')}] '
-            'stderr=${stderrPreview.replaceAll('\n', ' | ')}',
-          );
-          if (!cancelToken.isCancelled && !controller.isClosed) {
-            if (code != 0) {
-              if (parser.lastError == null) {
-                final missing = stderrText.contains('No such file') ||
-                    stderrText.contains('not found') ||
-                    code == 127;
-                final msg = missing
-                    ? '未检测到官方 Codex CLI。请前往「设置 → 模型与 API」点击「一键安装官方 Codex CLI」。'
-                    : (stderrText.isNotEmpty
-                        ? 'Codex CLI 执行失败（退出码 $code）：$stderrText'
-                        : 'Codex CLI 执行失败（退出码 $code）');
+          try {
+            final code = await process.exitCode;
+            await stderrSub.cancel();
+            final stderrText = redact(stderrBuf.toString().trim());
+            final stderrPreview = stderrText.length > 900 ? '${stderrText.substring(0, 900)}...' : stderrText;
+            NativeBridge.logDiagnostic('codex_done exit=$code bridgeReqs=${toolBridge?.requestCount ?? -1} init=${toolBridge?.initialized ?? false} listed=${toolBridge?.toolsListed ?? false} calls=${toolBridge?.toolCallCount ?? 0} hadTools=${parser.hadToolCalls} events=[${eventTrace.join(',')}] stderr=${stderrPreview.replaceAll('\n', ' | ')}');
+            if (!cancelToken.isCancelled && !controller.isClosed) {
+              if (code != 0 && parser.lastError == null) {
+                final missing = stderrText.contains('No such file') || stderrText.contains('not found') || code == 127;
+                final msg = missing ? '未检测到官方 Codex CLI。请前往「设置 → 模型与 API」点击「一键安装官方 Codex CLI」。' : (stderrText.isNotEmpty ? 'Codex CLI 执行失败（退出码 $code）：$stderrText' : 'Codex CLI 执行失败（退出码 $code）');
                 controller.add(AgentError(msg));
+              } else if (code == 0 && parser.lastError == null) {
+                controller.add(AgentComplete(parser.finalText, inputTokens: parser.usage?.inputTokens, outputTokens: parser.usage?.outputTokens, usage: parser.usage, hadToolCalls: parser.hadToolCalls));
               }
-            } else if (parser.lastError == null) {
-              controller.add(AgentComplete(
-                parser.finalText,
-                inputTokens: parser.usage?.inputTokens,
-                outputTokens: parser.usage?.outputTokens,
-                usage: parser.usage,
-                hadToolCalls: parser.hadToolCalls,
-              ));
             }
-          }
-          if (!controller.isClosed) {
-            await controller.close();
+          } catch (e) {
+            if (!cancelToken.isCancelled && !controller.isClosed) controller.add(AgentError('Codex CLI 退出状态异常：${redact(e.toString())}'));
+          } finally {
+            await stderrSub.cancel();
+            if (!controller.isClosed) await controller.close();
           }
         },
       );

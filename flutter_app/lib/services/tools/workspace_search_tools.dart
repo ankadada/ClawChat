@@ -223,6 +223,7 @@ class GrepTool extends Tool {
     final rawMax = input['max_matches'];
     final maxMatches = (rawMax is num ? rawMax.toInt() : 50).clamp(1, 200);
     final matches = <String>[];
+    var filesAttempted = 0;
     var filesScanned = 0;
     var unreadableFiles = 0;
     var dirsVisited = 0;
@@ -231,11 +232,12 @@ class GrepTool extends Tool {
     var stopScanning = false;
 
     Future<void> scanFile(String filePath) async {
-      if (stopScanning || matches.length >= maxMatches || filesScanned >= _maxFilesScanned) {
+      if (stopScanning || matches.length >= maxMatches || filesAttempted >= _maxFilesScanned) {
         hasTruncated = true;
         stopScanning = true;
         return;
       }
+      filesAttempted++;
       Uint8List? bytes;
       try {
         bytes = await _readBytes(
@@ -309,7 +311,7 @@ class GrepTool extends Tool {
       final listing = WorkspaceFileListing.fromNative(raw);
       if (listing.truncated) hasTruncated = true;
       for (final entry in listing.entries) {
-        if (stopScanning || matches.length >= maxMatches || filesScanned >= _maxFilesScanned) {
+        if (stopScanning || matches.length >= maxMatches || filesAttempted >= _maxFilesScanned) {
           hasTruncated = true;
           stopScanning = true;
           break;
@@ -317,7 +319,7 @@ class GrepTool extends Tool {
         if (entry.isSymbolicLink) continue;
         if (entry.isDirectory) {
           if (_skippedDirs.contains(entry.name)) continue;
-          await walkDir(entry.path, depth + 1);
+          if (!await walkDir(entry.path, depth + 1)) hasTruncated = true;
         } else {
           await scanFile(entry.path);
         }

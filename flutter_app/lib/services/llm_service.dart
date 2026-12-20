@@ -809,13 +809,11 @@ class LlmService {
     final remaining = _remainingRequestWallClock(deadline);
     if (remaining <= Duration.zero || _disposed) { attemptWork.ignore(); return false; }
     var settled = false;
+    final timerDone = Completer<void>();
+    final timer = _timeoutScheduler.schedule(remaining, () { if (!timerDone.isCompleted) timerDone.complete(); });
     try {
-      await Future.any<void>([
-        attemptWork.then<void>((_) => settled = true, onError: (_) => settled = true),
-        _timeoutScheduler.delay(remaining),
-        _abortTrigger.future,
-      ]);
-    } catch (_) {}
+      await Future.any<void>([attemptWork.then<void>((_) => settled = true, onError: (_) => settled = true), timerDone.future, _abortTrigger.future]);
+    } finally { timer.cancel(); }
     attemptWork.ignore();
     return settled && !_disposed && _remainingRequestWallClock(deadline) > Duration.zero;
   }

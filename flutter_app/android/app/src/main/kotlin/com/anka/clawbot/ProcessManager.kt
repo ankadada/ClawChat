@@ -362,16 +362,16 @@ internal class ProcessManager(
 
         fun appendBoundedOutputLocked(text: String) {
             if (text.isEmpty()) return
-            val remaining = MAX_SYNC_OUTPUT_CHARS - output.length
-            if (remaining > 0) {
-                var end = minOf(text.length, remaining)
-                if (end < text.length && end > 0 && Character.isHighSurrogate(text[end - 1])) {
-                    end--
+            if (!outputTruncated) {
+                val remaining = MAX_SYNC_OUTPUT_CHARS - output.length
+                if (remaining > 0) {
+                    var end = minOf(text.length, remaining)
+                    if (end < text.length && end > 0 && Character.isHighSurrogate(text[end - 1])) end--
+                    if (end > 0) output.append(text, 0, end)
+                    if (end < text.length) outputTruncated = true
+                } else {
+                    outputTruncated = true
                 }
-                if (end > 0) output.append(text, 0, end)
-                if (end < text.length) outputTruncated = true
-            } else {
-                outputTruncated = true
             }
             val safeTail = if (text.length > MAX_SYNC_ERROR_CHARS) {
                 text.substring(text.length - MAX_SYNC_ERROR_CHARS)
@@ -413,12 +413,21 @@ internal class ProcessManager(
                         if (emitLen > 0) {
                             var safeEmit = emitLen
                             if (overlapLen > 0) {
-                                val searchFrom = maxOf(0, emitLen - overlapLen)
-                                for (secret in secretValues) {
-                                    val idx = combined.indexOf(secret, searchFrom)
-                                    if (idx in 0 until safeEmit && idx + secret.length > safeEmit) safeEmit = idx
-                                }
+                                var changed: Boolean
+                                do {
+                                    changed = false
+                                    for (secret in secretValues) {
+                                        var from = maxOf(0, safeEmit - secret.length + 1)
+                                        while (from < safeEmit) {
+                                            val idx = combined.indexOf(secret, from)
+                                            if (idx < 0 || idx >= safeEmit) break
+                                            if (idx + secret.length > safeEmit) { safeEmit = idx; changed = true; break }
+                                            from = idx + 1
+                                        }
+                                    }
+                                } while (changed && safeEmit > 0)
                             }
+                            if (safeEmit > 0 && Character.isHighSurrogate(combined[safeEmit - 1])) safeEmit--
                             if (safeEmit > 0) {
                                 val redacted = redactCredentialValues(combined.substring(0, safeEmit), secretValues)
                                 synchronized(outputLock) { appendBoundedOutputLocked(redacted) }
@@ -484,6 +493,9 @@ internal class ProcessManager(
 
             synchronized(outputLock) {
                 if (outputTruncated) {
+                    if (output.isNotEmpty() && Character.isHighSurrogate(output[output.length - 1])) {
+                        output.deleteCharAt(output.length - 1)
+                    }
                     "$output\n... [output truncated at $MAX_SYNC_OUTPUT_CHARS chars]\n"
                 } else {
                     output.toString()

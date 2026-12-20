@@ -1073,8 +1073,8 @@ class AgentTaskService : Service() {
         if ((retiredBaseSessions.contains(key.sessionId) || commandOnlySessions.contains(key.sessionId)) && !commandContinuations.hasSession(CommandContinuationOwner.AGENT_BASH, key.sessionId)) {
             retiredBaseSessions.remove(key.sessionId); commandOnlySessions.remove(key.sessionId); removeSessionNotification(key.sessionId)
         }
-        scheduleNextCommandTimeout()
-        if (!commandContinuations.hasPendingRetirement(CommandContinuationOwner.AGENT_BASH) && hasActiveForegroundLeases()) acquireWakeLock()
+        if (commandContinuations.hasPendingRetirement(CommandContinuationOwner.AGENT_BASH)) scheduleCommandDisposalRetry()
+        else { scheduleNextCommandTimeout(); if (hasActiveForegroundLeases()) acquireWakeLock() }
     }
     private fun scheduleNextCommandTimeout() {
         mainHandler.removeCallbacks(expireCommandContinuations)

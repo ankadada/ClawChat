@@ -447,7 +447,9 @@ internal class AccessibilityActionDelegate(
         target: ClawAccessibilityService.SnapshotNode,
     ): Boolean {
         if (!live.isVisibleToUser || !live.isEnabled) return false
-        if (target.resourceId.isNotEmpty() && live.viewIdResourceName.orEmpty() != target.resourceId) {
+        if (target.resourceId.isNotEmpty() &&
+            live.viewIdResourceName?.trim()?.take(80).orEmpty() != target.resourceId
+        ) {
             return false
         }
         if (target.className.isNotEmpty()) {

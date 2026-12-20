@@ -298,7 +298,11 @@ class SessionStorage {
         }
         var validExisting = false;
         if (await file.exists()) {
-          try { ChatSession.fromJson(jsonDecode(await file.readAsString())); validExisting = true; } catch (_) {}
+          try { ChatSession.fromJson(jsonDecode(await file.readAsString())); validExisting = true; }
+          on FormatException {
+            final bak = File('${file.path}.bak');
+            if (await bak.exists()) { remainingIds.add(id); continue; }
+          }
         }
         if (!validExisting) await _atomicWrite(file, jsonEncode(session.toJson()));
         await prefs.remove('clawchat_session_$id');

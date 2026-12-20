@@ -75,7 +75,7 @@ void main() {
         '/root/workspace/lib/main.dart':
             Uint8List.fromList(utf8.encode('void main() {\r\n  // TODO fix\r\n}\r\n')),
         '/root/workspace/bin.dat':
-            Uint8List.fromList([0x74, 0x6f, 0x64, 0x6f, 0x00, 0x42]),
+            Uint8List.fromList(utf8.encode('\x00todo fix')),
       };
       final tool = GrepTool(
         listDirectory: ({required path, allowedRoots, maxEntries = 200}) async {
@@ -113,6 +113,7 @@ void main() {
       expect(out, contains('results truncated'));
       expect(listedPaths, isNot(contains('/root/workspace/.git')));
       expect(readPaths, isNot(contains('/root/workspace/bad.txt')));
+      expect(readPaths, contains('/root/workspace/bin.dat'));
       expect(out, isNot(contains('bin.dat')));
     });
 
