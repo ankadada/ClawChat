@@ -298,13 +298,12 @@ class SessionStorage {
         }
         var validExisting = false;
         if (await file.exists()) {
-          try { ChatSession.fromJson(jsonDecode(await file.readAsString())); validExisting = true; }
-          on FormatException {
-            final bak = File('${file.path}.bak');
-            if (await bak.exists()) { remainingIds.add(id); continue; }
-          }
+          try { ChatSession.fromJson(jsonDecode(await file.readAsString())); validExisting = true; } on FormatException {}
         }
-        if (!validExisting) await _atomicWrite(file, jsonEncode(session.toJson()));
+        if (!validExisting) {
+          if (await File('${file.path}.bak').exists()) { remainingIds.add(id); continue; }
+          await _atomicWrite(file, jsonEncode(session.toJson()));
+        }
         await prefs.remove('clawchat_session_$id');
       } catch (_) {
         remainingIds.add(id); // Keep legacy record on transient I/O or decode error.

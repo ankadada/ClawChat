@@ -1346,9 +1346,11 @@ class CodexCliRunner {
               }
             }
           } catch (e) {
-            if (!cancelToken.isCancelled && !controller.isClosed) controller.add(AgentError('Codex CLI 退出状态异常：${redact(e.toString())}'));
+            if (!cancelToken.isCancelled && !controller.isClosed && parser.lastError == null) {
+              controller.add(AgentError('Codex CLI 退出状态异常：${redact(e.toString())}'));
+            }
           } finally {
-            await stderrSub.cancel();
+            try { await stderrSub.cancel(); } catch (_) {}
             if (!controller.isClosed) await controller.close();
           }
         },

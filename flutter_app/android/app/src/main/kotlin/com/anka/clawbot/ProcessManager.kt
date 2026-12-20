@@ -390,7 +390,8 @@ internal class ProcessManager(
             if (tailChunks.isEmpty()) return ""
             val joined = StringBuilder(tailChars)
             for (c in tailChunks) joined.append(c)
-            return joined.toString().takeLast(maxChars)
+            val tail = joined.toString().takeLast(maxChars)
+            return if (tail.isNotEmpty() && Character.isLowSurrogate(tail[0])) tail.substring(1) else tail
         }
 
         val readerThread = Thread {
@@ -403,38 +404,31 @@ internal class ProcessManager(
                         if (n < 0) break
                         if (n == 0) continue
                         val combined = carry + String(buf, 0, n)
-                        val emitLen = if (overlapLen > 0 && combined.length > overlapLen) {
-                            combined.length - overlapLen
-                        } else if (overlapLen > 0) {
-                            0
+                        if (secretValues.isEmpty()) {
+                            var end = combined.length
+                            if (end > 0 && Character.isHighSurrogate(combined[end - 1])) end--
+                            if (end > 0) synchronized(outputLock) { appendBoundedOutputLocked(combined.substring(0, end)) }
+                            carry = combined.substring(end)
                         } else {
-                            combined.length
-                        }
-                        if (emitLen > 0) {
-                            var safeEmit = emitLen
-                            if (overlapLen > 0) {
-                                var changed: Boolean
-                                do {
-                                    changed = false
-                                    for (secret in secretValues) {
-                                        var from = maxOf(0, safeEmit - secret.length + 1)
-                                        while (from < safeEmit) {
-                                            val idx = combined.indexOf(secret, from)
-                                            if (idx < 0 || idx >= safeEmit) break
-                                            if (idx + secret.length > safeEmit) { safeEmit = idx; changed = true; break }
-                                            from = idx + 1
-                                        }
-                                    }
-                                } while (changed && safeEmit > 0)
+                            var pos = 0
+                            val emitSb = StringBuilder()
+                            while (pos < combined.length) {
+                                val match = secretValues.firstOrNull { combined.startsWith(it, pos) }
+                                if (match != null) {
+                                    emitSb.append("[REDACTED]")
+                                    pos += match.length
+                                    continue
+                                }
+                                if (combined.length - pos <= overlapLen) break
+                                emitSb.append(combined[pos])
+                                pos++
                             }
-                            if (safeEmit > 0 && Character.isHighSurrogate(combined[safeEmit - 1])) safeEmit--
-                            if (safeEmit > 0) {
-                                val redacted = redactCredentialValues(combined.substring(0, safeEmit), secretValues)
-                                synchronized(outputLock) { appendBoundedOutputLocked(redacted) }
+                            if (emitSb.isNotEmpty() && Character.isHighSurrogate(emitSb[emitSb.length - 1])) {
+                                emitSb.deleteCharAt(emitSb.length - 1)
+                                pos--
                             }
-                            carry = combined.substring(safeEmit)
-                        } else {
-                            carry = combined
+                            if (emitSb.isNotEmpty()) synchronized(outputLock) { appendBoundedOutputLocked(emitSb.toString()) }
+                            carry = combined.substring(pos)
                         }
                     }
                     if (carry.isNotEmpty()) {

@@ -452,6 +452,32 @@ class ProcessManagerDirectTest {
         }
     }
 
+    @Test
+    fun syncRedactsSelfOverlappingSecretWithoutUnboundedCarry() {
+        val root = Files.createTempDirectory("self-overlap-secret").toFile()
+        val payload = "a".repeat(ProcessManager.MAX_SYNC_OUTPUT_CHARS + 20_000)
+        val counting = CountingByteStream(payload.toByteArray(Charsets.UTF_8))
+        val manager = ProcessManager(
+            filesDir = root.absolutePath,
+            nativeLibDir = File(root, "lib").absolutePath,
+            cleanupCoordinator = null,
+            processStarter = { StreamProcess(counting) },
+        )
+        try {
+            val output = manager.runInProotSync(
+                "echo aaaa",
+                operationId = "overlap-op",
+                skillEnvironment = mapOf("KEY" to "aa"),
+            )
+            assertTrue(counting.eofReached)
+            assertFalse(output.contains("aa"))
+            assertTrue(output.contains("[REDACTED]"))
+            assertTrue(output.contains("output truncated"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private class CountingByteStream(data: ByteArray) : InputStream() {
         private val delegate = ByteArrayInputStream(data)
         var bytesRead = 0L
