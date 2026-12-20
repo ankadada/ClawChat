@@ -37,6 +37,8 @@ internal class ProcessManager(
         const val FAKE_KERNEL_RELEASE = "6.17.0-PRoot-Distro"
         const val FAKE_KERNEL_VERSION =
             "#1 SMP PREEMPT_DYNAMIC Fri, 10 Oct 2025 00:00:00 +0000"
+        internal const val MAX_SYNC_OUTPUT_CHARS = 512 * 1024
+        private const val MAX_SYNC_ERROR_CHARS = 32 * 1024
         private const val TAG = "ClawChat"
         private val SCOPED_ENVIRONMENT_KEYS = setOf(
             "LARKSUITE_CLI_APP_ID",
@@ -351,6 +353,7 @@ internal class ProcessManager(
         }
         val output = StringBuilder()
         val errorLines = StringBuilder()
+        var outputTruncated = false
         val outputLock = Any()
         var readerFailure: Exception? = null
 
@@ -364,7 +367,17 @@ internal class ProcessManager(
                     }
                     val safeLine = redactCredentialValues(l, secretValues)
                     synchronized(outputLock) {
-                        output.appendLine(safeLine)
+                        val remaining = MAX_SYNC_OUTPUT_CHARS - output.length
+                        if (remaining > 0) {
+                            if (safeLine.length + 1 <= remaining) {
+                                output.appendLine(safeLine)
+                            } else {
+                                output.append(safeLine.take(remaining))
+                                outputTruncated = true
+                            }
+                        } else {
+                            outputTruncated = true
+                        }
                         // Collect error-relevant lines (skip apt download noise)
                         if (!safeLine.startsWith("Get:") && !safeLine.startsWith("Fetched ") &&
                             !safeLine.startsWith("Hit:") && !safeLine.startsWith("Ign:") &&
@@ -377,6 +390,9 @@ internal class ProcessManager(
                             !safeLine.startsWith("After this") &&
                             safeLine.trim().isNotEmpty()) {
                             errorLines.appendLine(safeLine)
+                            if (errorLines.length > MAX_SYNC_ERROR_CHARS) {
+                                errorLines.delete(0, errorLines.length - MAX_SYNC_ERROR_CHARS)
+                            }
                         }
                     }
                 }
@@ -425,7 +441,13 @@ internal class ProcessManager(
                 )
             }
 
-            synchronized(outputLock) { output.toString() }
+            synchronized(outputLock) {
+                if (outputTruncated) {
+                    "$output\n... [output truncated at ${MAX_SYNC_OUTPUT_CHARS / 1024}KB]\n"
+                } else {
+                    output.toString()
+                }
+            }
         } finally {
             if (continuationKey == null && operationId != null) {
                 activeOperations.remove(operationId, process)

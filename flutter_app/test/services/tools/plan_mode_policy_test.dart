@@ -119,7 +119,15 @@ void main() {
 
       expect(
         planNames,
-        containsAll(['read_file', 'web_fetch', 'web_search', 'load_skill', 'todo_write']),
+        containsAll([
+          'read_file',
+          'list_dir',
+          'grep',
+          'web_fetch',
+          'web_search',
+          'load_skill',
+          'todo_write',
+        ]),
       );
     });
 

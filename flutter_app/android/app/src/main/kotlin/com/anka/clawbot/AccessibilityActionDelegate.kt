@@ -436,13 +436,24 @@ internal class AccessibilityActionDelegate(
         val roots = service.resolveTargetApplicationRoots(excludePackage = "")
         if (roots.isEmpty()) return mapOf("ok" to false, "error" to "No active window available.")
         try {
-            val snapshotTarget = nodeId?.let { id -> lastSnapshot.firstOrNull { it.id == id } }
+            val snapshotTarget = if (nodeId != null) {
+                lastSnapshot.firstOrNull { it.id == nodeId }
+                    ?: return mapOf(
+                        "ok" to false,
+                        "error" to "Node #$nodeId not found in latest snapshot. Call dump to refresh before typing.",
+                    )
+            } else {
+                null
+            }
             val node = if (snapshotTarget != null) {
                 roots.firstNotNullOfOrNull { r ->
                     AccessibilityTreeCollector.findLiveNodeByBounds(r, snapshotTarget.bounds, editableOnly = true)
                 } ?: roots.firstNotNullOfOrNull { r ->
                     AccessibilityTreeCollector.findLiveNodeByBounds(r, snapshotTarget.bounds, editableOnly = false)
-                }
+                } ?: return mapOf(
+                    "ok" to false,
+                    "error" to "Node #$nodeId is no longer visible on screen. Call dump to refresh before typing.",
+                )
             } else {
                 roots.firstNotNullOfOrNull { r -> r.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
                     ?: roots.firstNotNullOfOrNull { r -> AccessibilityTreeCollector.findFirstEditableNode(r, depth = 0) }

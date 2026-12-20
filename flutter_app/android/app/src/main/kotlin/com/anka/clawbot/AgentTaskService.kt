@@ -1063,6 +1063,7 @@ class AgentTaskService : Service() {
     }
 
     private fun onCommandKeyRetired(key: CommandOwnerKey) {
+        if (Looper.myLooper() != Looper.getMainLooper()) { mainHandler.post { onCommandKeyRetired(key) }; return }
         if (key.owner != CommandContinuationOwner.AGENT_BASH) return
         cleanupCoordinator?.complete(key)
         if ((retiredBaseSessions.contains(key.sessionId) ||
@@ -1088,6 +1089,7 @@ class AgentTaskService : Service() {
     }
 
     private fun scheduleCommandDisposalRetry() {
+        if (Looper.myLooper() != Looper.getMainLooper()) { mainHandler.post { scheduleCommandDisposalRetry() }; return }
         mainHandler.removeCallbacks(expireCommandContinuations)
         acquireWakeLock(COMMAND_CLEANUP_WAKE_LOCK_MS, scheduleRenewal = false)
         mainHandler.postDelayed(expireCommandContinuations, COMMAND_DISPOSAL_RETRY_MS)

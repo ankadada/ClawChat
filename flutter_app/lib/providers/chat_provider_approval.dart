@@ -300,13 +300,10 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
     if (run == null || run.pendingApprovals.isEmpty) return false;
     final head = run.pendingApproval!;
     if (head.sessionId == sessionId && head.approvalId == approvalId) {
-      final rememberForSession = approved &&
-          !head.request.forcePromptOnce &&
-          _prefs.toolApprovalPolicy != PreferencesService.toolApprovalAlways &&
-          !_neverSessionApproveTools.contains(head.toolName);
+      // Notification approvals always grant only the single targeted call.
       respondToToolApproval(
         approved,
-        allowForSession: rememberForSession,
+        allowForSession: false,
         sessionId: sessionId,
         fromNative: true,
       );
@@ -322,12 +319,6 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
     }
     if (matched == null) return false;
     run.pendingApprovals.remove(matched);
-    if (approved &&
-        !matched.request.forcePromptOnce &&
-        _prefs.toolApprovalPolicy != PreferencesService.toolApprovalAlways &&
-        !_neverSessionApproveTools.contains(matched.toolName)) {
-      run.sessionApprovedTools.add(matched.toolName);
-    }
     if (!matched.completer.isCompleted) {
       matched.completer.complete(approved);
     }

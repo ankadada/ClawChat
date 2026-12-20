@@ -345,7 +345,7 @@ void main() {
     expect(provider.pendingApprovalForSession(otherSession.id), isNull);
   });
 
-  test('notification approval remembers session under auto/session_first but not always', () async {
+  test('notification approval only allows the single targeted call', () async {
     final provider = await buildProvider();
     addTearDown(provider.dispose);
     final sid = provider.currentSessionId!;
@@ -371,19 +371,20 @@ void main() {
     );
     expect(await first, isTrue);
 
-    // Second bash call in same session auto-passes!
-    expect(
-      await provider.requestToolApprovalForTesting(
-        const ToolApprovalRequest(
-          toolName: 'bash',
-          arguments: {'command': 'echo 2'},
-          risk: ToolRisk.dangerous,
-          operationId: 'op-notif-2',
-        ),
-        sessionId: sid,
+    // Second bash call in the same session MUST still require explicit approval.
+    final second = provider.requestToolApprovalForTesting(
+      const ToolApprovalRequest(
+        toolName: 'bash',
+        arguments: {'command': 'echo 2'},
+        risk: ToolRisk.dangerous,
+        operationId: 'op-notif-2',
       ),
-      isTrue,
+      sessionId: sid,
     );
+    await Future<void>.delayed(Duration.zero);
+    expect(provider.pendingApprovalForSession(sid)?.approvalId, 'op-notif-2');
+    provider.respondToToolApproval(false, sessionId: sid);
+    expect(await second, isFalse);
   });
 
   testWidgets('ChatScreen approval banner promotes 本会话允许, supports compound prefix, and switches to 沙盒自动 on 353dp screen', (tester) async {

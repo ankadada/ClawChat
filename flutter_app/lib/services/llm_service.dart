@@ -919,10 +919,13 @@ class LlmService {
 
     void beginTimeout(String message, Duration duration) {
       if (settled || pendingTimeout != null) return;
-      pendingTimeout = TimeoutException(message, duration);
+      final timeout = TimeoutException(message, duration);
+      pendingTimeout = timeout;
+      settled = true;
       cancelTimer();
       cancelLifecycleListener();
-      abortOnTimeout();
+      try { abortOnTimeout(); } catch (_) {}
+      if (!completer.isCompleted) completer.completeError(timeout, StackTrace.current);
     }
 
     Duration remainingWallClock(DateTime now) {
@@ -1712,10 +1715,20 @@ class LlmService {
       }
     }
 
+    bool isAnthropicDoneData(String data) {
+      if (data == '[DONE]') return true;
+      if (!data.contains('message_stop')) return false;
+      try {
+        final decoded = jsonDecode(data);
+        return decoded is Map && decoded['type'] == 'message_stop';
+      } catch (_) {
+        return false;
+      }
+    }
     try {
       await for (final data in _resilientSseDataStream(
         openStream: openStream,
-        isDoneData: (data) => data == '[DONE]',
+        isDoneData: isAnthropicDoneData,
         deadline: deadline,
         retryBudget: retryBudget,
         isInBackground: _isInBackground,
@@ -1723,24 +1736,18 @@ class LlmService {
         if (data is _ResilientSseRetry) {
           final shouldEmitReset = hasEmittedOutput;
           resetAnthropicStreamState();
-          if (shouldEmitReset) {
-            yield const StreamReset();
-          }
+          if (shouldEmitReset) yield const StreamReset();
           continue;
         }
-        if (data is! _ResilientSseData) {
-          continue;
-        }
+        if (data is! _ResilientSseData) continue;
         for (final event in parseAnthropicSseData(data.data)) {
-          if (event is TextDelta ||
-              event is ReasoningDelta ||
-              event is ToolUseStart ||
-              event is ToolInputDelta) {
+          if (event is TextDelta || event is ReasoningDelta || event is ToolUseStart || event is ToolInputDelta) {
             hasEmittedOutput = true;
           }
           yield event;
         }
         if (streamFailed) return;
+        if (receivedMessageStop) break;
       }
     } catch (e) {
       if (e is EncryptedContentError) {

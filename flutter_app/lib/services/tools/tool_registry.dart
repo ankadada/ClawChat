@@ -24,6 +24,7 @@ import 'tool_result_formatter.dart';
 import 'untrusted_data_policy.dart';
 import 'web_fetch_tool.dart';
 import 'web_search_tool.dart';
+import 'workspace_search_tools.dart';
 import 'write_file_tool.dart';
 
 class ToolCancellationSignal {
@@ -167,6 +168,14 @@ class ToolRegistry {
     );
     registry.register(
       ReadFileTool(workspaceRoot: workspaceRoot),
+      risk: ToolRisk.safe,
+    );
+    registry.register(
+      ListDirTool(workspaceRoot: workspaceRoot),
+      risk: ToolRisk.safe,
+    );
+    registry.register(
+      GrepTool(workspaceRoot: workspaceRoot),
       risk: ToolRisk.safe,
     );
     registry.register(

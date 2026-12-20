@@ -354,6 +354,29 @@ class ProcessManagerDirectTest {
         root.deleteRecursively()
     }
 
+    @Test
+    fun syncOutputIsTruncatedAtLimitAndDrainsStream() {
+        val root = Files.createTempDirectory("bounded-output").toFile()
+        val largeLine = "x".repeat(1024)
+        val totalLines = (ProcessManager.MAX_SYNC_OUTPUT_CHARS / largeLine.length) + 20
+        val payload = buildString {
+            repeat(totalLines) { appendLine(largeLine) }
+        }
+        val manager = ProcessManager(
+            filesDir = root.absolutePath,
+            nativeLibDir = File(root, "lib").absolutePath,
+            cleanupCoordinator = null,
+            processStarter = { CompletedProcess(payload) },
+        )
+        try {
+            val output = manager.runInProotSync("cat huge.log", operationId = "bounded-op")
+            assertTrue(output.contains("output truncated"))
+            assertTrue(output.length <= ProcessManager.MAX_SYNC_OUTPUT_CHARS + 128)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private fun withManager(block: (ProcessManager, MutableList<List<String>>) -> Unit) {
         val root = Files.createTempDirectory("direct-proot").toFile()
         val starts = mutableListOf<List<String>>()

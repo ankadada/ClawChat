@@ -1289,6 +1289,8 @@ class CodexCliRunner {
       final parser = CodexJsonlParser();
       final controller = StreamController<AgentEvent>();
       var reportedThreadId = false;
+      var processExited = false;
+      unawaited(process.exitCode.whenComplete(() => processExited = true));
       final eventTrace = <String>[];
 
       final stdoutSub = process.stdout
@@ -1389,15 +1391,11 @@ class CodexCliRunner {
       } finally {
         await stdoutSub.cancel();
         await stderrSub.cancel();
-        if (cancelToken.isCancelled) {
-          try {
-            process.kill(ProcessSignal.sigkill);
-          } catch (_) {}
+        if (cancelToken.isCancelled || !processExited) {
+          try { process.kill(ProcessSignal.sigkill); } catch (_) {}
         }
         cancelToken.detachProcess(process);
-        if (!controller.isClosed) {
-          await controller.close();
-        }
+        if (!controller.isClosed) await controller.close();
       }
     } finally {
       _activeTokens.remove(cancelToken);

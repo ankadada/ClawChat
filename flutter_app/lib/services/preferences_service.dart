@@ -170,6 +170,7 @@ class PreferencesService {
   String? _cachedActiveWorkspaceId;
   String? _cachedActiveProfileId;
   String? _cachedActiveModelGroupId;
+  bool _profilesCorruptedOnLoad = false;
 
   late SharedPreferences _prefs;
   bool _initialized = false;
@@ -279,7 +280,10 @@ class PreferencesService {
     }
   }
 
+  bool get hasCorruptedProfiles => _profilesCorruptedOnLoad;
+
   Future<void> _loadProviderProfiles() async {
+    _profilesCorruptedOnLoad = false;
     final storedProfiles = await _secureStorage.read(key: _keyProviderProfiles);
     if (storedProfiles != null && storedProfiles.isNotEmpty) {
       try {
@@ -287,16 +291,21 @@ class PreferencesService {
         if (decoded is List) {
           _cachedProfiles = decoded
               .whereType<Map>()
-              .map((item) => ProviderProfile.fromJson(
-                    Map<String, dynamic>.from(item),
-                  ))
+              .map((item) => ProviderProfile.fromJson(Map<String, dynamic>.from(item)))
               .toList();
+          if (decoded.isNotEmpty && _cachedProfiles.isEmpty) _profilesCorruptedOnLoad = true;
+        } else {
+          _profilesCorruptedOnLoad = true;
         }
       } catch (e) {
-        debugPrint('Failed to read provider profiles: $e');
+        _profilesCorruptedOnLoad = true;
+        debugPrint('Failed to read provider profiles (preserving raw secret): $e');
       }
     }
-
+    if (_profilesCorruptedOnLoad) {
+      await _ensureAtLeastOneProfile();
+      return;
+    }
     if (_cachedProfiles.isEmpty) {
       await _migrateLegacyProviderProfile();
     } else {
@@ -304,7 +313,6 @@ class PreferencesService {
       await _ensureValidActiveProfile();
       await _deleteLegacyApiConfig();
     }
-
     await _ensureAtLeastOneProfile();
     await _sanitizeCachedProviderFallbacks();
   }
@@ -317,13 +325,8 @@ class PreferencesService {
     final legacyMaxTokens = _prefs.getInt(_keyMaxTokens);
     final legacyThinkingBudget = _prefs.getInt(_keyThinkingBudget);
     final legacyTemperature = _prefs.getDouble(_keyTemperature);
-
-    final hasLegacyConfig = [
-          legacyApiKey,
-          legacyApiFormat,
-          legacyBaseUrl,
-          legacyModel,
-        ].any((value) => value != null && value.isNotEmpty) ||
+    final hasLegacyConfig = [legacyApiKey, legacyApiFormat, legacyBaseUrl, legacyModel]
+            .any((value) => value != null && value.isNotEmpty) ||
         legacyMaxTokens != null ||
         legacyThinkingBudget != null ||
         legacyTemperature != null;
@@ -348,13 +351,9 @@ class PreferencesService {
 
   Future<void> _deleteLegacyApiConfig() async {
     await _secureStorage.delete(key: _keyApiKey);
-    await _prefs.remove(_keyApiKey);
-    await _prefs.remove(_keyApiFormat);
-    await _prefs.remove(_keyBaseUrl);
-    await _prefs.remove(_keyModel);
-    await _prefs.remove(_keyMaxTokens);
-    await _prefs.remove(_keyThinkingBudget);
-    await _prefs.remove(_keyTemperature);
+    for (final k in [_keyApiKey, _keyApiFormat, _keyBaseUrl, _keyModel, _keyMaxTokens, _keyThinkingBudget, _keyTemperature]) {
+      await _prefs.remove(k);
+    }
   }
 
   Future<void> _ensureValidActiveProfile() async {
@@ -370,6 +369,7 @@ class PreferencesService {
     if (_cachedProfiles.isEmpty) {
       _cachedProfiles = [ProviderProfile.defaults()];
       _cachedActiveProfileId = _cachedProfiles.first.id;
+      if (_profilesCorruptedOnLoad) return;
       await _prefs.setString(_keyActiveProfileId, _cachedActiveProfileId!);
       await _persistProfiles();
       return;
@@ -417,12 +417,10 @@ class PreferencesService {
     );
   }
 
-  Future<void> _persistProfilesNow() {
-    return _secureStorage.write(
-      key: _keyProviderProfiles,
-      value: jsonEncode(_cachedProfiles.map((p) => p.toJson()).toList()),
-    );
-  }
+  Future<void> _persistProfilesNow() => _secureStorage.write(
+        key: _keyProviderProfiles,
+        value: jsonEncode(_cachedProfiles.map((p) => p.toJson()).toList()),
+      );
 
   Future<void> _persistProfiles() async {
     try {
@@ -602,7 +600,6 @@ class PreferencesService {
     final previousActiveProfileId = _cachedActiveProfileId;
     final previousModelGroups = _copyModelGroups(_cachedModelGroups);
     final previousActiveModelGroupId = _cachedActiveModelGroupId;
-
     _cachedProfiles = _sanitizeProviderFallbacks(value);
     if (!_cachedProfiles.any((p) => p.id == _cachedActiveProfileId)) {
       _cachedActiveProfileId = _cachedProfiles.first.id;
@@ -616,6 +613,7 @@ class PreferencesService {
 
     try {
       await _persistProfiles();
+      _profilesCorruptedOnLoad = false;
       await _prefs.setString(_keyActiveProfileId, _cachedActiveProfileId!);
       await _persistModelGroups();
       await _persistActiveModelGroupId();

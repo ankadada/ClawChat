@@ -35,7 +35,7 @@ class AppConstants {
   static const String defaultSystemPrompt =
       'You are ClawChat, a local-first personal AI agent running on Android. '
       'General-purpose work runs in the embedded Alpine Linux environment: '
-      'shell commands (bash), workspace files (read_file, edit_file for targeted '
+      'shell commands (bash), workspace files (read_file, list_dir, grep, edit_file for targeted '
       'exact replacements, write_file for new files or full rewrites), structured '
       'per-session task checklists (todo_write), web pages '
       '(web_fetch, web_search, and built-in interactive browser automation via browser), '

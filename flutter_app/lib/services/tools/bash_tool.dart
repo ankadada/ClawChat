@@ -318,8 +318,8 @@ class BashTool extends Tool {
     final cdPrefix = command.trimLeft().startsWith('cd ')
         ? ''
         : (_workingDir == kDefaultWorkspaceRoot
-            ? 'cd $quotedWorkingDir 2>/dev/null; '
-            : 'mkdir -p $quotedWorkingDir 2>/dev/null; cd $quotedWorkingDir 2>/dev/null; ');
+            ? 'cd $quotedWorkingDir && '
+            : 'mkdir -p $quotedWorkingDir && cd $quotedWorkingDir && ');
     // Generic commands remain secret-free. Only explicit scopes
     // (`lark_cli_credentials` or `env_names`) pass configured values via
     // ephemeral process environment variables.

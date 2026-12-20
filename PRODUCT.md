@@ -23,16 +23,17 @@ One-line filter for every feature:
 | Surface | Job | Status |
 | --- | --- | --- |
 | Chat | Drive tools, show diff approvals, Plan/Action mode, cross-engine handoff, sandboxed HTML preview with AI fix, ask for consent, recover interrupted work | current |
-| Alpine / proot | Workspace (`read_file`/`edit_file`/`write_file`/`bash`), packages, `AGENTS.md` rules, `SKILL.md`, isolated-home Codex CLI with in-app diagnostics | current |
+| Alpine / proot | Workspace (`read_file`/`list_dir`/`grep`/`edit_file`/`write_file`/`bash`), packages, `AGENTS.md` rules, `SKILL.md`, isolated-home Codex CLI with in-app diagnostics | current |
 | Built-in Browser | Live interactive WebView (`browser` + `BrowserScreen`) with session-scoped user handoff and background pause | current |
 | Android APIs | Read calendar/SMS/contacts/clipboard; local actions; gated outbound send; opt-in Accessibility UI & floating ball; Live Updates / HyperOS Focus & haptics | current |
 | Terminal & Schedules | First-class view of Alpine Linux + local `AlarmManager` scheduled tasks with serialized UUID history | current |
 
 ## Tool surface
 
-- `edit_file` / `write_file` / `read_file` — workspace-scoped Alpine file tools
-  under `/root/workspace`; `edit_file` performs exact search-and-replace and
-  generates contextual unified diffs in the approval banner.
+- `edit_file` / `write_file` / `read_file` / `list_dir` / `grep` — workspace-scoped Alpine file tools
+  under `/root/workspace`; `list_dir` and `grep` are bounded read-only tools available
+  in Plan mode; `edit_file` performs exact search-and-replace and generates contextual
+  unified diffs in the approval banner.
 - `todo_write` — read-only per-session structured task checklist injected across
   agent iterations; remains available in Plan mode.
 - `phone_read` — `listCalendarEvents`, `listSms`, `getSms`, `listContacts`,
@@ -55,8 +56,10 @@ One-line filter for every feature:
 ## Non-goals
 
 - No mobile IDE: no LSP, repo index, code completion, or IDE chrome.
-- No resident system assistant: no boot-start model run, notification listener,
-  accessibility takeover, or silent outbound send.
+- No resident system assistant: no boot-start model run, no automatic background
+  notification/accessibility takeover, and no silent outbound send. Optional
+  `ClawNotificationListenerService` (in-memory ring buffer only, never persisted)
+  and `ClawAccessibilityService` require explicit user opt-in.
 - No cloud agent with a phone skin: local state stays authoritative; there is no
   mandatory account and no hosted control plane.
 - No required account, cloud backup/sync, remote policy authority, or
@@ -85,7 +88,11 @@ Every manifest permission has a written owner scenario:
 | `READ_CONTACTS` | `phone_read.listContacts`; requested at first use, never written |
 | `READ_SMS` | `phone_read.listSms` / `getSms`; requested at first use. No `RECEIVE_SMS`, no broadcast watcher, no background read |
 | `CALL_PHONE` / `SEND_SMS` | `phone_send`; unused until the matching outbound setting is on **and** the OS permission is granted |
-| `RECEIVE_BOOT_COMPLETED` | **Retained.** The persisted cleanup job (`CommandCleanupCoordinator.kt` `.setPersisted(true)` on `CommandCleanupJobService`) needs it to survive reboot. It must never start a model or tool run. Not paired with `MANAGE_EXTERNAL_STORAGE` |
+| `RECEIVE_BOOT_COMPLETED` | **Retained.** The persisted cleanup job (`CommandCleanupCoordinator.kt` `.setPersisted(true)` on `CommandCleanupJobService`) and `ScheduleBootReceiver` (re-arming local `AlarmManager` schedule alarms after reboot/upgrade/time change) need it. It must never start a model or tool run directly. Not paired with `MANAGE_EXTERNAL_STORAGE` |
+| `SCHEDULE_EXACT_ALARM` | User-configured local scheduled tasks (`ScheduleWakeupScheduler` via `AlarmManager`) |
+| `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS` | Optional user-initiated exemption so long foreground agent runs are not killed by OEM battery managers |
+| `RECORD_AUDIO` | Optional voice input / transcription triggered explicitly by the user |
+| `BIND_NOTIFICATION_LISTENER_SERVICE` (`ClawNotificationListenerService`) | Opt-in in-memory ring buffer (never persisted, excludes sensitive apps) for `phone_read.listNotifications` |
 | `MANAGE_EXTERNAL_STORAGE` | **Retained for now.** This version does not prove that no user-initiated maintenance flow still uses it; removing it without that proof could break a supported flow. It is not a product default and agent bash still does not mount `/storage`; user-picked files go through SAF |
 | `SYSTEM_ALERT_WINDOW` | Optional overlay; never requested during onboarding (I6) |
 | `FOREGROUND_SERVICE_SPECIAL_USE` | User-started agent run only |
