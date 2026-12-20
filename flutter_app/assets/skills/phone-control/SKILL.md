@@ -19,7 +19,7 @@ tools: [phone_read, phone_act, android_ui]
 - **搜索并播放指定歌曲**（如「去网易云播放《晴天》」）：
   1. 先调用 `phone_act(action="playMusic", params={"query": "晴天", "appName": "网易云音乐"})`。
   2. 根据返回的 `mode` 决定是否继续：
-     - `media_play_from_search`：系统协议已直达，直接结束并告知用户，无需调用 `android_ui` 抢屏校验。
+     - `media_play_from_search`：系统协议已发出播放请求，直接结束并告知用户「已发起播放请求」（不宣称已确认起播），无需调用 `android_ui` 抢屏校验。
      - `deep_link`：已直达搜索页。调用 `android_ui(action="wait", duration_ms=1500)` → `dump`（若节点稀疏则用 `screenshot`）→ 点击搜索结果中的目标歌曲开始播放。
      - `launch_fallback`：已拉起 App。调用 `android_ui(action="wait", duration_ms=2000)` 等待冷启动/广告 → 如有「跳过」「关闭」「暂不」弹窗先点击关闭 → 找到搜索栏点击 → `android_ui(action="type", text="晴天", submit=true)` → `wait(1200)` → 点击目标歌曲播放。
 
@@ -33,7 +33,7 @@ tools: [phone_read, phone_act, android_ui]
 
 ### 3. 无障碍 + 视觉识屏闭环规范
 - 若 `browser`、`web_fetch`、`phone_read`/`phone_act` 或 `bash` 已完成任务，不要再调用 `android_ui` 做额外屏幕校验。
-- 若 `launchApp` / `playMusic` 返回 `launchStatus="unconfirmed"` 或页面仍在加载广告，先 `android_ui(action="wait", duration_ms=1500~2000, until_settled=true)` 再 `dump`。
+- 若 `launchApp` / `playMusic`（仅限 `deep_link` / `launch_fallback` 模式；`media_play_from_search` 不适用此条）返回 `launchStatus="unconfirmed"` 或页面仍在加载广告，先 `android_ui(action="wait", duration_ms=1500~2000, until_settled=true)` 再 `dump`。
 - `dump` 返回跨帧稳定的 `node_id`，后续 `dump` 自动返回紧凑增量 `delta` / `unchanged`（如需重看全树可传 `full=true`）。
 - 若 `click(node_id)` 或 `type(node_id)` 返回 `stale_snapshot`（说明界面刚弹出广告、发生弹窗或滚动），**必须重新 `dump` 或 `screenshot`** 再操作，绝不盲点旧编号。
 - 交互动作会自动自适应等待界面稳定并返回 `effect`（`done` / `place_changed` / `no_effect`）与 `treeBlind`；若返回 `no_effect` 检查是否点偏或控件禁用；若返回 `RATE_LIMIT_DETECTED`（如「操作过于频繁 / 次数已用完」），**立即停止重试并告知用户**。

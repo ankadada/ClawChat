@@ -273,7 +273,7 @@ class AgentService {
       memoryEnabled: memoryEnabled,
       configuredEnvVarNames: envVars.keys.toList()..sort(),
       workspaceRoot: workspaceRoot,
-      includeScreenRoutingHint: toolDefinitions.any((d) => d.name == 'android_ui'),
+      includeScreenRoutingHint: _llm.resolvedModelProfile.capabilities.supportsTools && toolDefinitions.any((d) => d.name == 'android_ui'),
     );
 
     var totalInputTokens = 0;
@@ -749,7 +749,7 @@ class AgentService {
   }) async {
     final buf = StringBuffer(basePrompt.trim());
     if (buf.isNotEmpty) buf.write('\n\n${AppConstants.visualFormattingPromptHint}');
-    if (includeScreenRoutingHint) buf.write(buf.isEmpty ? AppConstants.toolRoutingHint : '\n\n${AppConstants.toolRoutingHint}');
+    if (includeScreenRoutingHint && !basePrompt.contains(AppConstants.toolRoutingHint)) buf.write(buf.isEmpty ? AppConstants.toolRoutingHint : '\n\n${AppConstants.toolRoutingHint}');
 
     final normalizedWorkspace = (workspaceRoot ?? '').trim();
     if (normalizedWorkspace.isNotEmpty &&

@@ -1,4 +1,5 @@
 import 'package:clawchat/constants.dart';
+import 'package:clawchat/models/model_capabilities.dart';
 import 'package:clawchat/services/agent_service.dart';
 import 'package:clawchat/services/codex_cli_service.dart';
 import 'package:clawchat/services/llm_service.dart';
@@ -16,12 +17,14 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class _CapturingLlmService extends LlmService {
-  _CapturingLlmService()
-      : super(const LlmConfig(
+  _CapturingLlmService({bool supportsTools = true})
+      : super(LlmConfig(
           format: ApiFormat.anthropic,
           apiKey: 'sk-test',
           model: 'claude-sonnet-4-20250514',
           baseUrl: 'http://127.0.0.1',
+          capabilityOverride:
+              supportsTools ? null : const CapabilityOverride(supportsTools: false),
         ));
 
   final List<String> capturedSystemPrompts = [];
@@ -133,15 +136,18 @@ void main() {
         ..register(_FakeTool('read_file'), risk: ToolRisk.safe)
         ..register(_FakeTool('android_ui', mutating: true), risk: ToolRisk.dangerous);
 
-      for (final (registry, mode) in [
-        (noUiRegistry, AgentMode.action),
-        (withUiRegistry, AgentMode.plan),
+      for (final (registry, mode, enableTools, denied, supportsTools) in [
+        (noUiRegistry, AgentMode.action, true, const <String>{}, true),
+        (withUiRegistry, AgentMode.plan, true, const <String>{}, true),
+        (withUiRegistry, AgentMode.action, false, const <String>{}, true),
+        (withUiRegistry, AgentMode.action, true, const {'android_ui'}, true),
+        (withUiRegistry, AgentMode.action, true, const <String>{}, false),
       ]) {
-        final llm = _CapturingLlmService();
+        final llm = _CapturingLlmService(supportsTools: supportsTools);
         final agent = AgentService(
           llm: llm,
           tools: registry,
-          policy: ToolPolicy(agentMode: mode),
+          policy: ToolPolicy(agentMode: mode, deniedToolNames: denied),
           workspaceRulesLoader: WorkspaceRulesLoader(
             readFile: (_, {allowedRoots = const {'/root/workspace'}}) async => null,
           ),
@@ -151,6 +157,7 @@ void main() {
           messages: const [{'role': 'user', 'content': 'hi'}],
           systemPrompt: 'Base',
           sessionId: 'route-omit',
+          enableTools: enableTools,
           memoryEnabled: false,
         ).toList();
         expect(llm.capturedSystemPrompts.single, isNot(contains(AppConstants.toolRoutingHint)));
