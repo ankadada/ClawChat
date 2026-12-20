@@ -1,5 +1,21 @@
 # Changelog
 
+## v3.10.1 — 轻量加固、Plan 只读搜索与无抢屏优先分流
+
+围绕日常使用稳定性、数据安全与减少无障碍抢屏完成轻量克制加固：
+
+- **核心轻量加固（PR #14 第 1–6 项）**
+  - **配置与迁移安全**：`PreferencesService` 在 Profile JSON 解析异常时保留原密文并默认拒绝覆写（暴露 `hasCorruptedProfiles`）；`SessionStorage` 旧会话迁移改用原子写入、校验主文件或回退使用的 `.bak` 文件与待迁移会话 ID 一致并始终刷新索引。
+  - **LLM 超时与流终止**：`LlmService` 超时触发即刻完结、`retry` 清理改用可取消调度器，Anthropic 收到 `message_stop` 立即结束流循环防止重复计费。
+  - **PRoot 输出与流式脱敏**：`ProcessManager.kt` 改为分块读取排空至 EOF，每次最多读取 4096 个字符（512K 字符输出上限、代理对安全、32K 字符滚动尾诊断），统一分块与 EOF 左到右最长优先流式密钥脱敏；`WorkspaceGitService` 识别截断标记避免误判。
+  - **无障碍输入防串框**：`AccessibilityActionDelegate.kt` 与 `android_ui` 严格解析 `node_id`、校验 `session_id` 及目标节点可见/可用/`className`/`resourceId` 一致性，失效时 fail-closed 提示重新 `dump`。
+  - **后台稳定性与审批收敛**：`AgentTaskService.kt` 为 `instance` 加 `@Volatile`，清理协调完成后，将通知更新、会话状态维护、超时调度及唤醒锁管理等操作切回主线程；通知栏审批仅放行当前单次 `approvalId`。
+  - **确定性缺陷修复**：`bash_tool.dart` 初始化目录加 `|| exit 1`；`codex_cli_service.dart` 订阅提前取消强杀子进程并完善内外层 `finally`；`codex_tool_bridge.dart` 识别 `metadata['isError'] == true`；`provider_message_transform.dart` 单次遍历拆分混排 `tool_result` 块避免丢块。
+- **Plan 模式只读搜索与文档同步（PR #14 第 7 项）**
+  - 新增 `list_dir` / `grep` 只读工作区工具（`isMutating = false`，带路径穿越防御与多项扫描/输出上限），并同步更新 `PRODUCT.md` 与 `ARCHITECTURE.md`。
+- **无抢屏优先分流**
+  - 新增共享 `AppConstants.toolRoutingHint`（仅在支持工具且暴露 `android_ui` 时按需注入一次）并同步工具描述与 `phone-control/SKILL.md`：优先走不抢屏的 `web_search`/`web_fetch`、`browser`、`phone_read` 与 Alpine shell，其次为协议直达 `phone_act`，仅在必须操控第三方原生 App 界面时才动用 `android_ui`；明确豁免 `media_play_from_search` 的 `launchStatus="unconfirmed"` 校验。
+
 ## v3.10.0 — 执行可靠性加固、后台性能与网络体验、原生灵动实况交互及多引擎/HTML 工作流升级
 
 围绕核心执行可靠性、移动网络与后台长任务韧性、Android 16 实况通知/触感原生质感、以及多引擎协同与沙盒 HTML 预览完成全面升级：
