@@ -61,6 +61,8 @@ class CodexToolBridge {
   static const Set<String> defaultExcludedTools = {
     'bash',
     'read_file',
+    'list_dir',
+    'grep',
     'write_file',
     'edit_file',
   };
@@ -568,7 +570,8 @@ class CodexToolBridge {
           source: resultSourceForTool(name),
         );
       }
-      final isError = payload.metadata['status'] == 'error' ||
+      final isError = payload.metadata['isError'] == true ||
+          payload.metadata['status'] == 'error' ||
           text.startsWith('Error:');
       await _emitAttempt(
         opId: opId,

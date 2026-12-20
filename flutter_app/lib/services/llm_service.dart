@@ -776,7 +776,8 @@ class LlmService {
         if (!isRetryable || !budget.canRetryConnect) rethrow;
         caughtError = e;
       }
-      await _retireAttemptBeforeRetry(attemptAbort, attemptWork);
+      final retired = await _retireAttemptBeforeRetry(attemptAbort, attemptWork, logicalDeadline);
+      if (!retired) throw _requestMaxWallClockTimeoutException(logicalDeadline.maxDuration);
       final retryIndex = budget.consumeConnectRetry();
       final delay = _retryPolicy.computeDelay(
         retryIndex: retryIndex,
@@ -802,17 +803,19 @@ class LlmService {
     if (_disposed) throw http.RequestAbortedException();
   }
 
-  Future<void> _retireAttemptBeforeRetry<T>(
-    Completer<void> attemptAbort,
-    Future<T> attemptWork,
-  ) async {
+  Future<bool> _retireAttemptBeforeRetry<T>(Completer<void> attemptAbort, Future<T> attemptWork, _LlmDeadline deadline) async {
     if (!attemptAbort.isCompleted) attemptAbort.complete();
     await attemptAbort.future;
+    final remaining = _remainingRequestWallClock(deadline);
+    if (remaining <= Duration.zero || _disposed) { attemptWork.ignore(); return false; }
+    var settled = false;
+    final timerDone = Completer<void>();
+    final timer = _timeoutScheduler.schedule(remaining, () { if (!timerDone.isCompleted) timerDone.complete(); });
     try {
-      await attemptWork;
-    } catch (_) {
-      // The retry classifier already handled this attempt's terminal error.
-    }
+      await Future.any<void>([attemptWork.then<void>((_) => settled = true, onError: (_) => settled = true), timerDone.future, _abortTrigger.future]);
+    } finally { timer.cancel(); }
+    attemptWork.ignore();
+    return settled && !_disposed && _remainingRequestWallClock(deadline) > Duration.zero;
   }
 
   @visibleForTesting
@@ -919,10 +922,13 @@ class LlmService {
 
     void beginTimeout(String message, Duration duration) {
       if (settled || pendingTimeout != null) return;
-      pendingTimeout = TimeoutException(message, duration);
+      final timeout = TimeoutException(message, duration);
+      pendingTimeout = timeout;
+      settled = true;
       cancelTimer();
       cancelLifecycleListener();
-      abortOnTimeout();
+      try { abortOnTimeout(); } catch (_) {}
+      if (!completer.isCompleted) completer.completeError(timeout, StackTrace.current);
     }
 
     Duration remainingWallClock(DateTime now) {
@@ -1712,10 +1718,20 @@ class LlmService {
       }
     }
 
+    bool isAnthropicDoneData(String data) {
+      if (data == '[DONE]') return true;
+      if (!data.contains('message_stop')) return false;
+      try {
+        final decoded = jsonDecode(data);
+        return decoded is Map && decoded['type'] == 'message_stop';
+      } catch (_) {
+        return false;
+      }
+    }
     try {
       await for (final data in _resilientSseDataStream(
         openStream: openStream,
-        isDoneData: (data) => data == '[DONE]',
+        isDoneData: isAnthropicDoneData,
         deadline: deadline,
         retryBudget: retryBudget,
         isInBackground: _isInBackground,
@@ -1723,24 +1739,18 @@ class LlmService {
         if (data is _ResilientSseRetry) {
           final shouldEmitReset = hasEmittedOutput;
           resetAnthropicStreamState();
-          if (shouldEmitReset) {
-            yield const StreamReset();
-          }
+          if (shouldEmitReset) yield const StreamReset();
           continue;
         }
-        if (data is! _ResilientSseData) {
-          continue;
-        }
+        if (data is! _ResilientSseData) continue;
         for (final event in parseAnthropicSseData(data.data)) {
-          if (event is TextDelta ||
-              event is ReasoningDelta ||
-              event is ToolUseStart ||
-              event is ToolInputDelta) {
+          if (event is TextDelta || event is ReasoningDelta || event is ToolUseStart || event is ToolInputDelta) {
             hasEmittedOutput = true;
           }
           yield event;
         }
         if (streamFailed) return;
+        if (receivedMessageStop) break;
       }
     } catch (e) {
       if (e is EncryptedContentError) {

@@ -944,109 +944,60 @@ class ProviderMessageTransform {
     }
 
     if (content is List) {
-      final firstItem = content.isNotEmpty ? content[0] : null;
-      if (firstItem is Map && firstItem['type'] == 'tool_result') {
-        return content
-            .where((item) => item is Map && item['type'] == 'tool_result')
-            .map<Map<String, dynamic>>((item) {
-          final rawContent =
-              item['for_llm'] ?? item['content'] ?? item['output'];
-          final images = supportsImages
-              ? _toolResultImageBlocks(rawContent)
-                  .map(_anthropicImageBlockToOpenAI)
-                  .whereType<Map<String, dynamic>>()
-                  .toList(growable: false)
-              : const <Map<String, dynamic>>[];
-          return {
-            'role': 'tool',
-            'tool_call_id': item['tool_use_id'],
-            'content': images.isEmpty
-                ? _stringContent(rawContent)
-                : <Map<String, dynamic>>[
-                    {'type': 'text', 'text': _toolResultText(rawContent)},
-                    ...images,
-                  ],
-          };
-        }).toList();
-      }
-
+      final toolResultMessages = <Map<String, dynamic>>[];
       final textParts = <String>[];
-      final reasoningParts = <String>[
-        if (reasoningContent?.isNotEmpty == true) reasoningContent!,
-      ];
+      final reasoningParts = <String>[if (reasoningContent?.isNotEmpty == true) reasoningContent!];
       final contentParts = <Map<String, dynamic>>[];
       final toolCalls = <Map<String, dynamic>>[];
       var hasImage = false;
       for (final block in content) {
-        if (block is Map) {
-          if (block['type'] == 'text') {
-            final text = block['text'] as String? ?? '';
-            textParts.add(text);
-            contentParts.add({'type': 'text', 'text': text});
-            final blockReasoning = block['reasoning_content'] as String?;
-            if (role == 'assistant' &&
-                blockReasoning != null &&
-                blockReasoning.isNotEmpty) {
-              reasoningParts.add(blockReasoning);
-            }
-          } else if (block['type'] == 'image') {
-            final imageContent = _convertImageBlockToOpenAI(block);
-            if (imageContent != null) {
-              hasImage = true;
-              contentParts.add(imageContent);
-            }
-          } else if (block['type'] == 'image_url') {
-            final imageUrl = block['image_url'];
-            if (imageUrl is Map && imageUrl['url'] is String) {
-              hasImage = true;
-              contentParts.add({
-                'type': 'image_url',
-                'image_url': {'url': imageUrl['url'] as String},
-              });
-            }
-          } else if (block['type'] == 'tool_use') {
-            toolCalls.add({
-              'id': block['id'],
-              'type': 'function',
-              'function': {
-                'name': block['name'],
-                'arguments': jsonEncode(block['input']),
-              },
-            });
+        if (block is! Map) continue;
+        final type = block['type'];
+        if (type == 'tool_result') {
+          final rawContent = block['for_llm'] ?? block['content'] ?? block['output'];
+          final images = supportsImages
+              ? _toolResultImageBlocks(rawContent).map(_anthropicImageBlockToOpenAI).whereType<Map<String, dynamic>>().toList(growable: false)
+              : const <Map<String, dynamic>>[];
+          toolResultMessages.add({
+            'role': 'tool',
+            'tool_call_id': block['tool_use_id'],
+            'content': images.isEmpty ? _stringContent(rawContent) : <Map<String, dynamic>>[{'type': 'text', 'text': _toolResultText(rawContent)}, ...images],
+          });
+        } else if (type == 'text') {
+          final text = block['text'] as String? ?? '';
+          textParts.add(text);
+          contentParts.add({'type': 'text', 'text': text});
+          final blockReasoning = block['reasoning_content'] as String?;
+          if (role == 'assistant' && blockReasoning != null && blockReasoning.isNotEmpty) reasoningParts.add(blockReasoning);
+        } else if (type == 'image') {
+          final imageContent = _convertImageBlockToOpenAI(block);
+          if (imageContent != null) { hasImage = true; contentParts.add(imageContent); }
+        } else if (type == 'image_url') {
+          final imageUrl = block['image_url'];
+          if (imageUrl is Map && imageUrl['url'] is String) {
+            hasImage = true;
+            contentParts.add({'type': 'image_url', 'image_url': {'url': imageUrl['url'] as String}});
           }
+        } else if (type == 'tool_use') {
+          toolCalls.add({'id': block['id'], 'type': 'function', 'function': {'name': block['name'], 'arguments': jsonEncode(block['input'])}});
         }
       }
-      if (hasImage && toolCalls.isEmpty) {
-        final result = <String, dynamic>{
-          'role': role,
-          'content': contentParts,
-        };
-        final combinedReasoning = reasoningParts.join('\n');
-        if (role == 'assistant' && supportsReasoningContent) {
-          result['reasoning_content'] =
-              combinedReasoning.isNotEmpty ? combinedReasoning : '';
-        }
-        if (topLevelToolCalls != null) {
-          result['tool_calls'] =
-              topLevelToolCalls.map(_normalizeOpenAIToolCall).toList();
-        }
-        return [result];
+      if (toolResultMessages.isNotEmpty && contentParts.isEmpty && toolCalls.isEmpty) {
+        return toolResultMessages;
       }
       final result = <String, dynamic>{
         'role': role,
-        'content': textParts.join('\n'),
+        'content': (hasImage && toolCalls.isEmpty) ? contentParts : textParts.join('\n'),
       };
       final combinedReasoning = reasoningParts.join('\n');
       if (role == 'assistant' && supportsReasoningContent) {
-        result['reasoning_content'] =
-            combinedReasoning.isNotEmpty ? combinedReasoning : '';
+        result['reasoning_content'] = combinedReasoning.isNotEmpty ? combinedReasoning : '';
       }
       if (toolCalls.isNotEmpty) result['tool_calls'] = toolCalls;
       if (toolCalls.isEmpty && topLevelToolCalls != null) {
-        result['tool_calls'] =
-            topLevelToolCalls.map(_normalizeOpenAIToolCall).toList();
+        result['tool_calls'] = topLevelToolCalls.map(_normalizeOpenAIToolCall).toList();
       }
-      return [result];
+      return [...toolResultMessages, result];
     }
 
     return [

@@ -61,8 +61,11 @@ class AndroidUiTool extends Tool {
 
   @override
   String get description =>
-      'Inspect and interact with the current Android screen via the user-enabled '
-      'Accessibility Service. Workflow: dump -> inspect stable numbered UI nodes -> '
+      'Controls the user\'s physical Android screen via the user-enabled '
+      'Accessibility Service (last resort — prefer web_search/web_fetch, '
+      'browser, phone_read/phone_act, or bash whenever possible; use only '
+      'when interacting with a third-party native app UI is truly required). '
+      'Workflow: dump -> inspect stable numbered UI nodes -> '
       'click/type/scroll/swipe/wait/global -> dump again to verify. '
       'node_id values remain stable across scrolls/updates in the same app, and '
       'follow-up dumps automatically return compact incremental deltas (pass '
@@ -220,7 +223,7 @@ class AndroidUiTool extends Tool {
     // Security invariant: strip any LLM-supplied irreversible bypass flag.
     final sanitized = Map<String, dynamic>.from(input)
       ..remove('confirmed_irreversible');
-    if ((action == 'dump' || action == 'screenshot') &&
+    if ((action == 'dump' || action == 'screenshot' || action == 'type') &&
         sessionId != null &&
         sessionId.isNotEmpty) {
       sanitized['session_id'] = sessionId;

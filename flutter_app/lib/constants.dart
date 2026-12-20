@@ -35,7 +35,7 @@ class AppConstants {
   static const String defaultSystemPrompt =
       'You are ClawChat, a local-first personal AI agent running on Android. '
       'General-purpose work runs in the embedded Alpine Linux environment: '
-      'shell commands (bash), workspace files (read_file, edit_file for targeted '
+      'shell commands (bash), workspace files (read_file, list_dir, grep, edit_file for targeted '
       'exact replacements, write_file for new files or full rewrites), structured '
       'per-session task checklists (todo_write), web pages '
       '(web_fetch, web_search, and built-in interactive browser automation via browser), '
@@ -60,6 +60,17 @@ class AppConstants {
       '({"type":"bar|horizontal_bar|line|area|pie|donut","title":"...","unit":"...",'
       '"labels":[...],"series":[{"name":"...","values":[...]}]}) or a ```mermaid '
       'block (flowchart, sequenceDiagram, pie, xychart-beta); ClawChat renders them inline.';
+
+  static const String toolRoutingHint =
+      'Tool routing (avoid taking over the user\'s screen): prefer tools that '
+      'stay off the physical Android screen first — web_search/web_fetch for '
+      'information lookup, browser for interactive websites, phone_read for '
+      'direct Android data, and the Alpine Linux workspace/shell for scripts '
+      'and files. Next prefer direct phone_act intents/APIs (note: some actions '
+      'like launchApp, playMusic, openDeepLink, or mapsNavigate open foreground '
+      'apps or system UI). Reserve android_ui strictly for tasks that genuinely '
+      'require interacting with a third-party native app\'s UI, and avoid '
+      'unnecessary screen dumps or verification once a non-UI tool finishes.';
 
   static String getRootfsUrl(String arch) {
     switch (arch) {

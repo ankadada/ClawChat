@@ -184,6 +184,14 @@ $diffCmd | head -c ${maxDiffChars + 256}
     String? selectedFile,
   }) {
     final normalized = raw.replaceAll('\r\n', '\n');
+    if (!normalized.contains(_diffMarker) &&
+        normalized.contains('... [output truncated at ')) {
+      return WorkspaceGitSnapshot(
+        isRepo: false,
+        selectedFile: selectedFile,
+        error: '仓库状态输出过大，已截断',
+      );
+    }
     if (normalized.contains(_notRepoMarker) ||
         !normalized.contains(_branchMarker)) {
       return WorkspaceGitSnapshot(isRepo: false, selectedFile: selectedFile);

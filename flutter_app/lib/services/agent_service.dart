@@ -260,14 +260,6 @@ class AgentService {
     await seedRunTaint(runTaintSet, historyMessages);
 
     final workingMessages = List<Map<String, dynamic>>.from(messages);
-    final fullSystemPrompt = await _composeSystemPrompt(
-      basePrompt: systemPrompt ?? '',
-      sessionId: sessionId,
-      memoryEnabled: memoryEnabled,
-      configuredEnvVarNames: envVars.keys.toList()..sort(),
-      workspaceRoot: workspaceRoot,
-    );
-
     final toolDefinitions = enableTools
         ? _tools.getToolDefinitions(
             sessionId: sessionId,
@@ -275,6 +267,14 @@ class AgentService {
             excludedToolNames: _policy.deniedToolNames,
           )
         : const <ToolDefinition>[];
+    final fullSystemPrompt = await _composeSystemPrompt(
+      basePrompt: systemPrompt ?? '',
+      sessionId: sessionId,
+      memoryEnabled: memoryEnabled,
+      configuredEnvVarNames: envVars.keys.toList()..sort(),
+      workspaceRoot: workspaceRoot,
+      includeScreenRoutingHint: _llm.resolvedModelProfile.capabilities.supportsTools && toolDefinitions.any((d) => d.name == 'android_ui'),
+    );
 
     var totalInputTokens = 0;
     var totalOutputTokens = 0;
@@ -745,11 +745,11 @@ class AgentService {
     required bool memoryEnabled,
     List<String> configuredEnvVarNames = const [],
     String? workspaceRoot,
+    bool includeScreenRoutingHint = false,
   }) async {
     final buf = StringBuffer(basePrompt.trim());
-    if (buf.isNotEmpty) {
-      buf.write('\n\n${AppConstants.visualFormattingPromptHint}');
-    }
+    if (buf.isNotEmpty) buf.write('\n\n${AppConstants.visualFormattingPromptHint}');
+    if (includeScreenRoutingHint && !basePrompt.contains(AppConstants.toolRoutingHint)) buf.write(buf.isEmpty ? AppConstants.toolRoutingHint : '\n\n${AppConstants.toolRoutingHint}');
 
     final normalizedWorkspace = (workspaceRoot ?? '').trim();
     if (normalizedWorkspace.isNotEmpty &&

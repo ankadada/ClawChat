@@ -77,6 +77,7 @@ class AgentTaskService : Service() {
         var isRunning = false
             private set
 
+        @Volatile
         private var instance: AgentTaskService? = null
         private val commandContinuations get() = NativeCommandContinuationOwner.registry
         @Volatile
@@ -1065,29 +1066,25 @@ class AgentTaskService : Service() {
     private fun onCommandKeyRetired(key: CommandOwnerKey) {
         if (key.owner != CommandContinuationOwner.AGENT_BASH) return
         cleanupCoordinator?.complete(key)
-        if ((retiredBaseSessions.contains(key.sessionId) ||
-                commandOnlySessions.contains(key.sessionId)) &&
-            !commandContinuations.hasSession(CommandContinuationOwner.AGENT_BASH, key.sessionId)) {
-            retiredBaseSessions.remove(key.sessionId)
-            commandOnlySessions.remove(key.sessionId)
-            removeSessionNotification(key.sessionId)
-        }
-        scheduleNextCommandTimeout()
+        if (Looper.myLooper() != Looper.getMainLooper()) { mainHandler.post { if (instance === this) applyCommandKeyRetired(key) }; return }
+        applyCommandKeyRetired(key)
     }
-
+    private fun applyCommandKeyRetired(key: CommandOwnerKey) {
+        if ((retiredBaseSessions.contains(key.sessionId) || commandOnlySessions.contains(key.sessionId)) && !commandContinuations.hasSession(CommandContinuationOwner.AGENT_BASH, key.sessionId)) {
+            retiredBaseSessions.remove(key.sessionId); commandOnlySessions.remove(key.sessionId); removeSessionNotification(key.sessionId)
+        }
+        if (commandContinuations.hasPendingRetirement(CommandContinuationOwner.AGENT_BASH)) scheduleCommandDisposalRetry()
+        else { scheduleNextCommandTimeout(); if (hasActiveForegroundLeases()) acquireWakeLock() }
+    }
     private fun scheduleNextCommandTimeout() {
         mainHandler.removeCallbacks(expireCommandContinuations)
-        val deadline = commandContinuations.nextDeadlineEpochMs(
-            CommandContinuationOwner.AGENT_BASH
-        ) ?: return
-        mainHandler.postDelayed(
-            expireCommandContinuations,
-            if (deadline <= System.currentTimeMillis()) COMMAND_DISPOSAL_RETRY_MS
-            else deadline - System.currentTimeMillis(),
-        )
+        val deadline = commandContinuations.nextDeadlineEpochMs(CommandContinuationOwner.AGENT_BASH) ?: return
+        mainHandler.postDelayed(expireCommandContinuations, if (deadline <= System.currentTimeMillis()) COMMAND_DISPOSAL_RETRY_MS else deadline - System.currentTimeMillis())
     }
 
     private fun scheduleCommandDisposalRetry() {
+        if (Looper.myLooper() != Looper.getMainLooper()) { mainHandler.post { if (instance === this) scheduleCommandDisposalRetry() }; return }
+        if (!commandContinuations.hasPendingRetirement(CommandContinuationOwner.AGENT_BASH)) return
         mainHandler.removeCallbacks(expireCommandContinuations)
         acquireWakeLock(COMMAND_CLEANUP_WAKE_LOCK_MS, scheduleRenewal = false)
         mainHandler.postDelayed(expireCommandContinuations, COMMAND_DISPOSAL_RETRY_MS)

@@ -285,21 +285,29 @@ class SessionStorage {
     final ids = prefs.getStringList('clawchat_session_ids');
     if (ids == null || ids.isEmpty) return;
 
+    final remainingIds = <String>[];
     for (final id in ids) {
       final json = prefs.getString('clawchat_session_$id');
       if (json == null) continue;
       try {
         final session = ChatSession.fromJson(jsonDecode(json));
         final file = await _sessionFile(session.id);
-        if (file != null && !await file.exists()) {
-          await file.writeAsString(jsonEncode(session.toJson()));
+        if (file == null) { remainingIds.add(id); continue; }
+        ChatSession? existingSession;
+        if (await file.exists()) { try { final p = ChatSession.fromJson(jsonDecode(await file.readAsString())); if (p.id == session.id) existingSession = p; } on FormatException {} }
+        var written = existingSession ?? session;
+        if (existingSession == null) {
+          String? restoredRaw; final bak = File('${file.path}.bak');
+          if (await bak.exists()) { final rawBak = await bak.readAsString(); try { final p = ChatSession.fromJson(jsonDecode(rawBak)); if (p.id == session.id) { written = p; restoredRaw = rawBak; } } on FormatException {} }
+          await _atomicWrite(file, restoredRaw ?? jsonEncode(session.toJson()));
         }
-      } catch (_) {
-        // Skip malformed legacy sessions
-      }
-      await prefs.remove('clawchat_session_$id');
+        _indexStore.invalidateCommitted(written.id);
+        await _indexStore.upsertSession(_sessionsDir!, written, contentHash: SessionIndexStore.computeContentFingerprint(written));
+        await prefs.remove('clawchat_session_$id');
+      } catch (_) { remainingIds.add(id); }
     }
-    await prefs.remove('clawchat_session_ids');
+    if (remainingIds.isEmpty) { await prefs.remove('clawchat_session_ids'); }
+    else { await prefs.setStringList('clawchat_session_ids', remainingIds); }
   }
 
   Future<List<String>> getSessionIds() async {
