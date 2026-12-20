@@ -1371,8 +1371,8 @@ class CodexCliRunner {
           yield evt;
         }
       } finally {
-        await stdoutSub.cancel();
-        await stderrSub.cancel();
+        try { await stdoutSub.cancel(); } catch (_) {}
+        try { await stderrSub.cancel(); } catch (_) {}
         if (cancelToken.isCancelled || !processExited) {
           try { process.kill(ProcessSignal.sigkill); } catch (_) {}
         }

@@ -413,13 +413,15 @@ internal class ProcessManager(
                             var pos = 0
                             val emitSb = StringBuilder()
                             while (pos < combined.length) {
+                                // Keep at least overlapLen trailing chars (so longer shared-prefix
+                                // secrets cannot match early before the rest of the secret arrives).
+                                if (combined.length - pos <= overlapLen) break
                                 val match = secretValues.firstOrNull { combined.startsWith(it, pos) }
                                 if (match != null) {
                                     emitSb.append("[REDACTED]")
                                     pos += match.length
                                     continue
                                 }
-                                if (combined.length - pos <= overlapLen) break
                                 emitSb.append(combined[pos])
                                 pos++
                             }

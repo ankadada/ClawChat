@@ -292,22 +292,19 @@ class SessionStorage {
       try {
         final session = ChatSession.fromJson(jsonDecode(json));
         final file = await _sessionFile(session.id);
-        if (file == null) {
-          remainingIds.add(id);
-          continue;
-        }
+        if (file == null) { remainingIds.add(id); continue; }
         var validExisting = false;
         if (await file.exists()) {
           try { ChatSession.fromJson(jsonDecode(await file.readAsString())); validExisting = true; } on FormatException {}
         }
         if (!validExisting) {
-          if (await File('${file.path}.bak').exists()) { remainingIds.add(id); continue; }
-          await _atomicWrite(file, jsonEncode(session.toJson()));
+          String? restored;
+          final bak = File('${file.path}.bak');
+          if (await bak.exists()) { final rawBak = await bak.readAsString(); try { ChatSession.fromJson(jsonDecode(rawBak)); restored = rawBak; } on FormatException {} }
+          await _atomicWrite(file, restored ?? jsonEncode(session.toJson()));
         }
         await prefs.remove('clawchat_session_$id');
-      } catch (_) {
-        remainingIds.add(id); // Keep legacy record on transient I/O or decode error.
-      }
+      } catch (_) { remainingIds.add(id); }
     }
     if (remainingIds.isEmpty) { await prefs.remove('clawchat_session_ids'); }
     else { await prefs.setStringList('clawchat_session_ids', remainingIds); }

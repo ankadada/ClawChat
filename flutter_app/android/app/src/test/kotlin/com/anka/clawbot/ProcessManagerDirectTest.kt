@@ -478,6 +478,31 @@ class ProcessManagerDirectTest {
         }
     }
 
+    @Test
+    fun syncRedactsLongerSharedPrefixSecretAcrossChunkBoundary() {
+        val root = Files.createTempDirectory("shared-prefix-secret").toFile()
+        val payload = "a".repeat(4091) + "tokenPRIVATE" + "b".repeat(16)
+        val counting = CountingByteStream(payload.toByteArray(Charsets.UTF_8))
+        val manager = ProcessManager(
+            filesDir = root.absolutePath,
+            nativeLibDir = File(root, "lib").absolutePath,
+            cleanupCoordinator = null,
+            processStarter = { StreamProcess(counting) },
+        )
+        try {
+            val output = manager.runInProotSync(
+                "echo pref",
+                operationId = "shared-prefix-op",
+                skillEnvironment = mapOf("SHORT_KEY" to "token", "LONG_KEY" to "tokenPRIVATE"),
+            )
+            assertTrue(counting.eofReached)
+            assertFalse(output.contains("PRIVATE"))
+            assertTrue(output.contains("[REDACTED]"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     private class CountingByteStream(data: ByteArray) : InputStream() {
         private val delegate = ByteArrayInputStream(data)
         var bytesRead = 0L
