@@ -293,15 +293,16 @@ class SessionStorage {
         final session = ChatSession.fromJson(jsonDecode(json));
         final file = await _sessionFile(session.id);
         if (file == null) { remainingIds.add(id); continue; }
-        var validExisting = false;
-        if (await file.exists()) { try { validExisting = ChatSession.fromJson(jsonDecode(await file.readAsString())).id == session.id; } on FormatException {} }
-        if (!validExisting) {
-          ChatSession? restoredSession; String? restoredRaw; final bak = File('${file.path}.bak');
-          if (await bak.exists()) { final rawBak = await bak.readAsString(); try { final p = ChatSession.fromJson(jsonDecode(rawBak)); if (p.id == session.id) { restoredSession = p; restoredRaw = rawBak; } } on FormatException {} }
-          final written = restoredSession ?? session; await _atomicWrite(file, restoredRaw ?? jsonEncode(session.toJson()));
-          _indexStore.invalidateCommitted(written.id);
-          await _indexStore.upsertSession(_sessionsDir!, written, contentHash: SessionIndexStore.computeContentFingerprint(written));
+        ChatSession? existingSession;
+        if (await file.exists()) { try { final p = ChatSession.fromJson(jsonDecode(await file.readAsString())); if (p.id == session.id) existingSession = p; } on FormatException {} }
+        var written = existingSession ?? session;
+        if (existingSession == null) {
+          String? restoredRaw; final bak = File('${file.path}.bak');
+          if (await bak.exists()) { final rawBak = await bak.readAsString(); try { final p = ChatSession.fromJson(jsonDecode(rawBak)); if (p.id == session.id) { written = p; restoredRaw = rawBak; } } on FormatException {} }
+          await _atomicWrite(file, restoredRaw ?? jsonEncode(session.toJson()));
         }
+        _indexStore.invalidateCommitted(written.id);
+        await _indexStore.upsertSession(_sessionsDir!, written, contentHash: SessionIndexStore.computeContentFingerprint(written));
         await prefs.remove('clawchat_session_$id');
       } catch (_) { remainingIds.add(id); }
     }
