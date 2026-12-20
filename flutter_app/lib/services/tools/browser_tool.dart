@@ -25,7 +25,9 @@ class BrowserTool extends Tool {
 
   @override
   String get description =>
-      'Control the built-in interactive Android WebView browser. '
+      'Control the built-in interactive Android WebView browser without taking '
+      'over the user\'s physical screen (preferred over external browser apps '
+      'or android_ui for interactive websites). '
       'Workflow: open a URL -> snapshot to see page text and numbered interactive '
       'elements [1..N] -> click or type by ref -> snapshot again. '
       'When a page needs manual sign-in, password entry, QR scan, or verification, '

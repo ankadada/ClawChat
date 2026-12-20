@@ -206,7 +206,8 @@ class PhoneReadTool extends PhoneToolBase {
 
   @override
   String get description =>
-      'Read the host phone: calendar events, SMS, contacts, clipboard, installed '
+      'Read the host phone (prefer direct Android data reads over android_ui '
+      'screen inspection): calendar events, SMS, contacts, clipboard, installed '
       'apps, and device status. Sensitive data actions are gated by Android '
       'runtime permissions granted at first use.\n\n'
       'Available actions:\n'
@@ -454,7 +455,8 @@ class PhoneActTool extends PhoneToolBase {
 
   @override
   String get description =>
-      'Act on the host phone. Opens other apps, system UI, or updates clipboard.\n\n'
+      'Act on the host phone (prefer supported intents/APIs here over manual '
+      'android_ui navigation). Opens other apps, system UI, or updates clipboard.\n\n'
       'Available actions:\n'
       '- setAlarm {hour:int, minutes:int, message?:str, skipUi?:bool}\n'
       '- openWeb {url:str}\n'

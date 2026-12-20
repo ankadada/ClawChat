@@ -61,6 +61,16 @@ class AppConstants {
       '"labels":[...],"series":[{"name":"...","values":[...]}]}) or a ```mermaid '
       'block (flowchart, sequenceDiagram, pie, xychart-beta); ClawChat renders them inline.';
 
+  static const String toolRoutingHint =
+      'Tool routing (avoid taking over the user\'s screen): prefer tools that '
+      'do not control the physical Android screen — use web_search/web_fetch '
+      'for information lookup, browser for interactive websites, '
+      'phone_read/phone_act for supported Android data and actions, and the '
+      'Alpine Linux workspace/shell for scripts and files. Reserve android_ui '
+      'strictly for tasks that genuinely require interacting with a third-party '
+      'native app\'s UI, and avoid unnecessary screen dumps or verification '
+      'when a non-UI tool has already completed the task.';
+
   static String getRootfsUrl(String arch) {
     switch (arch) {
       case 'aarch64':
