@@ -394,6 +394,26 @@ internal class ProcessManager(
             return if (tail.isNotEmpty() && Character.isLowSurrogate(tail[0])) tail.substring(1) else tail
         }
 
+        fun redactStreaming(combined: String, eof: Boolean): Pair<String, String> {
+            if (secretValues.isEmpty()) {
+                if (eof) return combined to ""
+                val end = if (combined.isNotEmpty() && Character.isHighSurrogate(combined[combined.length - 1])) combined.length - 1 else combined.length
+                return combined.substring(0, end) to combined.substring(end)
+            }
+            var pos = 0
+            val emitSb = StringBuilder()
+            while (pos < combined.length) {
+                if (!eof && combined.length - pos <= overlapLen) break
+                val match = secretValues.firstOrNull { combined.startsWith(it, pos) }
+                if (match != null) { emitSb.append("[REDACTED]"); pos += match.length; continue }
+                emitSb.append(combined[pos]); pos++
+            }
+            if (!eof && emitSb.isNotEmpty() && Character.isHighSurrogate(emitSb[emitSb.length - 1])) {
+                emitSb.deleteCharAt(emitSb.length - 1); pos--
+            }
+            return emitSb.toString() to combined.substring(pos)
+        }
+
         val readerThread = Thread {
             val buf = CharArray(4096)
             var carry = ""
@@ -403,39 +423,13 @@ internal class ProcessManager(
                         val n = reader.read(buf)
                         if (n < 0) break
                         if (n == 0) continue
-                        val combined = carry + String(buf, 0, n)
-                        if (secretValues.isEmpty()) {
-                            var end = combined.length
-                            if (end > 0 && Character.isHighSurrogate(combined[end - 1])) end--
-                            if (end > 0) synchronized(outputLock) { appendBoundedOutputLocked(combined.substring(0, end)) }
-                            carry = combined.substring(end)
-                        } else {
-                            var pos = 0
-                            val emitSb = StringBuilder()
-                            while (pos < combined.length) {
-                                // Keep at least overlapLen trailing chars (so longer shared-prefix
-                                // secrets cannot match early before the rest of the secret arrives).
-                                if (combined.length - pos <= overlapLen) break
-                                val match = secretValues.firstOrNull { combined.startsWith(it, pos) }
-                                if (match != null) {
-                                    emitSb.append("[REDACTED]")
-                                    pos += match.length
-                                    continue
-                                }
-                                emitSb.append(combined[pos])
-                                pos++
-                            }
-                            if (emitSb.isNotEmpty() && Character.isHighSurrogate(emitSb[emitSb.length - 1])) {
-                                emitSb.deleteCharAt(emitSb.length - 1)
-                                pos--
-                            }
-                            if (emitSb.isNotEmpty()) synchronized(outputLock) { appendBoundedOutputLocked(emitSb.toString()) }
-                            carry = combined.substring(pos)
-                        }
+                        val (emitted, rest) = redactStreaming(carry + String(buf, 0, n), eof = false)
+                        if (emitted.isNotEmpty()) synchronized(outputLock) { appendBoundedOutputLocked(emitted) }
+                        carry = rest
                     }
                     if (carry.isNotEmpty()) {
-                        val redacted = redactCredentialValues(carry, secretValues)
-                        synchronized(outputLock) { appendBoundedOutputLocked(redacted) }
+                        val (emitted, _) = redactStreaming(carry, eof = true)
+                        if (emitted.isNotEmpty()) synchronized(outputLock) { appendBoundedOutputLocked(emitted) }
                     }
                 }
             } catch (e: Exception) {

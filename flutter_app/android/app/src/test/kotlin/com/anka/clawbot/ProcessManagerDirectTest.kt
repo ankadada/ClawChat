@@ -481,7 +481,7 @@ class ProcessManagerDirectTest {
     @Test
     fun syncRedactsLongerSharedPrefixSecretAcrossChunkBoundary() {
         val root = Files.createTempDirectory("shared-prefix-secret").toFile()
-        val payload = "a".repeat(4091) + "tokenPRIVATE" + "b".repeat(16)
+        val payload = "a".repeat(4085) + "tokentokenPRIVATE" + "b".repeat(16)
         val counting = CountingByteStream(payload.toByteArray(Charsets.UTF_8))
         val manager = ProcessManager(
             filesDir = root.absolutePath,
@@ -497,7 +497,36 @@ class ProcessManagerDirectTest {
             )
             assertTrue(counting.eofReached)
             assertFalse(output.contains("PRIVATE"))
-            assertTrue(output.contains("[REDACTED]"))
+            assertTrue(output.contains("[REDACTED][REDACTED]"))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun syncRedactsOverlappingSecretsConsistentlyAtEof() {
+        val root = Files.createTempDirectory("eof-overlap-secret").toFile()
+        val counting = CountingByteStream("tokenPRIVATE123456789012".toByteArray(Charsets.UTF_8))
+        val manager = ProcessManager(
+            filesDir = root.absolutePath,
+            nativeLibDir = File(root, "lib").absolutePath,
+            cleanupCoordinator = null,
+            processStarter = { StreamProcess(counting) },
+        )
+        try {
+            val output = manager.runInProotSync(
+                "echo eof",
+                operationId = "eof-overlap-op",
+                skillEnvironment = mapOf(
+                    "S1" to "token",
+                    "S2" to "tokenPRIVATE",
+                    "S3" to "E123456789012",
+                    "S4" to "another-longer-secret-value",
+                ),
+            )
+            assertTrue(counting.eofReached)
+            assertFalse(output.contains("PRIVAT"))
+            assertEquals("[REDACTED]123456789012", output)
         } finally {
             root.deleteRecursively()
         }
