@@ -61,10 +61,8 @@ internal object UiListCollector {
     fun clearCancellation(operationId: String, flag: AtomicBoolean? = null) {
         val key = operationId.trim()
         if (key.isEmpty()) return
-        synchronized(cancelLock) {
-            if (flag != null) {
-                if (activeCancellations[key] === flag) activeCancellations.remove(key)
-            } else {
+        synchronized<Unit>(cancelLock) {
+            if (flag == null || activeCancellations[key] === flag) {
                 activeCancellations.remove(key)
             }
         }
