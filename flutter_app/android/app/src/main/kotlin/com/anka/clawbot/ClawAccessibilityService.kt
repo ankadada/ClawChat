@@ -201,6 +201,11 @@ class ClawAccessibilityService : AccessibilityService() {
         excludePackage: String = packageName,
         maxChars: Int = FloatingAssistLogic.MAX_SCREEN_TEXT_CHARS,
         includeOffscreen: Boolean = false,
+        dedupeLines: Boolean = true,
+        expectedPackage: String? = null,
+        allowCrossPackageFallback: Boolean = true,
+        untilText: String? = null,
+        checkPaymentSheet: Boolean = false,
     ): Map<String, Any?> {
         val roots = resolveTargetApplicationRoots(excludePackage)
         if (roots.isEmpty()) {
@@ -224,15 +229,50 @@ class ClawAccessibilityService : AccessibilityService() {
             }
 
             val topPkg = roots.first().packageName?.toString().orEmpty()
+            if (!expectedPackage.isNullOrBlank() && topPkg != expectedPackage) {
+                return mapOf(
+                    "ok" to false,
+                    "appChanged" to true,
+                    "packageName" to topPkg,
+                    "error" to "前台应用已切换，已停止读取。",
+                )
+            }
             val primaryRoots = roots.filter { it.packageName?.toString().orEmpty() == topPkg }
-            val secondaryRoots = roots.filter { it.packageName?.toString().orEmpty() != topPkg }
+            val secondaryRoots = if (allowCrossPackageFallback) {
+                roots.filter { it.packageName?.toString().orEmpty() != topPkg }
+            } else {
+                emptyList()
+            }
 
             val collected = ArrayList<FloatingAssistLogic.ScreenTextItem>(64)
             val relaxedFallback = ArrayList<FloatingAssistLogic.ScreenTextItem>(64)
+            val untilNeedle = untilText?.trim()?.takeIf { it.isNotEmpty() }
+            var visibleUntilMatched = false
+            var fallbackUntilMatched = false
+            val onVisibleText: ((String) -> Unit)? = if (untilNeedle != null) {
+                { raw ->
+                    if (!visibleUntilMatched && raw.contains(untilNeedle, ignoreCase = true)) {
+                        visibleUntilMatched = true
+                    }
+                }
+            } else {
+                null
+            }
+            val onFallbackText: ((String) -> Unit)? = if (untilNeedle != null) {
+                { raw ->
+                    if (!fallbackUntilMatched && raw.contains(untilNeedle, ignoreCase = true)) {
+                        fallbackUntilMatched = true
+                    }
+                }
+            } else {
+                null
+            }
             for (root in primaryRoots) {
                 AccessibilityTreeCollector.collectVisibleTextItems(
                     root, collected, relaxedFallback, screenRect,
                     depth = 0, maxItems = itemCap, includeOffscreen = includeOffscreen,
+                    onVisibleText = onVisibleText,
+                    onFallbackText = onFallbackText,
                 )
             }
             var chosenPkg = topPkg
@@ -241,6 +281,8 @@ class ClawAccessibilityService : AccessibilityService() {
                     AccessibilityTreeCollector.collectVisibleTextItems(
                         root, collected, relaxedFallback, screenRect,
                         depth = 0, maxItems = itemCap, includeOffscreen = includeOffscreen,
+                        onVisibleText = onVisibleText,
+                        onFallbackText = onFallbackText,
                     )
                     if (collected.isNotEmpty() || relaxedFallback.isNotEmpty()) {
                         chosenPkg = root.packageName?.toString().orEmpty().ifBlank { topPkg }
@@ -249,11 +291,60 @@ class ClawAccessibilityService : AccessibilityService() {
                 }
             }
 
-            val sourceItems = if (collected.isNotEmpty()) collected else relaxedFallback
+            val useVisible = collected.isNotEmpty()
+            if (checkPaymentSheet && !useVisible) {
+                return mapOf(
+                    "ok" to false,
+                    "packageName" to chosenPkg,
+                    "error" to "当前页面没有可见无障碍文字，已停止自动收集。",
+                )
+            }
+            val sourceItems = if (useVisible) collected else relaxedFallback
+            val fullUntilMatched = if (useVisible) visibleUntilMatched else fallbackUntilMatched
+            if (checkPaymentSheet) {
+                val paymentRoots = if (chosenPkg == topPkg) primaryRoots else roots.filter {
+                    it.packageName?.toString().orEmpty() == chosenPkg
+                }
+                val (treeCue, scanTruncated) = AccessibilityTreeCollector.detectPaymentSheetWithStatus(
+                    roots = paymentRoots,
+                    screenRect = screenRect,
+                    screenHeight = metrics.heightPixels,
+                )
+                val itemCue = if (treeCue == null) {
+                    val itemNodes = sourceItems.mapIndexed { idx, item ->
+                        SnapshotNode(
+                            id = idx + 1, className = "TextView", text = item.text, desc = "",
+                            bounds = Rect(0, item.top, metrics.widthPixels, item.bottom),
+                            clickable = false, editable = false, scrollable = false, checked = false,
+                        )
+                    }
+                    IrreversibleActionGuard.detectPaymentSheet(itemNodes, metrics.heightPixels)
+                } else {
+                    null
+                }
+                val paymentCue = treeCue ?: itemCue ?: if (scanTruncated) "incomplete safety scan" else null
+                if (paymentCue != null) {
+                    return mapOf(
+                        "ok" to false,
+                        "blocked" to true,
+                        "suggestTakeover" to true,
+                        "paymentSheetDetected" to true,
+                        "paymentSheetCue" to paymentCue,
+                        "packageName" to chosenPkg,
+                        "error" to "检测到支付/结算页面或界面过大无法完成安全校验（$paymentCue），已停止自动收集。请调用 action=\"request_takeover\" 交由用户处理。",
+                    )
+                }
+            }
             val maxBottom = sourceItems.maxOfOrNull { it.bottom } ?: 0
+            val visibleTexts = sourceItems.filter { it.visible && !it.isPassword }.map { it.text }
+            val fullLimitNotice = LimitNoticeDetector.findNewNotice(
+                beforeTexts = emptyList(),
+                afterTexts = visibleTexts,
+            )
             val text = FloatingAssistLogic.extractVisibleScreenText(
                 sourceItems,
                 maxChars = maxChars.coerceIn(200, charCeiling),
+                dedupeLines = dedupeLines,
             )
             if (text.isBlank()) {
                 return mapOf(
@@ -262,14 +353,16 @@ class ClawAccessibilityService : AccessibilityService() {
                     "error" to "未在当前页面读取到文字内容（图片或画布类界面可能不支持无障碍读字）",
                 )
             }
-            return mapOf(
-                "ok" to true,
-                "packageName" to chosenPkg,
-                "text" to text,
-                "charCount" to text.length,
-                "maxBottom" to maxBottom,
-                "screenHeight" to metrics.heightPixels,
-            )
+            return buildMap {
+                put("ok", true)
+                put("packageName", chosenPkg)
+                put("text", text)
+                put("charCount", text.length)
+                put("maxBottom", maxBottom)
+                put("screenHeight", metrics.heightPixels)
+                if (!fullLimitNotice.isNullOrBlank()) put("limitNotice", fullLimitNotice)
+                if (fullUntilMatched) put("untilMatched", true)
+            }
         } finally {
             for (root in roots) {
                 try {

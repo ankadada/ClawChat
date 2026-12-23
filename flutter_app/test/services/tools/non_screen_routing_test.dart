@@ -204,7 +204,7 @@ void main() {
       });
       expect((await uiTool.executeResult({'action': 'click', 'node_id': 1})).metadata['isError'], isNot(isTrue));
       expect((await uiTool.executeResult({'action': 'type', 'node_id': 1, 'text': 'hi'})).metadata['isError'], isNot(isTrue));
-      expect(actions, ['click', 'type']);
+      expect(actions, ['click', 'dump', 'type', 'dump']);
     });
   });
 }

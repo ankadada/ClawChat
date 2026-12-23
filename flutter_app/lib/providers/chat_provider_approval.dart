@@ -116,6 +116,8 @@ mixin _ChatProviderApprovalMixin on _ChatProviderBase {
       case 'scroll':
       case 'swipe':
         return '正在滑动屏幕…';
+      case 'collect':
+        return '正在翻页收集列表…';
       case 'global':
         return '正在执行系统导航…';
       case 'request_takeover':

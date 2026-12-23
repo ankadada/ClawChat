@@ -188,6 +188,8 @@ internal object AccessibilityTreeCollector {
         maxDepth: Int = ClawAccessibilityService.MAX_CAPTURE_DEPTH,
         maxItems: Int = ClawAccessibilityService.MAX_CAPTURE_ITEMS,
         includeOffscreen: Boolean = false,
+        onVisibleText: ((String) -> Unit)? = null,
+        onFallbackText: ((String) -> Unit)? = null,
     ) {
         if (depth > maxDepth || out.size >= maxItems) return
         if (node.isPassword) return
@@ -206,10 +208,12 @@ internal object AccessibilityTreeCollector {
                 !bounds.isEmpty && (screenRect.isEmpty || Rect.intersects(screenRect, bounds))
             }
             if (withinRegion) {
+                val clipped = clipSurrogateSafe(chosen, 600)
                 if (visible || includeOffscreen) {
+                    onVisibleText?.invoke(chosen)
                     out.add(
                         FloatingAssistLogic.ScreenTextItem(
-                            text = chosen.take(600),
+                            text = clipped,
                             top = bounds.top,
                             visible = true,
                             isPassword = false,
@@ -217,9 +221,10 @@ internal object AccessibilityTreeCollector {
                         ),
                     )
                 } else if (node.childCount == 0 && relaxedFallback.size < maxItems) {
+                    onFallbackText?.invoke(chosen)
                     relaxedFallback.add(
                         FloatingAssistLogic.ScreenTextItem(
-                            text = chosen.take(600),
+                            text = clipped,
                             top = bounds.top,
                             visible = true,
                             isPassword = false,
@@ -244,11 +249,137 @@ internal object AccessibilityTreeCollector {
                     maxDepth,
                     maxItems,
                     includeOffscreen,
+                    onVisibleText,
+                    onFallbackText,
                 )
             } finally {
                 child.recycle()
             }
         }
+    }
+
+    /**
+     * Evaluates payment/checkout sheet cues directly against already-resolved
+     * roots, keeping labeled-node budget separate from unlabeled clickable
+     * nodes so unlabeled controls can never push a payment label past the cap.
+     *
+     * Returns `cue to scanTruncated` (`scanTruncated == true` means a safety
+     * budget was hit before finishing traversal; guarded callers fail closed).
+     */
+    fun detectPaymentSheetInRoots(
+        roots: List<AccessibilityNodeInfo>,
+        screenRect: Rect,
+        screenHeight: Int,
+        maxDepth: Int = ClawAccessibilityService.MAX_CAPTURE_DEPTH,
+        maxLabeledNodes: Int = 800,
+        maxUnlabeledNodes: Int = 200,
+        maxVisitedNodes: Int = 2500,
+    ): String? = detectPaymentSheetWithStatus(
+        roots, screenRect, screenHeight, maxDepth, maxLabeledNodes, maxUnlabeledNodes, maxVisitedNodes,
+    ).first
+
+    fun detectPaymentSheetWithStatus(
+        roots: List<AccessibilityNodeInfo>,
+        screenRect: Rect,
+        screenHeight: Int,
+        maxDepth: Int = ClawAccessibilityService.MAX_CAPTURE_DEPTH,
+        maxLabeledNodes: Int = 800,
+        maxUnlabeledNodes: Int = 200,
+        maxVisitedNodes: Int = 2500,
+    ): Pair<String?, Boolean> {
+        if (roots.isEmpty()) return null to false
+        val nodes = ArrayList<ClawAccessibilityService.SnapshotNode>(64)
+        val counts = IntArray(3) // [0]=labeled, [1]=unlabeled, [2]=visited
+        var truncated = false
+        for (root in roots) {
+            if (collectPaymentNodes(
+                    root, nodes, screenRect, 0, maxDepth,
+                    maxLabeledNodes, maxUnlabeledNodes, maxVisitedNodes, counts,
+                )
+            ) {
+                truncated = true
+            }
+        }
+        return IrreversibleActionGuard.detectPaymentSheet(nodes, screenHeight) to truncated
+    }
+
+    private fun collectPaymentNodes(
+        node: AccessibilityNodeInfo,
+        out: MutableList<ClawAccessibilityService.SnapshotNode>,
+        screenRect: Rect,
+        depth: Int,
+        maxDepth: Int,
+        maxLabeled: Int,
+        maxUnlabeled: Int,
+        maxVisited: Int,
+        counts: IntArray,
+    ): Boolean {
+        if (node.isPassword) return false
+        if (depth > maxDepth || counts[2] >= maxVisited) return true
+        counts[2]++
+        var truncated = false
+        if (node.isVisibleToUser) {
+            val rawText = node.text?.toString()?.trim().orEmpty()
+            val rawDesc = node.contentDescription?.toString()?.trim().orEmpty()
+            val hasLabel = rawText.isNotEmpty() || rawDesc.isNotEmpty()
+            val bounds = Rect()
+            node.getBoundsInScreen(bounds)
+            val onScreen = bounds.right > bounds.left && bounds.bottom > bounds.top &&
+                (screenRect.right <= screenRect.left || screenRect.bottom <= screenRect.top ||
+                    (bounds.right > screenRect.left && bounds.left < screenRect.right &&
+                        bounds.bottom > screenRect.top && bounds.top < screenRect.bottom))
+            if (onScreen && (hasLabel || node.isClickable || node.isEditable)) {
+                val underBudget = if (hasLabel) counts[0] < maxLabeled else counts[1] < maxUnlabeled
+                if (underBudget) {
+                    if (hasLabel) counts[0]++ else counts[1]++
+                    val showingHint = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && node.isShowingHintText
+                    out.add(
+                        ClawAccessibilityService.SnapshotNode(
+                            id = out.size + 1,
+                            className = (node.className?.toString() ?: "View").substringAfterLast('.'),
+                            text = clipSurrogateSafe(rawText, 600),
+                            desc = clipSurrogateSafe(rawDesc, 600),
+                            bounds = bounds,
+                            clickable = node.isClickable,
+                            editable = node.isEditable,
+                            scrollable = node.isScrollable,
+                            checked = node.isChecked,
+                            resourceId = node.viewIdResourceName?.trim()?.take(80).orEmpty(),
+                            enabled = node.isEnabled,
+                            showingHint = showingHint,
+                        ),
+                    )
+                } else if (hasLabel) {
+                    truncated = true
+                }
+            }
+        }
+        val count = node.childCount
+        for (i in 0 until count) {
+            val child = node.getChild(i) ?: continue
+            try {
+                if (collectPaymentNodes(
+                        child, out, screenRect, depth + 1, maxDepth,
+                        maxLabeled, maxUnlabeled, maxVisited, counts,
+                    )
+                ) {
+                    truncated = true
+                }
+            } finally {
+                child.recycle()
+            }
+        }
+        return truncated
+    }
+
+    private fun clipSurrogateSafe(text: String, maxChars: Int): String {
+        if (text.length <= maxChars) return text
+        val end = if (maxChars > 0 && Character.isHighSurrogate(text[maxChars - 1])) {
+            maxChars - 1
+        } else {
+            maxChars
+        }
+        return if (end > 0) text.substring(0, end) else ""
     }
 
     fun collectNodes(

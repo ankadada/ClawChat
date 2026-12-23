@@ -125,17 +125,24 @@ internal object IrreversibleActionGuard {
         "payment password", "confirm payment", "pay now",
     )
 
+    private fun nodeLabels(node: ClawAccessibilityService.SnapshotNode): List<String> =
+        if (node.text.isNotEmpty() && node.desc.isNotEmpty() && node.desc != node.text) {
+            listOf(node.text, node.desc)
+        } else {
+            listOf(node.displayName).filter { it.isNotEmpty() }
+        }
+
     fun detectPaymentSheet(
         nodes: List<ClawAccessibilityService.SnapshotNode>,
         screenHeight: Int,
     ): String? {
         if (nodes.isEmpty()) return null
-        val allText = nodes.joinToString("\n") { it.displayName }.lowercase()
+        val allText = nodes.flatMap(::nodeLabels).joinToString("\n").lowercase()
         PAYMENT_PAGE_CUES.firstOrNull { it in allText }?.let { return it }
         val shown = nodes.filter { !it.editable && !it.showingHint }
         val hasAmount = shown.any { node ->
-            TOTAL_LABELS.any { it in node.displayName } ||
-                AMOUNT_REGEX.containsMatchIn(rowText(node, shown))
+            nodeLabels(node).any { lbl -> TOTAL_LABELS.any { it in lbl } } ||
+                rowTexts(node, shown).any { AMOUNT_REGEX.containsMatchIn(it) }
         }
         return if (hasAmount && isPaySheet(shown, screenHeight)) "payment sheet with amount" else null
     }
@@ -155,27 +162,34 @@ internal object IrreversibleActionGuard {
         } else {
             null
         }
-        if (resolved != null) {
-            if (isFieldOrClearButton(resolved, nodes, screenWidth)) return null
-            hitForElement(resolved, nodes, screenWidth, screenHeight, paymentCue != null)?.let { return it }
-            if (target == null && tapY != null && withInnerTexts(resolved, nodes).all { it.displayName.isBlank() }) {
-                hitOnRow(nodes, tapY, screenWidth, screenHeight, paymentCue != null)?.let { return it }
-            }
-        } else if (tapY != null) {
-            hitOnRow(nodes, tapY, screenWidth, screenHeight, paymentCue != null)?.let { return it }
-        }
         val query = rawTextQuery?.trim().orEmpty()
-        if (query.isNotEmpty()) {
+        val queryHit = if (query.isNotEmpty()) {
             matchName(query, nodes, null, screenHeight)?.let { cat ->
-                return IrreversibleHit(
+                IrreversibleHit(
                     category = cat,
                     targetLabel = query,
                     reason = "点击「$query」（${cat.zhLabel}）",
                     paymentSheetDetected = paymentCue != null,
                 )
             }
+        } else {
+            null
         }
-        return null
+        var elementHit: IrreversibleHit? = null
+        var rowHit: IrreversibleHit? = null
+        if (resolved != null) {
+            if (isFieldOrClearButton(resolved, nodes, screenWidth)) return null
+            elementHit = hitForElement(resolved, nodes, screenWidth, screenHeight, paymentCue != null)
+            if (target == null && tapY != null && withInnerTexts(resolved, nodes).all { it.displayName.isBlank() }) {
+                rowHit = hitOnRow(nodes, tapY, screenWidth, screenHeight, paymentCue != null)
+            }
+        } else if (tapY != null) {
+            rowHit = hitOnRow(nodes, tapY, screenWidth, screenHeight, paymentCue != null)
+        }
+        if (elementHit?.category == IrreversibleCategory.PAY) return elementHit
+        if (rowHit?.category == IrreversibleCategory.PAY) return rowHit
+        if (queryHit?.category == IrreversibleCategory.PAY) return queryHit
+        return elementHit ?: rowHit ?: queryHit
     }
 
     fun classifyTypeSubmit(
@@ -299,32 +313,38 @@ internal object IrreversibleActionGuard {
         screenHeight: Int,
         paymentSheet: Boolean,
     ): IrreversibleHit? {
+        var firstHit: IrreversibleHit? = null
         for (candidate in withInnerTexts(element, nodes)) {
             if (isFieldOrClearButton(candidate, nodes, screenWidth)) continue
             val text = candidate.displayName.trim()
-            if (text.isNotEmpty()) {
-                matchName(text, nodes, candidate, screenHeight)?.let { cat ->
-                    return IrreversibleHit(
-                        category = cat,
-                        targetLabel = text,
-                        reason = "点击「$text」（${cat.zhLabel}）",
-                        paymentSheetDetected = paymentSheet,
-                    )
-                }
+            for (label in nodeLabels(candidate)) {
+                val trimmed = label.trim()
+                if (trimmed.isEmpty()) continue
+                val cat = matchName(trimmed, nodes, candidate, screenHeight) ?: continue
+                val hit = IrreversibleHit(
+                    category = cat,
+                    targetLabel = trimmed,
+                    reason = "点击「$trimmed」（${cat.zhLabel}）",
+                    paymentSheetDetected = paymentSheet,
+                )
+                if (cat == IrreversibleCategory.PAY) return hit
+                if (firstHit == null) firstHit = hit
             }
             if (candidate.resourceId.isNotEmpty()) {
-                matchResourceId(candidate.resourceId)?.let { cat ->
+                matchResourceId(candidate.resourceId)?.let { idCat ->
                     val label = text.ifEmpty { candidate.resourceId.substringAfterLast('/') }
-                    return IrreversibleHit(
-                        category = cat,
+                    val hit = IrreversibleHit(
+                        category = idCat,
                         targetLabel = label,
-                        reason = "点击控件「$label」（${cat.zhLabel}）",
+                        reason = "点击控件「$label」（${idCat.zhLabel}）",
                         paymentSheetDetected = paymentSheet,
                     )
+                    if (idCat == IrreversibleCategory.PAY) return hit
+                    if (firstHit == null) firstHit = hit
                 }
             }
         }
-        return null
+        return firstHit
     }
 
     private fun hitOnRow(
@@ -335,25 +355,31 @@ internal object IrreversibleActionGuard {
         paymentSheet: Boolean,
     ): IrreversibleHit? {
         val maxRowH = max(140, (screenHeight * 0.15f).toInt())
-        return nodes
+        var firstHit: IrreversibleHit? = null
+        val rowNodes = nodes
             .filter {
-                it.displayName.isNotBlank() &&
+                nodeLabels(it).any(String::isNotBlank) &&
                     !it.editable &&
                     y in it.bounds.top..it.bounds.bottom &&
                     rectHeight(it.bounds) <= maxRowH
             }
             .filterNot { isFieldOrClearButton(it, nodes, screenWidth) }
-            .firstNotNullOfOrNull { node ->
-                matchName(node.displayName, nodes, node, screenHeight)?.let { cat ->
-                    val label = node.displayName.trim()
-                    IrreversibleHit(
-                        category = cat,
-                        targetLabel = label,
-                        reason = "点击「$label」（${cat.zhLabel}）",
-                        paymentSheetDetected = paymentSheet,
-                    )
-                }
+        for (node in rowNodes) {
+            for (rawLabel in nodeLabels(node)) {
+                val label = rawLabel.trim()
+                if (label.isEmpty()) continue
+                val cat = matchName(label, nodes, node, screenHeight) ?: continue
+                val hit = IrreversibleHit(
+                    category = cat,
+                    targetLabel = label,
+                    reason = "点击「$label」（${cat.zhLabel}）",
+                    paymentSheetDetected = paymentSheet,
+                )
+                if (cat == IrreversibleCategory.PAY) return hit
+                if (firstHit == null) firstHit = hit
             }
+        }
+        return firstHit
     }
 
     private fun matchesContactOrApply(raw: String): Boolean {
@@ -393,14 +419,13 @@ internal object IrreversibleActionGuard {
         hit: ClawAccessibilityService.SnapshotNode?,
         screenHeight: Int,
     ): IrreversibleCategory? {
-        val found = nodes.mapNotNull { matchStrong(it.displayName) }
+        val found = nodes.flatMap(::nodeLabels).mapNotNull(::matchStrong)
         if (IrreversibleCategory.PAY in found) return IrreversibleCategory.PAY
-        found.firstOrNull { it != IrreversibleCategory.ORDER }?.let { return it }
         val shown = nodes.filter { !it.editable && !it.showingHint }
         val scrollables = nodes.filter { it.scrollable }
         val hasAmount = shown.any { node ->
-            TOTAL_LABELS.any { it in node.displayName } || (
-                AMOUNT_REGEX.containsMatchIn(rowText(node, shown)) &&
+            nodeLabels(node).any { lbl -> TOTAL_LABELS.any { it in lbl } } || (
+                rowTexts(node, shown).any { AMOUNT_REGEX.containsMatchIn(it) } &&
                     scrollables.none { sc ->
                         rectInside(node.bounds, sc.bounds) &&
                             hit != null &&
@@ -409,6 +434,7 @@ internal object IrreversibleActionGuard {
                 )
         }
         if (hasAmount && isPaySheet(shown, screenHeight)) return IrreversibleCategory.PAY
+        found.firstOrNull { it != IrreversibleCategory.ORDER }?.let { return it }
         return if (IrreversibleCategory.ORDER in found || hasAmount) IrreversibleCategory.ORDER else null
     }
 
@@ -416,31 +442,38 @@ internal object IrreversibleActionGuard {
         shown: List<ClawAccessibilityService.SnapshotNode>,
         screenHeight: Int,
     ): Boolean {
-        if (shown.any { e -> ORDER_CONTEXT.any { it in e.displayName.filterNot(Char::isWhitespace) } }) {
+        if (shown.any { e ->
+                val c = e.displayName.filterNot(Char::isWhitespace)
+                ORDER_CONTEXT.any { it in c }
+            }
+        ) {
             return false
         }
         val bottomY = (if (screenHeight > 0) screenHeight else 2400) * 45 / 100
         val hasBottomButton = shown.any { b ->
             b.clickable && b.bounds.top >= bottomY &&
-                b.displayName.filterNot(Char::isWhitespace).lowercase().let { n ->
+                nodeLabels(b).any { lbl ->
+                    val n = lbl.filterNot(Char::isWhitespace).lowercase()
                     n.trimEnd { !it.isLetterOrDigit() } in GENERIC_CONFIRM || "支付" in n || "付款" in n
                 }
         }
         return shown.any { e ->
-            val compacted = e.displayName.filterNot(Char::isWhitespace).replace(PAYMENT_ADS, "")
-            PAY_SHEET_WORDS.any { it in compacted } ||
-                PAY_SHEET_ENGLISH.containsMatchIn(e.displayName) ||
-                listOf("支付", "付款").any { w ->
-                    occurrences(compacted, w).any { isActionOccurrence(compacted, w, it) }
-                } ||
-                (hasBottomButton && e.bounds.top >= bottomY && WEAK_PAY_SHEET_WORDS.any { it in compacted })
+            nodeLabels(e).any { lbl ->
+                val compacted = lbl.filterNot(Char::isWhitespace).replace(PAYMENT_ADS, "")
+                PAY_SHEET_WORDS.any { it in compacted } ||
+                    PAY_SHEET_ENGLISH.containsMatchIn(lbl) ||
+                    listOf("支付", "付款").any { w ->
+                        occurrences(compacted, w).any { isActionOccurrence(compacted, w, it) }
+                    } ||
+                    (hasBottomButton && e.bounds.top >= bottomY && WEAK_PAY_SHEET_WORDS.any { it in compacted })
+            }
         }
     }
 
-    private fun rowText(
+    private fun rowTexts(
         start: ClawAccessibilityService.SnapshotNode,
         nodes: List<ClawAccessibilityService.SnapshotNode>,
-    ): String {
+    ): List<String> {
         val startCy = rectCenterY(start.bounds)
         val sameRow = nodes.filter { other ->
             other !== start &&
@@ -448,7 +481,11 @@ internal object IrreversibleActionGuard {
                 rectCenterY(other.bounds) in start.bounds.top..start.bounds.bottom &&
                 startCy in other.bounds.top..other.bounds.bottom
         }.sortedBy { it.bounds.left }
-        return start.displayName + sameRow.joinToString("") { it.displayName.filterNot(Char::isWhitespace) }
+        val displayRow = start.displayName +
+            sameRow.joinToString("") { it.displayName.filterNot(Char::isWhitespace) }
+        val descRow = start.desc.ifEmpty { start.text } +
+            sameRow.joinToString("") { it.desc.ifEmpty { it.text }.filterNot(Char::isWhitespace) }
+        return if (descRow != displayRow) listOf(displayRow, descRow) else listOf(displayRow)
     }
 
     private fun isFieldOrClearButton(

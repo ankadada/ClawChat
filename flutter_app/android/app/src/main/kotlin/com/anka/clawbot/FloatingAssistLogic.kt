@@ -109,6 +109,7 @@ internal object FloatingAssistLogic {
     fun extractVisibleScreenText(
         items: List<ScreenTextItem>,
         maxChars: Int = MAX_SCREEN_TEXT_CHARS,
+        dedupeLines: Boolean = true,
     ): String {
         if (items.isEmpty() || maxChars <= 0) return ""
         val sorted = items
@@ -119,10 +120,10 @@ internal object FloatingAssistLogic {
             .sortedBy { it.first }
             .toList()
 
-        val seen = HashSet<String>(sorted.size)
+        val seen = if (dedupeLines) HashSet<String>(sorted.size) else null
         val sb = StringBuilder()
         for ((_, line) in sorted) {
-            if (!seen.add(line)) continue
+            if (seen != null && !seen.add(line)) continue
             if (sb.isNotEmpty()) {
                 if (sb.length + 1 >= maxChars) break
                 sb.append('\n')
@@ -132,7 +133,12 @@ internal object FloatingAssistLogic {
             if (line.length <= remaining) {
                 sb.append(line)
             } else {
-                sb.append(line.substring(0, remaining))
+                val end = if (remaining > 0 && Character.isHighSurrogate(line[remaining - 1])) {
+                    remaining - 1
+                } else {
+                    remaining
+                }
+                if (end > 0) sb.append(line, 0, end)
                 break
             }
         }
