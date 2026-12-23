@@ -75,6 +75,7 @@ abstract class _ChatProviderBase extends ChangeNotifier {
   final LlmService Function(LlmConfig config) _llmFactory;
   final LlmService Function(LlmConfig config)? _suggestionLlmFactory;
   final Duration _longCommandThreshold;
+  final Timer Function(Duration, void Function()) _longCommandTimerFactory;
   final bool _enableScheduleTicker;
 
   List<ChatSession> _sessions = [];
@@ -118,6 +119,7 @@ abstract class _ChatProviderBase extends ChangeNotifier {
     LlmService Function(LlmConfig config)? llmFactory,
     LlmService Function(LlmConfig config)? suggestionLlmFactory,
     Duration longCommandThreshold = const Duration(seconds: 10),
+    Timer Function(Duration, void Function())? longCommandTimerFactory,
     bool enableScheduleTicker = true,
   })  : _prefs = prefs ?? PreferencesService(),
         _storage = storage ?? SessionStorage(),
@@ -140,6 +142,7 @@ abstract class _ChatProviderBase extends ChangeNotifier {
                     ))
                 : null),
         _longCommandThreshold = longCommandThreshold,
+        _longCommandTimerFactory = longCommandTimerFactory ?? Timer.new,
         _enableScheduleTicker = enableScheduleTicker;
 
   _SessionRunState _runStateFor(String sessionId) =>
@@ -501,6 +504,7 @@ class ChatProvider extends _ChatProviderBase
     super.llmFactory,
     super.suggestionLlmFactory,
     super.longCommandThreshold,
+    super.longCommandTimerFactory,
     super.enableScheduleTicker,
   });
 

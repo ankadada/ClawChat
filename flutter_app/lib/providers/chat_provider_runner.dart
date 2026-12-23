@@ -476,7 +476,8 @@ mixin _ChatProviderRunnerMixin on _ChatProviderBase {
               final nowToolStart = DateTime.now();
               run.activeToolStartedAt = nowToolStart;
               run.toolStartedAt[event.toolUseId] = nowToolStart;
-              run.longToolTimer = Timer(_longCommandThreshold, () {
+              run.longToolTimer =
+                  _longCommandTimerFactory(_longCommandThreshold, () {
                 if (_disposed || run.runToken != runToken) return;
                 run.activeToolBackgrounded = true;
                 _pushAgentNotificationProgress(
