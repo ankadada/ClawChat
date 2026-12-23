@@ -16,6 +16,13 @@ internal class UiSnapshotRefStabilizer {
     private var lastSessionKey: String = ""
     private var previous: List<ClawAccessibilityService.SnapshotNode> = emptyList()
 
+    data class StagedAssignment(
+        val counter: Int,
+        val lastPackageName: String,
+        val lastSessionKey: String,
+        val assigned: List<ClawAccessibilityService.SnapshotNode>,
+    )
+
     @Synchronized
     fun assign(
         packageName: String,
@@ -24,14 +31,32 @@ internal class UiSnapshotRefStabilizer {
         screenHeight: Int = 2400,
         sessionKey: String = "",
     ): List<ClawAccessibilityService.SnapshotNode> {
+        val staged = stage(packageName, rawNodes, screenWidth, screenHeight, sessionKey)
+        commit(staged)
+        return staged.assigned
+    }
+
+    @Synchronized
+    fun stage(
+        packageName: String,
+        rawNodes: List<ClawAccessibilityService.SnapshotNode>,
+        screenWidth: Int = 1080,
+        screenHeight: Int = 2400,
+        sessionKey: String = "",
+    ): StagedAssignment {
         val packageSwitched = lastPackageName.isNotEmpty() && packageName != lastPackageName
         val sessionSwitched = sessionKey.isNotEmpty() && lastSessionKey.isNotEmpty() && sessionKey != lastSessionKey
-        if (packageSwitched || sessionSwitched || counter > RESET_COUNTER_THRESHOLD) {
-            counter = 0
-            previous = emptyList()
+        var nextCounter = if (packageSwitched || sessionSwitched || counter > RESET_COUNTER_THRESHOLD) {
+            0
+        } else {
+            counter
         }
-        lastPackageName = packageName
-        if (sessionKey.isNotEmpty()) lastSessionKey = sessionKey
+        val prev = if (packageSwitched || sessionSwitched || counter > RESET_COUNTER_THRESHOLD) {
+            emptyList()
+        } else {
+            previous
+        }
+        val nextSessionKey = if (sessionKey.isNotEmpty()) sessionKey else lastSessionKey
 
         val effH = maxOf(
             if (screenWidth > 0) screenWidth else 1080,
@@ -40,7 +65,6 @@ internal class UiSnapshotRefStabilizer {
         val moveLimit = max(360, effH * 40 / 100)
         val changeLimit = max(60, effH * 6 / 100)
 
-        val prev = previous
         val taken = BooleanArray(prev.size)
         val assigned = arrayOfNulls<ClawAccessibilityService.SnapshotNode>(rawNodes.size)
 
@@ -75,10 +99,22 @@ internal class UiSnapshotRefStabilizer {
         }
 
         val result = rawNodes.indices.map { i ->
-            assigned[i] ?: rawNodes[i].copy(id = ++counter)
+            assigned[i] ?: rawNodes[i].copy(id = ++nextCounter)
         }
-        previous = result
-        return result
+        return StagedAssignment(
+            counter = nextCounter,
+            lastPackageName = packageName,
+            lastSessionKey = nextSessionKey,
+            assigned = result,
+        )
+    }
+
+    @Synchronized
+    fun commit(staged: StagedAssignment) {
+        counter = staged.counter
+        lastPackageName = staged.lastPackageName
+        lastSessionKey = staged.lastSessionKey
+        previous = staged.assigned
     }
 
     @Synchronized

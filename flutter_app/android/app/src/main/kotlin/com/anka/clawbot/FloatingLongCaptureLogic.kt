@@ -103,10 +103,13 @@ internal object FloatingLongCaptureLogic {
      */
     class TextPageAccumulator(
         val maxChars: Int = MAX_LONG_TEXT_CHARS,
+        private val preserveRepeatedLines: Boolean = false,
     ) {
         private val accumulatedLines = ArrayList<String>()
-        private var stickyHeaderCandidates: List<String> = emptyList()
-        private var stickyFooterCandidates: List<String> = emptyList()
+        private var firstPageRawKeys: List<String> = emptyList()
+        private var confirmedHeaderLen: Int = 0
+        private var confirmedFooterLen: Int = 0
+        private var lastRawPageKeys: List<String> = emptyList()
         private var strippedFooterFromFirstPage: Boolean = false
         var pageCount: Int = 0
             private set
@@ -117,8 +120,10 @@ internal object FloatingLongCaptureLogic {
 
         fun clear() {
             accumulatedLines.clear()
-            stickyHeaderCandidates = emptyList()
-            stickyFooterCandidates = emptyList()
+            firstPageRawKeys = emptyList()
+            confirmedHeaderLen = 0
+            confirmedFooterLen = 0
+            lastRawPageKeys = emptyList()
             strippedFooterFromFirstPage = false
             pageCount = 0
             totalChars = 0
@@ -146,28 +151,39 @@ internal object FloatingLongCaptureLogic {
                 )
             }
 
+            val rawKeys = rawLines.map(::normalizeKey)
             if (accumulatedLines.isEmpty()) {
                 if (rawLines.size >= 6) {
-                    stickyHeaderCandidates = rawLines.take(3).map(::normalizeKey)
-                    stickyFooterCandidates = rawLines.takeLast(3).map(::normalizeKey)
+                    firstPageRawKeys = rawKeys
                 }
-                val (addedLines, addedChars) = appendNovelLines(rawLines)
+                lastRawPageKeys = rawKeys
+                val (addedLines, addedChars, exhausted) = appendNovelLines(rawLines)
                 if (addedLines > 0) pageCount = 1
                 return AppendOutcome(
                     addedLines = addedLines,
                     addedChars = addedChars,
                     totalChars = totalChars,
                     pageCount = pageCount,
-                    reachedLimit = totalChars >= maxChars,
+                    reachedLimit = exhausted || totalChars >= maxChars,
                 )
             }
 
-            val (stripped, confirmedFooterKeys) = stripStickyChrome(rawLines)
-            if (confirmedFooterKeys.isNotEmpty() && !strippedFooterFromFirstPage) {
-                popTrailingStickyFooterFromAccumulated(confirmedFooterKeys)
-                strippedFooterFromFirstPage = true
+            if (rawKeys == lastRawPageKeys) {
+                return AppendOutcome(
+                    addedLines = 0,
+                    addedChars = 0,
+                    totalChars = totalChars,
+                    pageCount = pageCount,
+                    reachedLimit = totalChars >= maxChars,
+                )
             }
-            if (stripped.isEmpty()) {
+            lastRawPageKeys = rawKeys
+
+            // Prefer direct overlap (raw, or after removing only confirmed
+            // header prefix) before treating trailing lines as sticky chrome.
+            val afterOverlap = resolveOverlapAfterHeader(rawLines, rawKeys)
+
+            if (afterOverlap.isEmpty()) {
                 return AppendOutcome(
                     addedLines = 0,
                     addedChars = 0,
@@ -177,21 +193,23 @@ internal object FloatingLongCaptureLogic {
                 )
             }
 
-            val overlap = findOverlapPrefixLength(stripped)
-            val afterOverlap = if (overlap > 0) stripped.subList(overlap, stripped.size) else stripped
-
-            val tailWindow = accumulatedLines
-                .takeLast(12)
-                .mapTo(HashSet()) { normalizeKey(it) }
-            val novel = ArrayList<String>(afterOverlap.size)
-            for (line in afterOverlap) {
-                val key = normalizeKey(line)
-                if (key.isEmpty() || tailWindow.contains(key)) continue
-                novel.add(line)
-                tailWindow.add(key)
+            val novel = if (preserveRepeatedLines) {
+                afterOverlap.filter { normalizeKey(it).isNotEmpty() }
+            } else {
+                val tailWindow = accumulatedLines
+                    .takeLast(12)
+                    .mapTo(HashSet()) { normalizeKey(it) }
+                ArrayList<String>(afterOverlap.size).also { out ->
+                    for (line in afterOverlap) {
+                        val key = normalizeKey(line)
+                        if (key.isEmpty() || tailWindow.contains(key)) continue
+                        out.add(line)
+                        tailWindow.add(key)
+                    }
+                }
             }
 
-            val (addedLines, addedChars) = appendNovelLines(novel)
+            val (addedLines, addedChars, exhausted) = appendNovelLines(novel)
             if (addedLines > 0) {
                 pageCount++
             }
@@ -200,7 +218,7 @@ internal object FloatingLongCaptureLogic {
                 addedChars = addedChars,
                 totalChars = totalChars,
                 pageCount = pageCount,
-                reachedLimit = totalChars >= maxChars,
+                reachedLimit = exhausted || totalChars >= maxChars,
             )
         }
 
@@ -210,45 +228,185 @@ internal object FloatingLongCaptureLogic {
             return if (joined.length <= maxChars) joined else joined.substring(0, maxChars)
         }
 
-        private fun stripStickyChrome(lines: List<String>): Pair<List<String>, List<String>> {
-            var start = 0
-            var end = lines.size
-            val matchedFooterKeys = ArrayList<String>(3)
-            if (stickyHeaderCandidates.isNotEmpty()) {
-                val headerSet = stickyHeaderCandidates.toHashSet()
-                var strippedHead = 0
-                while (start < end && strippedHead < 3 && headerSet.contains(normalizeKey(lines[start]))) {
-                    start++
-                    strippedHead++
+        private fun resolveOverlapAfterHeader(
+            rawLines: List<String>,
+            rawKeys: List<String>,
+        ): List<String> {
+            if (preserveRepeatedLines && firstPageRawKeys.isNotEmpty() && rawKeys.isNotEmpty()) {
+                // Choose the anchored (headerLen, footerLen) pair that maximizes
+                // body overlap; on ties prefer smaller footerLen then headerLen
+                // so repeated order rows (price/status) are never misread as chrome.
+                val maxH = if (confirmedHeaderLen > 0) {
+                    minOf(confirmedHeaderLen, rawKeys.size)
+                } else {
+                    minOf(3, firstPageRawKeys.size, rawKeys.size)
                 }
-            }
-            if (stickyFooterCandidates.isNotEmpty()) {
-                val footerSet = stickyFooterCandidates.toHashSet()
-                var strippedTail = 0
-                while (end > start && strippedTail < 3) {
-                    val key = normalizeKey(lines[end - 1])
-                    if (!footerSet.contains(key)) break
-                    matchedFooterKeys.add(key)
-                    end--
-                    strippedTail++
+                var bestH = 0
+                var bestF = 0
+                var bestOv = -1
+                val accKeys = accumulatedLines.map(::normalizeKey)
+                val firstSize = firstPageRawKeys.size
+                val rawSize = rawKeys.size
+                for (h in 0..maxH) {
+                    if (h > 0 && rawKeys[h - 1] != firstPageRawKeys[h - 1]) break
+                    val maxF = if (confirmedFooterLen > 0) {
+                        minOf(confirmedFooterLen, rawSize - h)
+                    } else {
+                        minOf(3, firstSize - h, rawSize - h)
+                    }
+                    val footerMatchesConfirmed = confirmedFooterLen > 0 &&
+                        maxF == confirmedFooterLen &&
+                        rawKeys.subList(rawSize - maxF, rawSize) == firstPageRawKeys.takeLast(maxF)
+                    val startF = if (footerMatchesConfirmed) confirmedFooterLen else 0
+                    for (f in startF..maxF) {
+                        if (f > 0 && rawKeys[rawSize - f] != firstPageRawKeys[firstSize - f]) break
+                        val effAccEnd = if (f > 0 &&
+                            !strippedFooterFromFirstPage &&
+                            accKeys.size >= f &&
+                            accKeys.subList(accKeys.size - f, accKeys.size) == firstPageRawKeys.takeLast(f)
+                        ) {
+                            accKeys.size - f
+                        } else {
+                            accKeys.size
+                        }
+                        val bodyEnd = rawSize - f
+                        val ov = findOverlapLenKeys(accKeys, effAccEnd, rawKeys, h, bodyEnd)
+                        val better = ov > bestOv ||
+                            (ov == bestOv && (f < bestF || (f == bestF && h < bestH)))
+                        if (better) {
+                            bestOv = ov
+                            bestH = h
+                            bestF = f
+                        }
+                    }
                 }
+                if (bestOv > 0) {
+                    if (bestH > 0 && confirmedHeaderLen == 0) confirmedHeaderLen = bestH
+                    if (bestF > 0 && confirmedFooterLen == 0) confirmedFooterLen = bestF
+                    if (bestF > 0 && !strippedFooterFromFirstPage) {
+                        popTrailingFooterIfExact(firstPageRawKeys.takeLast(bestF))
+                        strippedFooterFromFirstPage = true
+                    }
+                    val end = rawLines.size - bestF
+                    val body = if (bestH >= end) emptyList() else rawLines.subList(bestH, end)
+                    return if (bestOv >= body.size) emptyList() else body.subList(bestOv, body.size)
+                }
+                // Zero overlap in repeated-line preservation mode: never
+                // destructively confirm footer content from matching suffixes.
+                val stripH = if (confirmedHeaderLen > 0) {
+                    var h = 0
+                    val limit = minOf(confirmedHeaderLen, rawKeys.size)
+                    while (h < limit && rawKeys[h] == firstPageRawKeys[h]) h++
+                    h
+                } else {
+                    0
+                }
+                return if (stripH >= rawLines.size) emptyList() else rawLines.subList(stripH, rawLines.size)
             }
-            val cleaned = if (start >= end) emptyList() else lines.subList(start, end)
-            return cleaned to matchedFooterKeys
+            val stripped = stripStickyChromeAnchored(rawLines, rawKeys)
+            val overlap = findOverlapPrefixLength(stripped)
+            return if (overlap > 0) stripped.subList(overlap, stripped.size) else stripped
         }
 
-        private fun popTrailingStickyFooterFromAccumulated(confirmedFooterKeys: List<String>) {
-            if (confirmedFooterKeys.isEmpty() || accumulatedLines.isEmpty()) return
-            val confirmedSet = confirmedFooterKeys.toHashSet()
-            var popped = 0
-            while (accumulatedLines.isNotEmpty() &&
-                popped < confirmedFooterKeys.size &&
-                confirmedSet.contains(normalizeKey(accumulatedLines.last()))
-            ) {
+        private fun findOverlapLenKeys(
+            accKeys: List<String>,
+            accEnd: Int,
+            incomingKeys: List<String>,
+            incStart: Int,
+            incEnd: Int,
+        ): Int {
+            val incLen = incEnd - incStart
+            if (accEnd <= 0 || incLen <= 0) return 0
+            val maxWindow = minOf(24, accEnd, incLen)
+            for (k in maxWindow downTo 1) {
+                var matched = true
+                val accOffset = accEnd - k
+                for (i in 0 until k) {
+                    if (accKeys[accOffset + i] != incomingKeys[incStart + i]) {
+                        matched = false
+                        break
+                    }
+                }
+                if (matched) return k
+            }
+            return 0
+        }
+
+        private fun stripStickyChromeAnchored(
+            lines: List<String>,
+            rawKeys: List<String>,
+        ): List<String> {
+            if (firstPageRawKeys.isEmpty() || rawKeys.isEmpty()) return lines
+            val minBoundaryMatch = if (preserveRepeatedLines) 2 else 1
+
+            val headerLen = if (confirmedHeaderLen > 0) {
+                val maxH = minOf(confirmedHeaderLen, rawKeys.size)
+                var matched = 0
+                while (matched < maxH && rawKeys[matched] == firstPageRawKeys[matched]) {
+                    matched++
+                }
+                matched
+            } else {
+                val maxH = minOf(3, firstPageRawKeys.size, rawKeys.size)
+                var matched = 0
+                while (matched < maxH && rawKeys[matched] == firstPageRawKeys[matched]) {
+                    matched++
+                }
+                if (matched >= minBoundaryMatch) {
+                    confirmedHeaderLen = matched
+                    matched
+                } else {
+                    0
+                }
+            }
+
+            val availableForFooter = rawKeys.size - headerLen
+            val footerLen = if (confirmedFooterLen > 0) {
+                val maxF = minOf(confirmedFooterLen, availableForFooter)
+                var matched = 0
+                while (matched < maxF &&
+                    rawKeys[rawKeys.size - 1 - matched] == firstPageRawKeys[firstPageRawKeys.size - 1 - matched]
+                ) {
+                    matched++
+                }
+                matched
+            } else {
+                val maxF = minOf(3, firstPageRawKeys.size - headerLen, availableForFooter)
+                var matched = 0
+                while (matched < maxF &&
+                    rawKeys[rawKeys.size - 1 - matched] == firstPageRawKeys[firstPageRawKeys.size - 1 - matched]
+                ) {
+                    matched++
+                }
+                if (matched >= minBoundaryMatch) {
+                    confirmedFooterLen = matched
+                    matched
+                } else {
+                    0
+                }
+            }
+
+            if (footerLen > 0 && !strippedFooterFromFirstPage) {
+                val expectedFooterKeys = firstPageRawKeys.takeLast(footerLen)
+                popTrailingFooterIfExact(expectedFooterKeys)
+                strippedFooterFromFirstPage = true
+            }
+
+            val end = lines.size - footerLen
+            return if (headerLen >= end) emptyList() else lines.subList(headerLen, end)
+        }
+
+        private fun popTrailingFooterIfExact(expectedKeys: List<String>) {
+            val k = expectedKeys.size
+            if (k == 0 || accumulatedLines.size < k) return
+            val offset = accumulatedLines.size - k
+            for (i in 0 until k) {
+                if (normalizeKey(accumulatedLines[offset + i]) != expectedKeys[i]) return
+            }
+            repeat(k) {
                 val removed = accumulatedLines.removeAt(accumulatedLines.lastIndex)
                 val sep = if (accumulatedLines.isNotEmpty()) 1 else 0
                 totalChars = (totalChars - removed.length - sep).coerceAtLeast(0)
-                popped++
             }
         }
 
@@ -268,22 +426,42 @@ internal object FloatingLongCaptureLogic {
             return 0
         }
 
-        private fun appendNovelLines(lines: List<String>): Pair<Int, Int> {
+        private fun appendNovelLines(lines: List<String>): Triple<Int, Int, Boolean> {
             var addedLines = 0
             var addedChars = 0
+            var exhausted = false
             for (line in lines) {
                 val sep = if (accumulatedLines.isNotEmpty()) 1 else 0
                 val remaining = maxChars - totalChars - sep
-                if (remaining <= 0) break
-                val clipped = if (line.length <= remaining) line else line.substring(0, remaining)
-                if (clipped.isEmpty()) break
+                if (remaining <= 0) {
+                    exhausted = true
+                    break
+                }
+                val truncated = line.length > remaining
+                val clipped = if (!truncated) {
+                    line
+                } else {
+                    val end = if (remaining > 0 && Character.isHighSurrogate(line[remaining - 1])) {
+                        remaining - 1
+                    } else {
+                        remaining
+                    }
+                    line.substring(0, end)
+                }
+                if (clipped.isEmpty()) {
+                    exhausted = true
+                    break
+                }
                 accumulatedLines.add(clipped)
                 totalChars += sep + clipped.length
                 addedLines++
                 addedChars += clipped.length
-                if (totalChars >= maxChars) break
+                if (truncated || totalChars >= maxChars) {
+                    exhausted = true
+                    break
+                }
             }
-            return addedLines to addedChars
+            return Triple(addedLines, addedChars, exhausted)
         }
 
         private fun splitLines(raw: String): List<String> =

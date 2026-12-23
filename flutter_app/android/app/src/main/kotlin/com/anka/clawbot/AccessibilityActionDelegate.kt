@@ -53,6 +53,18 @@ internal class AccessibilityActionDelegate(
                 "type" -> performType(params)
                 "scroll" -> performScroll(params)
                 "swipe" -> performSwipe(params)
+                "collect" -> AccessibilityCollectRunner.run(service, this, params)
+                "collect_cancel" -> {
+                    val opId = params["operationId"]?.toString().orEmpty()
+                    mapOf("ok" to true, "cancelled" to UiListCollector.requestCancel(opId))
+                }
+                "invalidate_dump" -> {
+                    val sid = params["session_id"]?.toString().orEmpty()
+                    if (sid.isEmpty() || lastDeliveredDump?.sessionKey == sid) {
+                        lastDeliveredDump = null
+                    }
+                    mapOf("ok" to true)
+                }
                 "wait" -> performWait(params)
                 "global" -> performGlobal(params)
                 "overlay_status" -> service.handleOverlayStatus(params)
@@ -84,6 +96,9 @@ internal class AccessibilityActionDelegate(
 
     private fun captureCurrentSnapshot(
         sessionKey: String = "",
+        expectedPackage: String? = null,
+        allowCrossPackageFallback: Boolean = true,
+        shouldCommit: () -> Boolean = { true },
     ): Triple<String, List<ClawAccessibilityService.SnapshotNode>, Pair<Int, Int>>? {
         val roots = service.resolveTargetApplicationRoots(excludePackage = "")
         if (roots.isEmpty()) return null
@@ -92,9 +107,20 @@ internal class AccessibilityActionDelegate(
         val collected = mutableListOf<ClawAccessibilityService.SnapshotNode>()
         try {
             val primaryPkg = roots.first().packageName?.toString().orEmpty()
-                .ifBlank { service.lastKnownPackageName() }
+                .ifBlank { if (allowCrossPackageFallback) service.lastKnownPackageName() else "" }
+            if (roots.any { FloatingAssistLogic.isSensitivePackage(it.packageName?.toString().orEmpty()) }) {
+                return null
+            }
+            if (!expectedPackage.isNullOrBlank() && primaryPkg != expectedPackage) {
+                return null
+            }
+            if (!allowCrossPackageFallback && primaryPkg.isBlank()) {
+                return null
+            }
+            if (!shouldCommit()) return null
             if (primaryPkg.isNotBlank()) service.updateLastPackageName(primaryPkg)
-            collectFromRoots(roots, primaryPkg, collected, screenRect)
+            collectFromRoots(roots, primaryPkg, collected, screenRect, allowCrossPackageFallback)
+            if (!shouldCommit()) return null
             val stabilized = refStabilizer.assign(
                 packageName = primaryPkg,
                 rawNodes = collected,
@@ -103,6 +129,7 @@ internal class AccessibilityActionDelegate(
                 sessionKey = sessionKey,
             )
             val primaryWinId = roots.first().windowId
+            if (!shouldCommit()) return null
             lastSnapshot = stabilized
             lastSnapshotSessionKey = sessionKey
             lastSnapshotMeta = SnapshotMeta(
@@ -117,26 +144,13 @@ internal class AccessibilityActionDelegate(
         }
     }
 
-    /**
-     * Captures a read-only tree fingerprint without mutating [lastSnapshot],
-     * [lastSnapshotMeta], or [lastDeliveredDump].
-     */
-    private fun captureLightTreeState(): UiLightTreeState? {
-        val roots = service.resolveTargetApplicationRoots(excludePackage = "")
-        if (roots.isEmpty()) return null
-        val metrics = service.resources.displayMetrics
-        val screenRect = Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
-        val collected = ArrayList<ClawAccessibilityService.SnapshotNode>(64)
-        try {
-            val primaryPkg = roots.first().packageName?.toString().orEmpty()
-                .ifBlank { service.lastKnownPackageName() }
-            val primaryWinId = roots.first().windowId
-            collectFromRoots(roots, primaryPkg, collected, screenRect)
-            return UiLightTreeState.fromSnapshot(primaryPkg, primaryWinId, collected)
-        } finally {
-            recycleAll(roots)
-        }
-    }
+    internal fun captureLightTreeState(
+        expectedPackage: String? = null,
+        allowCrossPackageFallback: Boolean = true,
+    ): UiLightTreeState? =
+        AccessibilityCollectRunner.captureLightTreeAndPayment(
+            service, this, expectedPackage, allowCrossPackageFallback, checkPayment = false,
+        )?.state
 
     private fun captureCurrentNodesReadOnly(): List<ClawAccessibilityService.SnapshotNode> {
         val roots = service.resolveTargetApplicationRoots(excludePackage = "")
@@ -183,11 +197,12 @@ internal class AccessibilityActionDelegate(
         )
     }
 
-    private fun collectFromRoots(
+    internal fun collectFromRoots(
         roots: List<AccessibilityNodeInfo>,
         primaryPkg: String,
         out: MutableList<ClawAccessibilityService.SnapshotNode>,
         screenRect: Rect,
+        allowCrossPackageFallback: Boolean = true,
     ) {
         val samePkgRoots = roots.filter {
             val p = it.packageName?.toString().orEmpty()
@@ -197,7 +212,7 @@ internal class AccessibilityActionDelegate(
             if (out.size >= ClawAccessibilityService.MAX_SNAPSHOT_NODES) break
             AccessibilityTreeCollector.collectNodes(root, out, screenRect, depth = 0)
         }
-        if (out.isEmpty()) {
+        if (allowCrossPackageFallback && out.isEmpty()) {
             for (root in roots) {
                 if (root in samePkgRoots) continue
                 if (out.size >= ClawAccessibilityService.MAX_SNAPSHOT_NODES) break
@@ -206,13 +221,69 @@ internal class AccessibilityActionDelegate(
         }
     }
 
-    private fun dumpUiTree(params: Map<String, Any?>): Map<String, Any?> {
+    internal fun dumpUiTree(
+        params: Map<String, Any?>,
+        expectedPackage: String? = null,
+        allowCrossPackageFallback: Boolean = true,
+        abortOnPaymentSheet: Boolean = false,
+        commitIfAllowed: (() -> Unit) -> Boolean = { fn -> fn(); true },
+    ): Map<String, Any?> {
         blockedSensitiveResult()?.let { return it }
         val sessionKey = params["session_id"]?.toString().orEmpty()
         val forceFull = (params["full"] as? Boolean) == true
-        val captured = captureCurrentSnapshot(sessionKey)
-            ?: return mapOf("ok" to false, "error" to "No active window available.")
-        val (primaryPkg, snapshot, dims) = captured
+        val roots = service.resolveTargetApplicationRoots(excludePackage = "")
+        if (roots.isEmpty()) {
+            return mapOf("ok" to false, "error" to "No active window available.")
+        }
+        val metrics = service.resources.displayMetrics
+        val screenRect = Rect(0, 0, metrics.widthPixels, metrics.heightPixels)
+        val collected = mutableListOf<ClawAccessibilityService.SnapshotNode>()
+        val primaryPkg: String
+        val primaryWinId: Int
+        val winGen: Long
+        val shouldAbortPayment = abortOnPaymentSheet || (params["abort_on_payment_sheet"] as? Boolean) == true
+        val effectiveAllowCrossPkg = allowCrossPackageFallback && !shouldAbortPayment
+        val paymentCue: String?
+        try {
+            if (roots.any { FloatingAssistLogic.isSensitivePackage(it.packageName?.toString().orEmpty()) }) {
+                return blockedSensitiveResult() ?: mapOf("ok" to false, "blocked" to true, "error" to "Sensitive app blocked.")
+            }
+            primaryPkg = roots.first().packageName?.toString().orEmpty()
+                .ifBlank { if (effectiveAllowCrossPkg) service.lastKnownPackageName() else "" }
+            if ((!expectedPackage.isNullOrBlank() && primaryPkg != expectedPackage) ||
+                (!effectiveAllowCrossPkg && primaryPkg.isBlank())
+            ) {
+                return mapOf("ok" to false, "error" to "Foreground app changed before final screen refresh.")
+            }
+            primaryWinId = roots.first().windowId
+            winGen = service.currentWindowGeneration(primaryWinId)
+            collectFromRoots(roots, primaryPkg, collected, screenRect, effectiveAllowCrossPkg)
+            val samePkgRoots = roots.filter { primaryPkg.isEmpty() || it.packageName?.toString().orEmpty() == primaryPkg }
+            val (treeCue, scanTruncated) = AccessibilityTreeCollector.detectPaymentSheetWithStatus(
+                roots = samePkgRoots,
+                screenRect = screenRect,
+                screenHeight = metrics.heightPixels,
+            )
+            paymentCue = treeCue
+                ?: IrreversibleActionGuard.detectPaymentSheet(collected, metrics.heightPixels)
+                ?: if (shouldAbortPayment && scanTruncated) "incomplete safety scan" else null
+        } finally {
+            recycleAll(roots)
+        }
+        if (shouldAbortPayment && paymentCue != null) {
+            return mapOf(
+                "ok" to false,
+                "blocked" to true,
+                "suggestTakeover" to true,
+                "paymentSheetDetected" to true,
+                "paymentSheetCue" to paymentCue,
+                "packageName" to primaryPkg,
+                "error" to "检测到支付/结算页面（$paymentCue），已停止自动收集。请调用 action=\"request_takeover\" 交由用户处理。",
+            )
+        }
+        val staged = refStabilizer.stage(primaryPkg, collected, metrics.widthPixels, metrics.heightPixels, sessionKey)
+        val snapshot = staged.assigned
+        val dims = metrics.widthPixels to metrics.heightPixels
         val now = System.currentTimeMillis()
         val diff = UiScreenDiff.compute(
             prev = lastDeliveredDump,
@@ -224,15 +295,15 @@ internal class AccessibilityActionDelegate(
             nowMs = now,
             forceFull = forceFull,
         )
-        lastDeliveredDump = DeliveredDumpBaseline(
-            packageName = primaryPkg,
-            sessionKey = sessionKey,
-            nodes = snapshot,
-            screenWidth = dims.first,
-            screenHeight = dims.second,
-            capturedAtMs = now,
-        )
-        val paymentCue = IrreversibleActionGuard.detectPaymentSheet(snapshot, dims.second)
+        val committed = commitIfAllowed {
+            if (primaryPkg.isNotBlank()) service.updateLastPackageName(primaryPkg)
+            refStabilizer.commit(staged)
+            lastSnapshot = snapshot
+            lastSnapshotSessionKey = sessionKey
+            lastSnapshotMeta = SnapshotMeta(primaryPkg, primaryWinId, winGen, now)
+            lastDeliveredDump = DeliveredDumpBaseline(primaryPkg, sessionKey, snapshot, dims.first, dims.second, now)
+        }
+        if (!committed) return mapOf("ok" to false, "error" to "Cancelled before committing screen baseline.")
         return buildMap {
             put("ok", true)
             put("diffMode", diff.mode)
@@ -590,15 +661,29 @@ internal class AccessibilityActionDelegate(
 
     private fun performScroll(params: Map<String, Any?>): Map<String, Any?> {
         blockedSensitiveResult()?.let { return it }
-        val direction = ((params["direction"] as? String) ?: "down").lowercase()
+        val rawDirection = params["direction"]
+        val direction = if (rawDirection == null) {
+            "down"
+        } else if (rawDirection is String) {
+            rawDirection.lowercase()
+        } else {
+            return mapOf(
+                "ok" to false,
+                "error" to "Parameter 'direction' must be a string: up, down, left, or right.",
+            )
+        }
         val metrics = service.resources.displayMetrics
         val w = metrics.widthPixels.toFloat()
         val h = metrics.heightPixels.toFloat()
         val (x1, y1, x2, y2) = when (direction) {
             "up" -> listOf(w * 0.5f, h * 0.30f, w * 0.5f, h * 0.75f)
+            "down" -> listOf(w * 0.5f, h * 0.75f, w * 0.5f, h * 0.30f)
             "left" -> listOf(w * 0.25f, h * 0.5f, w * 0.80f, h * 0.5f)
             "right" -> listOf(w * 0.80f, h * 0.5f, w * 0.25f, h * 0.5f)
-            else -> listOf(w * 0.5f, h * 0.75f, w * 0.5f, h * 0.30f)
+            else -> return mapOf(
+                "ok" to false,
+                "error" to "Invalid scroll direction: $direction. Expected up, down, left, or right.",
+            )
         }
         val beforeState = captureLightTreeState()
         val eventsBefore = service.currentUiEventCount()
@@ -743,7 +828,7 @@ internal class AccessibilityActionDelegate(
         "error" to "高危不可逆操作已拦截（${hit.category.zhLabel}：${hit.reason}），需用户单独确认后才能执行。",
     )
 
-    private fun recycleAll(roots: List<AccessibilityNodeInfo>) {
+    internal fun recycleAll(roots: List<AccessibilityNodeInfo>) {
         for (root in roots) {
             try {
                 root.recycle()
