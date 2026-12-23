@@ -1,5 +1,15 @@
 # Changelog
 
+## v3.11.0 — 无障碍控屏快循环、精简节点输出与有界主列表采集
+
+围绕 PR #15 完成轻量级无障碍控屏体验升级（零新增依赖、零新增权限、零新增 MethodChannel）：
+
+- **动作即回屏（P0-1）**：`click` / `long_click` / `type` / `scroll` / `swipe` / `global` 执行成功且未触发 `blocked` 或 `suggestTakeover` 时，默认自动附带一次带 `abort_on_payment_sheet: true` 的增量读屏；传入 `include_dump: false` 可跳过，后置读屏失败或被拦截时保留原动作成功回执并附提示。
+- **精简节点输出与全树分页（P0-2）**：默认省略像素 `bounds` 与 `movedFrom`、精简控件类名、折叠空白并按 rune 安全截断 60 字符；`detail: true` 可按需恢复坐标；新增 `node_offset` 全树分页与 UTF-16 输出预算保护（避免被 12k 消毒上限截断尾部或支付提示），发生截断或偏移时自动调用 `invalidate_dump` 使基线失效，防止漏节点。
+- **业务完成边界与 `scroll` 修复（P0-3）**：明确 `effect=done`、界面变化与人工接管「处理好了」均不代表业务成交；移除 `node_id` schema 中对 `scroll` 的误导性声明，并在原生侧拒绝非法滚动方向。
+- **有界主列表采集 `action: "collect"`（P1）**：支持主列表纵向向下采集（`max_pages` 1–6，默认 3）与可选 `until` 停止词；复用 `FloatingLongCaptureLogic.TextPageAccumulator`（`preserveRepeatedLines = true`）保留重叠区外的合法重复行；支持分屏窗口边界滑动、同包前景/敏感/支付页护栏、既有 MethodChannel 下的 `collect_cancel` / `invalidate_dump`，中间页只读并在结束时至多原子提交一次基线。
+- **支付护栏一致性增强**：`IrreversibleActionGuard` 统一检查 `text` 与去重 `desc`，并在上下文判断、元素命中与行级命中中严格保持 `PAY` 最高优先级。
+
 ## v3.10.1 — 轻量加固、Plan 只读搜索与无抢屏优先分流
 
 围绕日常使用稳定性、数据安全与减少无障碍抢屏完成轻量克制加固：
