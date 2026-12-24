@@ -121,6 +121,33 @@ class _InMemoryDraftStorage implements DraftProtectedStorage {
   Future<void> delete(String key) async => _value = null;
 }
 
+class _ManualTimer implements Timer {
+  _ManualTimer(this.duration, this._callback);
+
+  final Duration duration;
+  final void Function() _callback;
+  bool _active = true;
+  int _tick = 0;
+
+  @override
+  bool get isActive => _active;
+
+  @override
+  int get tick => _tick;
+
+  @override
+  void cancel() {
+    _active = false;
+  }
+
+  void fire() {
+    if (!_active) return;
+    _active = false;
+    _tick++;
+    _callback();
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -184,6 +211,17 @@ void main() {
         assetLoader: (_) async => throw StateError('skip assets in unit test'),
       ),
     );
+  }
+
+  Future<void> waitUntil(
+    bool Function() condition, {
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
+    final stopwatch = Stopwatch()..start();
+    while (!condition() && stopwatch.elapsed < timeout) {
+      await Future<void>.delayed(const Duration(milliseconds: 10));
+    }
+    expect(condition(), isTrue, reason: 'condition did not become true in time');
   }
 
   test('reuses unused empty session and creates a new session once current has content', () async {
@@ -654,6 +692,7 @@ void main() {
 
   test('marks long-running tool as backgrounded after threshold and clears on completion', () async {
     final controller = StreamController<AgentEvent>();
+    final timerCreated = Completer<_ManualTimer>();
     final provider = ChatProvider(
       draftStore: DraftStore(storage: _InMemoryDraftStorage()),
       skillService: SkillService(
@@ -664,6 +703,13 @@ void main() {
       ),
       codexRunnerFactory: () => _ControllableCodexRunner(controller),
       longCommandThreshold: const Duration(milliseconds: 35),
+      longCommandTimerFactory: (duration, callback) {
+        final timer = _ManualTimer(duration, callback);
+        if (!timerCreated.isCompleted) {
+          timerCreated.complete(timer);
+        }
+        return timer;
+      },
     );
     addTearDown(provider.dispose);
     await provider.init();
@@ -676,23 +722,84 @@ void main() {
     );
 
     final runFuture = provider.sendMessage('跑长命令');
-    await Future<void>.delayed(Duration.zero);
-
     controller.add(AgentToolStart(
       'tu-long',
       'bash',
       const {'command': 'sleep 30'},
       operationId: 'op-long',
     ));
-    await Future<void>.delayed(const Duration(milliseconds: 10));
+
+    final timer = await timerCreated.future.timeout(const Duration(seconds: 5));
+    expect(timer.duration, const Duration(milliseconds: 35));
+    expect(timer.isActive, isTrue);
     expect(provider.activeToolBackgrounded, isFalse);
 
-    await Future<void>.delayed(const Duration(milliseconds: 45));
+    timer.fire();
     expect(provider.activeToolBackgrounded, isTrue);
 
     controller.add(AgentToolDone('tu-long', 'done', operationId: 'op-long'));
+    await waitUntil(() => provider.activeToolName == null);
+    expect(timer.isActive, isFalse);
+    expect(provider.activeToolBackgrounded, isFalse);
+
     controller.add(AgentTextDelta('全部完成'));
     controller.add(AgentComplete('全部完成'));
+    await controller.close();
+    await runFuture;
+    expect(provider.activeToolBackgrounded, isFalse);
+  });
+
+  test('cancels long-running tool timer when tool completes before threshold', () async {
+    final controller = StreamController<AgentEvent>();
+    final timerCreated = Completer<_ManualTimer>();
+    final provider = ChatProvider(
+      draftStore: DraftStore(storage: _InMemoryDraftStorage()),
+      skillService: SkillService(
+        userSkillsDirProvider: () async =>
+            Directory('${tempDir.path}/skills')..createSync(recursive: true),
+        extraScanDirsProvider: () async => const [],
+        assetLoader: (_) async => throw StateError('skip'),
+      ),
+      codexRunnerFactory: () => _ControllableCodexRunner(controller),
+      longCommandThreshold: const Duration(milliseconds: 35),
+      longCommandTimerFactory: (duration, callback) {
+        final timer = _ManualTimer(duration, callback);
+        if (!timerCreated.isCompleted) {
+          timerCreated.complete(timer);
+        }
+        return timer;
+      },
+    );
+    addTearDown(provider.dispose);
+    await provider.init();
+    await provider.prefs.updateActiveProfile(
+      provider.activeProfile.copyWith(
+        apiFormat: ProviderProfile.codexCliFormat,
+        apiKey: '',
+        baseUrl: '',
+      ),
+    );
+
+    final runFuture = provider.sendMessage('跑快命令');
+    controller.add(AgentToolStart(
+      'tu-fast',
+      'bash',
+      const {'command': 'echo ok'},
+      operationId: 'op-fast',
+    ));
+
+    final timer = await timerCreated.future.timeout(const Duration(seconds: 5));
+    expect(timer.isActive, isTrue);
+    expect(provider.activeToolBackgrounded, isFalse);
+
+    controller.add(AgentToolDone('tu-fast', 'ok', operationId: 'op-fast'));
+    await waitUntil(() => provider.activeToolName == null);
+    expect(timer.isActive, isFalse);
+    timer.fire();
+    expect(provider.activeToolBackgrounded, isFalse);
+
+    controller.add(AgentTextDelta('快速完成'));
+    controller.add(AgentComplete('快速完成'));
     await controller.close();
     await runFuture;
     expect(provider.activeToolBackgrounded, isFalse);
@@ -757,8 +864,19 @@ void main() {
     expect(ChatProvider.isFallbackEligibleError(ProviderErrorKind.rateLimited), isTrue);
     expect(ChatProvider.isFallbackEligibleError(ProviderErrorKind.unauthorized), isFalse);
 
-    await provider.sendMessage('测试备用模型');
-    await Future<void>.delayed(const Duration(milliseconds: 30));
+    var auxTitleSaved = false;
+    void onTitleChange() {
+      if (provider.currentSession?.title == '备用切换测试标题') {
+        auxTitleSaved = true;
+      }
+    }
+    provider.addListener(onTitleChange);
+    try {
+      await provider.sendMessage('测试备用模型');
+      await waitUntil(() => auxTitleSaved);
+    } finally {
+      provider.removeListener(onTitleChange);
+    }
 
     expect(triedModels, ['primary-model', 'backup-model']);
     expect(auxModelsUsed, ['mini-aux-model']);
@@ -942,9 +1060,11 @@ void main() {
       ),
     );
     provider.prefs.auxModel = 'fast-mini';
+    // Suppress unrelated background auto-titling so its disk write cannot race tearDown.
+    await provider.renameSession(provider.currentSessionId!, '追问建议测试');
 
     await provider.sendMessage('确认，处理吧');
-    await Future<void>.delayed(const Duration(milliseconds: 30));
+    await waitUntil(() => provider.currentFollowUpSuggestions.isNotEmpty);
 
     expect(suggestionConfigsUsed.map((c) => c.model).toList(), ['fast-mini']);
     // Regression guard for reasoning/proxy models (byok-openai/gpt-5/o3):
